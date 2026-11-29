@@ -930,6 +930,22 @@ function dt_build_tree(PDO $pdo): array
  */
 function dt_build_balances(PDO $pdo): array
 {
+    $types = [];
+    foreach (dt_q($pdo, 'SELECT accountid, accounttype FROM accounts')->fetchAll() as $r) {
+        $types[(int)$r['accountid']] = (string)$r['accounttype'];
+    }
+    $balances = [];
+    foreach (dt_build_journal($pdo) as $id => $j) {
+        $debitNormal   = in_array($types[$id] ?? 'Assets', ['Assets', 'Expense'], true);
+        $balances[$id] = round($debitNormal ? $j['debit'] - $j['credit'] : $j['credit'] - $j['debit'], 2);
+    }
+
+    return $balances;
+}
+
+/** Old version (sources + journal net), never called (delete it when you want). */
+function dt_build_balances_v3(PDO $pdo): array
+{
     $balances = [];
     foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
         try {
@@ -980,6 +996,58 @@ function dt_build_balances(PDO $pdo): array
  * @throws PDOException On a database error other than a missing table or column.
  */
 function dt_build_journal(PDO $pdo): array
+{
+    $out   = [];
+    $blank = ['debit' => 0.0, 'credit' => 0.0, 'net' => 0.0];
+
+    try {
+        $rows = dt_q(
+            $pdo,
+            'SELECT accountid,
+                    SUM(CASE WHEN skipbalance = 0 THEN debit ELSE 0 END) AS d,
+                    SUM(CASE WHEN skipbalance = 0 THEN credit ELSE 0 END) AS c
+               FROM journallines GROUP BY accountid'
+        )->fetchAll();
+        foreach ($rows as $r) {
+            $out[(int)$r['accountid']] = ['debit' => round((float)$r['d'], 2), 'credit' => round((float)$r['c'], 2), 'net' => 0.0];
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[accounts journal] skipped journallines: ' . dt_describe_throwable($e));
+    }
+
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $rows = dt_q(
+                $pdo,
+                "SELECT `{$column}` AS accountid, SUM(amount) AS total FROM `{$table}` WHERE `{$column}` IS NOT NULL GROUP BY `{$column}`"
+            )->fetchAll();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[accounts movements] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $side = $sign > 0 ? 'debit' : 'credit';
+        foreach ($rows as $r) {
+            $id              = (int)$r['accountid'];
+            $out[$id]      ??= $blank;
+            $out[$id][$side] = round($out[$id][$side] + (float)$r['total'], 2);
+        }
+    }
+
+    foreach ($out as $id => $j) {
+        $out[$id]['net'] = round($j['debit'] - $j['credit'], 2);
+    }
+
+    return $out;
+}
+
+/** Old version (journal only, skipped lines included), never called (delete it when you want). */
+function dt_build_journal_old(PDO $pdo): array
 {
     try {
         $rows = dt_q(

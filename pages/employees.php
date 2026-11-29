@@ -8,24 +8,26 @@ declare(strict_types=1);
  * Bushra Farming and Livestock: Employees list (sidebar > People > Employees).
  *
  * One page, three AJAX actions (POST, JSON): list, save, delete.
- * Same shell as pages/shareholders.php and pages/customers.php.
- * Duplicate employee names are allowed (two people can share a name).
- * Each employee has an optional salary and an optional commission percentage (both can be used together),
- * one optional grantor (three columns) and one optional identity document file
- * (PDF, JPG, JPEG or PNG, 5 MB maximum) saved in uploads/employees/.
+ * Same shell as pages/lenders.php (login required, permission 6-4).
  *
- * NO LOGIN for now: this page does not check a session or a permission.
- * When login returns, call the auth helpers of ../db.php right after the
- * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_employee()).
+ *   - Contact is REQUIRED and UNIQUE (checked in PHP, final safeguard = unique key uqemployeescontact).
+ *   - Duplicate employee names are allowed (two people can share a name).
+ *   - Optional salary and optional commission percentage (both can be used together).
+ *   - One optional identity file for the employee (identityfile).
+ *   - One optional grantor (name, contact, relationship) with his own optional identity file (grantoridentityfile).
+ *     A grantor file, contact or relationship needs a grantor name. Clearing the grantor name removes the grantor file.
+ *   - Files: PDF, JPG, JPEG or PNG, 5 MB maximum, saved in uploads/employees/.
+ *
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(6, 4) run before anything else.
  * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
 
-require_once __DIR__ . '/../db.php';
-
 if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
+    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only (before db.php sends headers)
 }
+
+require_once __DIR__ . '/../db.php';
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
@@ -40,7 +42,7 @@ const DT_MAX_GR_REL      = 100;
 const DT_MAX_SALARY      = 999999999.99; // decimal(11,2)
 const DT_MAX_COMMISSION  = 100.0;        // decimal(5,2), percent
 
-const DT_MAX_FILE_BYTES = 5 * 1024 * 1024;       // identity file: 5 MB maximum
+const DT_MAX_FILE_BYTES = 5 * 1024 * 1024;       // identity files: 5 MB maximum
 const DT_UPLOAD_REL     = 'uploads/employees';   // relative folder stored in the database (next to pages/)
 
 /** Allowed identity file types: real MIME type (finfo) => extension saved. */
@@ -66,6 +68,7 @@ const BF_EMPLOYEES = [
     'grantorname'         => 'grantorname',
     'grantorcontact'      => 'grantorcontact',
     'grantorrelationship' => 'grantorrelationship',
+    'grantoridentityfile' => 'grantoridentityfile',
 ];
 
 /**
@@ -75,6 +78,7 @@ const BF_EMPLOYEES = [
 const DT_EMPLOYEE_REFS = [
     ['payrolls', 'employeeid', 'payroll'],
     ['payrollbills', 'employeeid', 'payroll bill'],
+    ['payrollbillitems', 'employeeid', 'payroll bill line'],
 ];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
@@ -87,173 +91,8 @@ final class DtFail extends RuntimeException
 }
 
 /* ================================================================
- * 2. HELPERS
+ * 2. HELPERS (db.php already provides dt_e, dt_nonce, dt_pdo, dt_transaction, dt_csrf_*, dt_send_json, dt_log_error ...)
  * ============================================================== */
-
-/* Fallbacks: only defined when ../db.php does not already provide them. */
-if (!function_exists('dt_e')) {
-    /**
-     * Escape a value for HTML output.
-     *
-     * @param mixed $v Value.
-     *
-     * @return string Escaped text.
-     */
-    function dt_e(mixed $v): string
-    {
-        return htmlspecialchars((string)$v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-    }
-}
-if (!function_exists('dt_nonce')) {
-    /**
-     * CSP nonce of the request.
-     *
-     * @return string Nonce.
-     */
-    function dt_nonce(): string
-    {
-        static $n = null;
-
-        return $n ??= bin2hex(random_bytes(16));
-    }
-}
-if (!function_exists('dt_security_headers')) {
-    /**
-     * Send the security headers (CSP allows the vetted CDN hosts when DT_ALLOW_CDN is true).
-     *
-     * @return void
-     */
-    function dt_security_headers(): void
-    {
-        $n       = dt_nonce();
-        $cdn     = defined('DT_ALLOW_CDN') && DT_ALLOW_CDN === true;
-        $scripts = $cdn ? ' https://code.jquery.com https://cdn.jsdelivr.net https://cdn.datatables.net https://cdnjs.cloudflare.com' : '';
-        $styles  = $cdn ? ' https://cdn.jsdelivr.net https://cdn.datatables.net https://cdnjs.cloudflare.com' : '';
-        $fonts   = $cdn ? ' https://cdnjs.cloudflare.com' : '';
-        header("Content-Security-Policy: default-src 'self'; style-src 'self' 'nonce-{$n}' https://fonts.googleapis.com{$styles}; font-src https://fonts.gstatic.com{$fonts}; script-src 'self' 'nonce-{$n}'{$scripts}; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
-        header('X-Content-Type-Options: nosniff');
-        header('X-Frame-Options: DENY');
-        header('Referrer-Policy: same-origin');
-    }
-}
-if (!function_exists('dt_log_error')) {
-    /**
-     * Write a line to the error log.
-     *
-     * @param string $m Message.
-     *
-     * @return void
-     */
-    function dt_log_error(string $m): void
-    {
-        error_log($m);
-    }
-}
-if (!function_exists('dt_describe_throwable')) {
-    /**
-     * Short description of a throwable for the log.
-     *
-     * @param Throwable $e Throwable.
-     *
-     * @return string Class and message.
-     */
-    function dt_describe_throwable(Throwable $e): string
-    {
-        return get_class($e) . ': ' . $e->getMessage();
-    }
-}
-if (!function_exists('dt_pdo')) {
-    /**
-     * The PDO connection created by ../db.php.
-     *
-     * @return PDO Connection.
-     *
-     * @throws RuntimeException When db.php exposes no PDO.
-     */
-    function dt_pdo(): PDO
-    {
-        foreach (['pdo', 'conn', 'db'] as $k) {
-            if (isset($GLOBALS[$k]) && $GLOBALS[$k] instanceof PDO) {
-                return $GLOBALS[$k];
-            }
-        }
-        throw new RuntimeException('No PDO connection found in db.php');
-    }
-}
-if (!function_exists('dt_transaction')) {
-    /**
-     * Run a callback inside a transaction: commit on success, roll back and rethrow on any failure.
-     *
-     * @param callable $fn Callback receiving the PDO connection.
-     *
-     * @return mixed Callback result.
-     *
-     * @throws Throwable Anything the callback throws (after the rollback).
-     */
-    function dt_transaction(callable $fn): mixed
-    {
-        $pdo = dt_pdo();
-        $pdo->beginTransaction();
-        try {
-            $result = $fn($pdo);
-            $pdo->commit();
-
-            return $result;
-        } catch (Throwable $e) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            throw $e;
-        }
-    }
-}
-if (!function_exists('dt_csrf_token')) {
-    /**
-     * The CSRF token of the session (created on first use).
-     *
-     * @return string Token.
-     */
-    function dt_csrf_token(): string
-    {
-        if (session_status() !== PHP_SESSION_ACTIVE) {
-            session_start(['cookie_httponly' => true, 'cookie_samesite' => 'Lax']);
-        }
-        if (empty($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
-            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
-        }
-
-        return $_SESSION['csrf_token'];
-    }
-}
-if (!function_exists('dt_csrf_valid')) {
-    /**
-     * Check a posted CSRF token against the session token.
-     *
-     * @param mixed $token Posted token.
-     *
-     * @return bool True when valid.
-     */
-    function dt_csrf_valid(mixed $token): bool
-    {
-        if (session_status() !== PHP_SESSION_ACTIVE) {
-            session_start(['cookie_httponly' => true, 'cookie_samesite' => 'Lax']);
-        }
-        $expected = $_SESSION['csrf_token'] ?? '';
-
-        return is_string($token) && is_string($expected) && $expected !== '' && hash_equals($expected, $token);
-    }
-}
-if (!function_exists('dt_csrf_field')) {
-    /**
-     * Hidden CSRF input for forms.
-     *
-     * @return string HTML.
-     */
-    function dt_csrf_field(): string
-    {
-        return '<input type="hidden" name="csrf_token" value="' . dt_e(dt_csrf_token()) . '">';
-    }
-}
 
 /**
  * Run a prepared query. Placeholders are named, each name used once per statement.
@@ -270,22 +109,6 @@ function dt_q(PDO $pdo, string $sql, array $params = []): PDOStatement
     $stmt->execute($params);
 
     return $stmt;
-}
-
-/**
- * Send a JSON answer and stop.
- *
- * @param array<string,mixed> $data Payload.
- * @param int                 $code HTTP status.
- *
- * @return never
- */
-function dt_json(array $data, int $code = 200): never
-{
-    http_response_code($code);
-    header('Content-Type: application/json; charset=utf-8');
-    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-    exit;
 }
 
 /**
@@ -308,6 +131,18 @@ function dt_fail(string $message): array
 function dt_n(): string
 {
     return dt_e(dt_nonce());
+}
+
+/**
+ * Signed-in user id for the activity log (null when unknown).
+ *
+ * @return int|null User id.
+ */
+function dt_current_user_id(): ?int
+{
+    $id = $_SESSION['user_id'] ?? null;
+
+    return is_int($id) && $id > 0 ? $id : null;
 }
 
 /**
@@ -371,7 +206,6 @@ function dt_icon(string $name): string
     static $paths = [
         'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
         'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
-        'purchases'  => '<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>',
         'products'   => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
         'people'     => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
         'users'      => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
@@ -379,7 +213,6 @@ function dt_icon(string $name): string
         'reports'    => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
         'settings'   => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
         'activities' => '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
-        'sales'      => '<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>',
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
@@ -389,9 +222,56 @@ function dt_icon(string $name): string
         . ($paths[$name] ?? '') . '</svg>';
 }
 
+/**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition.
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
+}
+
 /* ================================================================
  * 3. SHARED BUSINESS RULES (read and validate, files, load and lock, count references, log)
  * ============================================================== */
+
+/**
+ * Whether a file was chosen in an upload field (no validation).
+ *
+ * @param string $field Upload field name.
+ *
+ * @return bool True when the browser sent a file for the field.
+ */
+function dt_has_upload(string $field): bool
+{
+    $file = $_FILES[$field] ?? null;
+
+    return is_array($file) && isset($file['error']) && is_int($file['error']) && $file['error'] !== UPLOAD_ERR_NO_FILE;
+}
 
 /**
  * Read and validate an optional decimal field (empty means 0.00).
@@ -422,30 +302,34 @@ function dt_read_decimal(string $raw, float $max, string $message, string $field
 }
 
 /**
- * Read and validate the posted employee fields (used by save). The uploaded file is handled by dt_save_identity_file().
+ * Read and validate the posted employee fields (used by save). Uploaded files are handled by dt_save_identity_file().
  *
- * @return array{id:int,name:string,contact:?string,address:?string,salary:string,commission:string,grname:?string,grcontact:?string,grrel:?string,removefile:bool} Clean fields (empty optional text becomes null, empty salary and commission become 0.00).
+ * @return array{id:int,name:string,contact:string,address:?string,salary:string,commission:string,grname:?string,grcontact:?string,grrel:?string,removefile:bool,removegrantorfile:bool} Clean fields (empty optional text becomes null, empty salary and commission become 0.00).
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_employee_input(): array
 {
-    $id         = max(0, (int)($_POST['employeeid'] ?? 0));
-    $name       = trim((string)($_POST['name'] ?? ''));
-    $contact    = trim((string)($_POST['contact'] ?? ''));
-    $address    = trim((string)($_POST['address'] ?? ''));
-    $rawSalary  = trim((string)($_POST['salary'] ?? ''));
-    $rawComm    = trim((string)($_POST['commissionpercent'] ?? ''));
-    $grName     = trim((string)($_POST['grantorname'] ?? ''));
-    $grContact  = trim((string)($_POST['grantorcontact'] ?? ''));
-    $grRel      = trim((string)($_POST['grantorrelationship'] ?? ''));
-    $removeFile = ((string)($_POST['removefile'] ?? '0')) === '1';
+    $id          = max(0, (int)($_POST['employeeid'] ?? 0));
+    $name        = trim((string)($_POST['name'] ?? ''));
+    $contact     = trim((string)($_POST['contact'] ?? ''));
+    $address     = trim((string)($_POST['address'] ?? ''));
+    $rawSalary   = trim((string)($_POST['salary'] ?? ''));
+    $rawComm     = trim((string)($_POST['commissionpercent'] ?? ''));
+    $grName      = trim((string)($_POST['grantorname'] ?? ''));
+    $grContact   = trim((string)($_POST['grantorcontact'] ?? ''));
+    $grRel       = trim((string)($_POST['grantorrelationship'] ?? ''));
+    $removeFile  = ((string)($_POST['removefile'] ?? '0')) === '1';
+    $removeGrant = ((string)($_POST['removegrantorfile'] ?? '0')) === '1';
 
     if ($name === '') {
         throw new DtFail('Employee name is required.', false, 'name');
     }
     if (mb_strlen($name) > DT_MAX_NAME) {
         throw new DtFail('One of the fields is too long.', false, 'name');
+    }
+    if ($contact === '') {
+        throw new DtFail('Contact is required.', false, 'contact');
     }
     if (mb_strlen($contact) > DT_MAX_CONTACT) {
         throw new DtFail('One of the fields is too long.', false, 'contact');
@@ -466,38 +350,41 @@ function dt_read_employee_input(): array
     if (mb_strlen($grRel) > DT_MAX_GR_REL) {
         throw new DtFail('One of the fields is too long.', false, 'grantorrelationship');
     }
-    if ($grName === '' && ($grContact !== '' || $grRel !== '')) {
-        throw new DtFail('Grantor name is required when grantor details are filled.', false, 'grantorname');
+    if ($grName === '' && ($grContact !== '' || $grRel !== '' || dt_has_upload('grantoridentityfile'))) {
+        throw new DtFail('Grantor name is required when grantor details or a grantor file are filled.', false, 'grantorname');
     }
 
     return [
-        'id'         => $id,
-        'name'       => $name,
-        'contact'    => $contact === '' ? null : $contact,
-        'address'    => $address === '' ? null : $address,
-        'salary'     => $salary,
-        'commission' => $commission,
-        'grname'     => $grName === '' ? null : $grName,
-        'grcontact'  => $grContact === '' ? null : $grContact,
-        'grrel'      => $grRel === '' ? null : $grRel,
-        'removefile' => $removeFile,
+        'id'                => $id,
+        'name'              => $name,
+        'contact'           => $contact,
+        'address'           => $address === '' ? null : $address,
+        'salary'            => $salary,
+        'commission'        => $commission,
+        'grname'            => $grName === '' ? null : $grName,
+        'grcontact'         => $grContact === '' ? null : $grContact,
+        'grrel'             => $grRel === '' ? null : $grRel,
+        'removefile'        => $removeFile,
+        'removegrantorfile' => $removeGrant,
     ];
 }
 
 /**
  * Make sure uploads/employees/ exists (mode 0755) and holds its .htaccess (no listing, no script execution).
  *
+ * @param string $field Upload field name (used for the failure).
+ *
  * @return string Absolute folder path (no trailing slash).
  *
  * @throws DtFail When the folder or the .htaccess cannot be created.
  */
-function dt_ensure_upload_dir(): string
+function dt_ensure_upload_dir(string $field): string
 {
     $dir = __DIR__ . '/../' . DT_UPLOAD_REL;
 
     if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
         dt_log_error('[employees upload] cannot create folder ' . $dir);
-        throw new DtFail('The upload folder could not be created.', false, 'identityfile');
+        throw new DtFail('The upload folder could not be created.', false, $field);
     }
 
     $htaccess = $dir . '/.htaccess';
@@ -508,7 +395,7 @@ function dt_ensure_upload_dir(): string
             . "</FilesMatch>\n";
         if (file_put_contents($htaccess, $rules, LOCK_EX) === false) {
             dt_log_error('[employees upload] cannot write ' . $htaccess);
-            throw new DtFail('The upload folder could not be secured.', false, 'identityfile');
+            throw new DtFail('The upload folder could not be secured.', false, $field);
         }
     }
 
@@ -516,54 +403,56 @@ function dt_ensure_upload_dir(): string
 }
 
 /**
- * Validate and save the uploaded identity file (field "identityfile").
+ * Validate and save an uploaded identity file.
  * Checks the upload error code, is_uploaded_file, the size and the real MIME type (finfo); the extension comes from the MIME type.
+ *
+ * @param string $field Upload field name: identityfile or grantoridentityfile.
  *
  * @return string|null Relative path (uploads/employees/NAME.ext), or null when no file was uploaded.
  *
  * @throws DtFail On an invalid or unsaved file.
  */
-function dt_save_identity_file(): ?string
+function dt_save_identity_file(string $field): ?string
 {
-    $file = $_FILES['identityfile'] ?? null;
-    if (!is_array($file) || !isset($file['error']) || !is_int($file['error']) || $file['error'] === UPLOAD_ERR_NO_FILE) {
+    if (!dt_has_upload($field)) {
         return null;
     }
+    $file = $_FILES[$field];
 
     $tooBig = 'The file is too large (maximum 5 MB).';
     if ($file['error'] === UPLOAD_ERR_INI_SIZE || $file['error'] === UPLOAD_ERR_FORM_SIZE) {
-        throw new DtFail($tooBig, false, 'identityfile');
+        throw new DtFail($tooBig, false, $field);
     }
     if ($file['error'] !== UPLOAD_ERR_OK) {
-        throw new DtFail('The file could not be uploaded. Please try again.', false, 'identityfile');
+        throw new DtFail('The file could not be uploaded. Please try again.', false, $field);
     }
 
     $tmp = (string)($file['tmp_name'] ?? '');
     if ($tmp === '' || !is_uploaded_file($tmp)) {
-        throw new DtFail('The file could not be uploaded. Please try again.', false, 'identityfile');
+        throw new DtFail('The file could not be uploaded. Please try again.', false, $field);
     }
 
     $size = filesize($tmp);
     if ($size === false || $size <= 0) {
-        throw new DtFail('The file is empty.', false, 'identityfile');
+        throw new DtFail('The file is empty.', false, $field);
     }
     if ($size > DT_MAX_FILE_BYTES) {
-        throw new DtFail($tooBig, false, 'identityfile');
+        throw new DtFail($tooBig, false, $field);
     }
 
     $finfo = new finfo(FILEINFO_MIME_TYPE);
     $mime  = $finfo->file($tmp);
     if (!is_string($mime) || !isset(DT_FILE_TYPES[$mime])) {
-        throw new DtFail('Only PDF, JPG, JPEG or PNG files are allowed.', false, 'identityfile');
+        throw new DtFail('Only PDF, JPG, JPEG or PNG files are allowed.', false, $field);
     }
 
-    $dir    = dt_ensure_upload_dir();
+    $dir    = dt_ensure_upload_dir($field);
     $name   = bin2hex(random_bytes(16)) . '.' . DT_FILE_TYPES[$mime];
     $target = $dir . '/' . $name;
 
     if (!move_uploaded_file($tmp, $target)) {
         dt_log_error('[employees upload] move_uploaded_file failed for ' . $target);
-        throw new DtFail('The file could not be saved. Please try again.', false, 'identityfile');
+        throw new DtFail('The file could not be saved. Please try again.', false, $field);
     }
     @chmod($target, 0644);
 
@@ -595,12 +484,24 @@ function dt_delete_identity_file(?string $relative): void
 }
 
 /**
+ * Normalise a stored file path (empty text becomes null).
+ *
+ * @param mixed $value Value read from the database.
+ *
+ * @return string|null Path or null.
+ */
+function dt_path_or_null(mixed $value): ?string
+{
+    return is_string($value) && $value !== '' ? $value : null;
+}
+
+/**
  * Load and lock (FOR UPDATE) an employee row. Call inside a transaction.
  *
  * @param PDO $pdo Connection.
  * @param int $id  Employee id.
  *
- * @return array<string,mixed> Row (id, name, identityfile).
+ * @return array<string,mixed> Row (id, name, identityfile, grantoridentityfile).
  *
  * @throws DtFail When not found.
  */
@@ -609,7 +510,8 @@ function dt_lock_employee(PDO $pdo, int $id): array
     $s   = BF_EMPLOYEES;
     $row = dt_q(
         $pdo,
-        "SELECT `{$s['id']}` AS id, `{$s['name']}` AS name, `{$s['identityfile']}` AS identityfile FROM `{$s['table']}` WHERE `{$s['id']}` = :id FOR UPDATE",
+        "SELECT `{$s['id']}` AS id, `{$s['name']}` AS name, `{$s['identityfile']}` AS identityfile, `{$s['grantoridentityfile']}` AS grantoridentityfile
+           FROM `{$s['table']}` WHERE `{$s['id']}` = :id FOR UPDATE",
         ['id' => $id]
     )->fetch();
     if (!is_array($row)) {
@@ -617,6 +519,31 @@ function dt_lock_employee(PDO $pdo, int $id): array
     }
 
     return $row;
+}
+
+/**
+ * Make sure no other employee has this contact (the unique key stays the final safeguard).
+ *
+ * @param PDO    $pdo     Connection.
+ * @param string $contact Trimmed contact.
+ * @param int    $selfId  Employee being edited (0 when adding).
+ *
+ * @return void
+ *
+ * @throws DtFail When another employee already uses the contact.
+ */
+function dt_assert_contact_free(PDO $pdo, string $contact, int $selfId): void
+{
+    $s     = BF_EMPLOYEES;
+    $taken = dt_q(
+        $pdo,
+        "SELECT `{$s['id']}` FROM `{$s['table']}` WHERE `{$s['contact']}` = :c AND `{$s['id']}` <> :id LIMIT 1",
+        ['c' => $contact, 'id' => $selfId]
+    )->fetchColumn();
+
+    if ($taken !== false) {
+        throw new DtFail('This contact is already used by another employee.', false, 'contact');
+    }
 }
 
 /**
@@ -653,7 +580,7 @@ function dt_count_references(PDO $pdo, int $id): array
 }
 
 /**
- * Write an employee activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard).
+ * Write an employee activity row (call before commit) with the signed-in user.
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -665,8 +592,8 @@ function dt_log_employee(PDO $pdo, string $action, string $text): void
 {
     dt_q(
         $pdo,
-        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (NULL, :a, :d, NOW())',
-        ['a' => $action, 'd' => mb_substr($text, 0, 255)]
+        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
+        ['u' => dt_current_user_id(), 'a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
 }
 
@@ -688,7 +615,8 @@ function dt_act_list(PDO $pdo): array
         $pdo,
         "SELECT `{$s['id']}` AS employeeid, `{$s['name']}` AS name, `{$s['contact']}` AS contact, `{$s['address']}` AS address,
                 `{$s['identityfile']}` AS identityfile, `{$s['salary']}` AS salary, `{$s['commissionpercent']}` AS commissionpercent,
-                `{$s['grantorname']}` AS grantorname, `{$s['grantorcontact']}` AS grantorcontact, `{$s['grantorrelationship']}` AS grantorrelationship
+                `{$s['grantorname']}` AS grantorname, `{$s['grantorcontact']}` AS grantorcontact,
+                `{$s['grantorrelationship']}` AS grantorrelationship, `{$s['grantoridentityfile']}` AS grantoridentityfile
            FROM `{$s['table']}` ORDER BY `{$s['id']}` ASC"
     )->fetchAll();
 
@@ -705,6 +633,7 @@ function dt_act_list(PDO $pdo): array
             'grantorname'         => (string)($r['grantorname'] ?? ''),
             'grantorcontact'      => (string)($r['grantorcontact'] ?? ''),
             'grantorrelationship' => (string)($r['grantorrelationship'] ?? ''),
+            'grantoridentityfile' => (string)($r['grantoridentityfile'] ?? ''),
         ];
     }
 
@@ -712,43 +641,72 @@ function dt_act_list(PDO $pdo): array
 }
 
 /**
- * Add (id = 0) or edit an employee (one transaction). A new identity file is saved before the transaction,
- * removed again when the transaction fails; a replaced or removed old file is deleted only after the commit.
+ * Add (id = 0) or edit an employee (one transaction). New identity files are saved before the transaction and
+ * removed again when the transaction fails; replaced or removed old files are deleted only after the commit.
  *
  * @param PDO $pdo Connection.
  *
  * @return array<string,mixed> Payload.
  *
- * @throws DtFail On invalid input, an invalid file or a missing row.
+ * @throws DtFail On invalid input, an invalid file, a used contact or a missing row.
  */
 function dt_act_save(PDO $pdo): array
 {
-    $d       = dt_read_employee_input();
-    $s       = BF_EMPLOYEES;
-    $newFile = dt_save_identity_file();
+    $d = dt_read_employee_input();
+    $s = BF_EMPLOYEES;
+
+    $newFile  = null;
+    $newGrant = null;
 
     try {
-        $result = dt_transaction(static function (PDO $pdo) use ($d, $s, $newFile): array {
+        $newFile  = dt_save_identity_file('identityfile');
+        $newGrant = dt_save_identity_file('grantoridentityfile');
+
+        $result = dt_transaction(static function (PDO $pdo) use ($d, $s, $newFile, $newGrant): array {
+            $old      = null;
+            $oldGrant = null;
+
             if ($d['id'] > 0) {
-                $row = dt_lock_employee($pdo, $d['id']);
-                $old = (is_string($row['identityfile'] ?? null) && $row['identityfile'] !== '') ? $row['identityfile'] : null;
+                $row      = dt_lock_employee($pdo, $d['id']);
+                $old      = dt_path_or_null($row['identityfile'] ?? null);
+                $oldGrant = dt_path_or_null($row['grantoridentityfile'] ?? null);
+            }
 
-                $fileValue = $old;
-                $cleanup   = null;
-                if ($newFile !== null) {
-                    $fileValue = $newFile;
-                    $cleanup   = $old;
-                } elseif ($d['removefile']) {
-                    $fileValue = null;
-                    $cleanup   = $old;
-                }
+            dt_assert_contact_free($pdo, $d['contact'], $d['id']);
 
+            $cleanup = [];
+
+            // Employee file: new file replaces, "remove" clears, otherwise keep.
+            $fileValue = $old;
+            if ($newFile !== null) {
+                $fileValue = $newFile;
+                $cleanup[] = $old;
+            } elseif ($d['removefile']) {
+                $fileValue = null;
+                $cleanup[] = $old;
+            }
+
+            // Grantor file: no grantor name means no grantor file at all.
+            $grantValue = $oldGrant;
+            if ($d['grname'] === null) {
+                $grantValue = null;
+                $cleanup[]  = $oldGrant;
+            } elseif ($newGrant !== null) {
+                $grantValue = $newGrant;
+                $cleanup[]  = $oldGrant;
+            } elseif ($d['removegrantorfile']) {
+                $grantValue = null;
+                $cleanup[]  = $oldGrant;
+            }
+
+            if ($d['id'] > 0) {
                 dt_q(
                     $pdo,
                     "UPDATE `{$s['table']}`
                         SET `{$s['name']}` = :n, `{$s['contact']}` = :c, `{$s['address']}` = :a, `{$s['identityfile']}` = :f,
                             `{$s['salary']}` = :s, `{$s['commissionpercent']}` = :cm,
-                            `{$s['grantorname']}` = :gn, `{$s['grantorcontact']}` = :gc, `{$s['grantorrelationship']}` = :gr
+                            `{$s['grantorname']}` = :gn, `{$s['grantorcontact']}` = :gc, `{$s['grantorrelationship']}` = :gr,
+                            `{$s['grantoridentityfile']}` = :gf
                       WHERE `{$s['id']}` = :id",
                     [
                         'n'  => $d['name'],
@@ -760,6 +718,7 @@ function dt_act_save(PDO $pdo): array
                         'gn' => $d['grname'],
                         'gc' => $d['grcontact'],
                         'gr' => $d['grrel'],
+                        'gf' => $grantValue,
                         'id' => $d['id'],
                     ]
                 );
@@ -773,36 +732,40 @@ function dt_act_save(PDO $pdo): array
                 "INSERT INTO `{$s['table']}`
                     (`{$s['name']}`, `{$s['contact']}`, `{$s['address']}`, `{$s['identityfile']}`,
                      `{$s['salary']}`, `{$s['commissionpercent']}`,
-                     `{$s['grantorname']}`, `{$s['grantorcontact']}`, `{$s['grantorrelationship']}`)
-                 VALUES (:n, :c, :a, :f, :s, :cm, :gn, :gc, :gr)",
+                     `{$s['grantorname']}`, `{$s['grantorcontact']}`, `{$s['grantorrelationship']}`, `{$s['grantoridentityfile']}`)
+                 VALUES (:n, :c, :a, :f, :s, :cm, :gn, :gc, :gr, :gf)",
                 [
                     'n'  => $d['name'],
                     'c'  => $d['contact'],
                     'a'  => $d['address'],
-                    'f'  => $newFile,
+                    'f'  => $fileValue,
                     's'  => $d['salary'],
                     'cm' => $d['commission'],
                     'gn' => $d['grname'],
                     'gc' => $d['grcontact'],
                     'gr' => $d['grrel'],
+                    'gf' => $grantValue,
                 ]
             );
             dt_log_employee($pdo, 'Add', 'Employee added: ' . $d['name']);
 
-            return ['payload' => ['success' => true, 'message' => 'Employee added successfully.'], 'cleanup' => null];
+            return ['payload' => ['success' => true, 'message' => 'Employee added successfully.'], 'cleanup' => $cleanup];
         });
     } catch (Throwable $e) {
-        dt_delete_identity_file($newFile); // no orphan file after a failed save
+        dt_delete_identity_file($newFile);  // no orphan files after a failed save
+        dt_delete_identity_file($newGrant);
         throw $e;
     }
 
-    dt_delete_identity_file($result['cleanup']); // old file goes only after the commit
+    foreach ($result['cleanup'] as $oldPath) {
+        dt_delete_identity_file($oldPath); // old files go only after the commit
+    }
 
     return $result['payload'];
 }
 
 /**
- * Delete an employee unless other records use it (one transaction), then delete its identity file from disk.
+ * Delete an employee unless other records use it (one transaction), then delete both identity files from disk.
  *
  * @param PDO $pdo Connection.
  *
@@ -826,12 +789,15 @@ function dt_act_delete(PDO $pdo): array
         dt_q($pdo, "DELETE FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $id]);
         dt_log_employee($pdo, 'Delete', 'Employee deleted: ' . $row['name']);
 
-        $file = (is_string($row['identityfile'] ?? null) && $row['identityfile'] !== '') ? $row['identityfile'] : null;
-
-        return ['payload' => ['success' => true, 'message' => 'Employee deleted successfully.'], 'cleanup' => $file];
+        return [
+            'payload' => ['success' => true, 'message' => 'Employee deleted successfully.'],
+            'cleanup' => [dt_path_or_null($row['identityfile'] ?? null), dt_path_or_null($row['grantoridentityfile'] ?? null)],
+        ];
     });
 
-    dt_delete_identity_file($result['cleanup']); // file goes only after the commit
+    foreach ($result['cleanup'] as $oldPath) {
+        dt_delete_identity_file($oldPath); // files go only after the commit
+    }
 
     return $result['payload'];
 }
@@ -844,17 +810,22 @@ function dt_act_delete(PDO $pdo): array
 function dt_handle_post(): never
 {
     if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
-        dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
+        dt_send_json(dt_fail('Invalid security token. Refresh the page.'), 403);
     }
 
     $handlers = ['list' => 'dt_act_list', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete'];
     $action   = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
-        dt_json(dt_fail('Unknown action.'), 400);
+        dt_send_json(dt_fail('Unknown action.'), 400);
+    }
+
+    // $_SESSION stays readable after this; releasing the lock keeps other requests of the user fast.
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
     }
 
     try {
-        dt_json($handlers[$action](dt_pdo()));
+        dt_send_json($handlers[$action](dt_pdo()));
     } catch (DtFail $e) {
         $out = dt_fail($e->getMessage());
         if ($e->blocked) {
@@ -863,21 +834,25 @@ function dt_handle_post(): never
         if ($e->field !== '') {
             $out['field'] = $e->field;
         }
-        dt_json($out);
+        dt_send_json($out);
     } catch (PDOException $e) {
         dt_log_error('[employees ' . $action . '] ' . dt_describe_throwable($e));
-        if ($e->getCode() === '23000' && $action === 'delete') {
-            dt_json(['success' => false, 'blocked' => true, 'message' => 'Cannot delete: the employee is used in other records.']);
+        $driverCode = (int)($e->errorInfo[1] ?? 0);
+        if ($e->getCode() === '23000' && $action === 'save' && $driverCode === 1062) {
+            dt_send_json(['success' => false, 'message' => 'This contact is already used by another employee.', 'field' => 'contact']);
         }
-        dt_json(dt_fail('Server error. Please try again.'), 500);
+        if ($e->getCode() === '23000' && $action === 'delete') {
+            dt_send_json(['success' => false, 'blocked' => true, 'message' => 'Cannot delete: the employee is used in other records.']);
+        }
+        dt_send_json(dt_fail('Server error. Please try again.'), 500);
     } catch (Throwable $e) {
         dt_log_error('[employees ' . $action . '] ' . dt_describe_throwable($e));
-        dt_json(dt_fail('Server error. Please try again.'), 500);
+        dt_send_json(dt_fail('Server error. Please try again.'), 500);
     }
 }
 
 /* ================================================================
- * 5. HTML SHELL (same look as shareholders.php): CSS, head, topbar, sidebar, footer
+ * 5. HTML SHELL (same look as lenders.php): CSS, head, topbar, sidebar, footer
  * ============================================================== */
 
 /**
@@ -1234,21 +1209,21 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
-            $isPeople = ($key === 'people'); ?>
+        <?php foreach ($p['nav'] as $item):
+            $isPeople = ($item['key'] === 'people'); ?>
             <li>
-                <?php if ($subs): ?>
-                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($label) ?>" aria-expanded="<?= $isPeople ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($key) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span><?= dt_icon('caret') ?>
+                <?php if ($item['subs']): ?>
+                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($item['label']) ?>" aria-expanded="<?= $isPeople ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($item['key']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span><?= dt_icon('caret') ?>
                     </button>
-                    <div class="sub<?= $isPeople ? ' show' : '' ?>" id="sub-<?= dt_e($key) ?>">
-                        <?php foreach ($subs as [$subLabel, $subPage]): ?>
-                            <a href="<?= dt_e($subPage) ?>"<?= ($isPeople && $subPage === 'employees.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($subLabel) ?></span></a>
+                    <div class="sub<?= $isPeople ? ' show' : '' ?>" id="sub-<?= dt_e($item['key']) ?>">
+                        <?php foreach ($item['subs'] as $sub): ?>
+                            <a href="<?= dt_e($sub['page']) ?>"<?= ($isPeople && $sub['page'] === 'employees.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($sub['label']) ?></span></a>
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
+                    <a href="<?= dt_e($item['page']) ?>" title="<?= dt_e($item['label']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span>
                     </a>
                 <?php endif; ?>
             </li>
@@ -1317,7 +1292,8 @@ function dt_view_list(): void
                       <th>Grantor</th>
                       <th>Relationship</th>
                       <th>Grantor Contact</th>
-                      <th>Identity</th>
+                      <th>Employee ID</th>
+                      <th>Grantor ID</th>
                       <th class="px120 text-center">Action</th>
                     </tr>
                   </thead>
@@ -1356,9 +1332,9 @@ function dt_modal_employee(): void
               <div class="invalid-feedback" id="eNameFb">Employee name is required.</div>
             </div>
             <div class="form-group col-md-6">
-              <label for="eContact">Contact</label>
-              <input type="text" class="form-control" id="eContact" maxlength="<?= DT_MAX_CONTACT ?>" aria-describedby="eContactFb">
-              <div class="invalid-feedback" id="eContactFb">One of the fields is too long.</div>
+              <label for="eContact">Contact <span class="req">*</span></label>
+              <input type="text" class="form-control" id="eContact" maxlength="<?= DT_MAX_CONTACT ?>" required aria-describedby="eContactFb">
+              <div class="invalid-feedback" id="eContactFb">Contact is required.</div>
             </div>
           </div>
           <div class="form-group">
@@ -1367,7 +1343,7 @@ function dt_modal_employee(): void
             <div class="invalid-feedback" id="eAddressFb">One of the fields is too long.</div>
           </div>
           <div class="form-group mb-0">
-            <label for="eFile">Identity document file</label>
+            <label for="eFile">Employee identity document file</label>
             <div id="eCurrent" class="current-file mb-1" hidden>
               Current file: <span id="eCurrentName"></span>
               <div class="custom-control custom-checkbox mt-1">
@@ -1397,21 +1373,34 @@ function dt_modal_employee(): void
 
           <h6 class="form-section-title spaced">Grantor</h6>
           <div class="form-row">
-            <div class="form-group col-md-4 mb-0">
+            <div class="form-group col-md-4">
               <label for="eGrantorName">Grantor name</label>
               <input type="text" class="form-control" id="eGrantorName" maxlength="<?= DT_MAX_GRANTOR ?>" aria-describedby="eGrantorNameFb">
-              <div class="invalid-feedback" id="eGrantorNameFb">Grantor name is required when grantor details are filled.</div>
+              <div class="invalid-feedback" id="eGrantorNameFb">Grantor name is required when grantor details or a grantor file are filled.</div>
             </div>
-            <div class="form-group col-md-4 mb-0">
+            <div class="form-group col-md-4">
               <label for="eGrantorContact">Grantor contact</label>
               <input type="text" class="form-control" id="eGrantorContact" maxlength="<?= DT_MAX_GR_CONTACT ?>" aria-describedby="eGrantorContactFb">
               <div class="invalid-feedback" id="eGrantorContactFb">One of the fields is too long.</div>
             </div>
-            <div class="form-group col-md-4 mb-0">
+            <div class="form-group col-md-4">
               <label for="eGrantorRelationship">Relationship</label>
               <input type="text" class="form-control" id="eGrantorRelationship" maxlength="<?= DT_MAX_GR_REL ?>" placeholder="father, brother, friend..." aria-describedby="eGrantorRelationshipFb">
               <div class="invalid-feedback" id="eGrantorRelationshipFb">One of the fields is too long.</div>
             </div>
+          </div>
+          <div class="form-group mb-0">
+            <label for="gFile">Grantor identity document file</label>
+            <div id="gCurrent" class="current-file mb-1" hidden>
+              Current file: <span id="gCurrentName"></span>
+              <div class="custom-control custom-checkbox mt-1">
+                <input type="checkbox" class="custom-control-input" id="gRemoveFile">
+                <label class="custom-control-label" for="gRemoveFile">Remove file</label>
+              </div>
+            </div>
+            <input type="file" class="form-control-file" id="gFile" accept=".pdf,.jpg,.jpeg,.png" aria-describedby="gFileNote gFileFb">
+            <div class="file-note" id="gFileNote">PDF, JPG, JPEG or PNG, maximum 5 MB. Needs a grantor name.</div>
+            <div class="invalid-feedback" id="gFileFb">Only PDF, JPG, JPEG or PNG files are allowed.</div>
           </div>
         </div>
         <div class="modal-footer">
@@ -1457,10 +1446,12 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (People > Employees = menu 6, submenu 4) = 403 page (POST = JSON 403).
  * ============================================================== */
 
-dt_security_headers();
+dt_require_login();
+dt_require_permission(6, 4);
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1470,79 +1461,89 @@ if ($method === 'POST') {
 
 if (!in_array($method, ['GET', 'HEAD'], true)) {
     header('Allow: GET, HEAD, POST');
-    dt_json(dt_fail('Method not allowed.'), 405);
+    dt_send_json(dt_fail('Method not allowed.'), 405);
 }
 
 /* ---------- GET: collect everything the page needs, then release the session ---------- */
 
 $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
-$userName   = 'Administrator';
-$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$userName   = trim((string)($_SESSION['name'] ?? ''));
+$userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
+$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
+
+/**
+ * Sidebar (same definition and permission ids as pages/dashboard.php).
+ * ALL pages live flat in pages/, so every link is just a file name.
+ *
+ * @var list<array<string,mixed>> $allNavigation
+ */
+$allNavigation = [
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
+        ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
+        ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
+        ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
+        ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
+        ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+    ]],
+    ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
+        ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
+        ['label' => 'Customer Deposit',  'page' => 'customerdeposit.php', 'submenu' => 9],
+        ['label' => 'Payments',          'page' => 'payments.php',        'submenu' => 3],
+        ['label' => 'Expenses',          'page' => 'expenses.php',        'submenu' => 4],
+        ['label' => 'Account Transfer',  'page' => 'accounttransfer.php', 'submenu' => 5],
+        ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
+        ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
+        ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
+        ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+    ]],
+    ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
+        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+    ]],
+    ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
+];
+$navigation = dt_filter_navigation($allNavigation);
+
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
+];
+$userMenu = array_values(array_filter(
+    $allUserMenu,
+    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+));
+
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-
-/**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
- *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
- */
-$navigation = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -1699,7 +1700,12 @@ $n         = dt_n();
       return $('<div>').text(s == null ? '' : s).html();
     }
 
+    // A 401 means the session ended: go back to the login page.
     function apiFail(xhr) {
+      if (xhr && xhr.status === 401) {
+        window.location.href = '../login.php';
+        return;
+      }
       var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
       toastr.error(msg);
     }
@@ -1724,6 +1730,12 @@ $n         = dt_n();
         return type === 'display' || type === 'export' ? v.toFixed(2) + (suffix || '') : v;
       };
     }
+
+    // Identity file button (opens the file in a new tab) or "No file"
+    function fileButton(path, label) {
+      if (!path) { return '<span class="text-muted">No file</span>'; }
+      return '<a class="btn btn-secondary act-btn" href="' + esc(encodeURI('../' + path)) + '" target="_blank" rel="noopener"><i class="fas fa-id-card" aria-hidden="true"></i> ' + label + '</a>';
+    }
 </script>
 
 <!-- ===================== Page JavaScript ===================== -->
@@ -1737,7 +1749,10 @@ $n         = dt_n();
         type: 'POST',
         data: function (d) { d.action = 'list'; d.csrf_token = CSRF; },
         dataSrc: 'data',
-        error: function (xhr) { if (window.console) { console.warn('employees list request failed (HTTP ' + (xhr && xhr.status) + ')'); } }
+        error: function (xhr) {
+          if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
+          if (window.console) { console.warn('employees list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+        }
       },
       columns: [
         { data: 'employeeid' },
@@ -1749,13 +1764,8 @@ $n         = dt_n();
         { data: 'grantorname',         render: function (d) { return esc(d); } },
         { data: 'grantorrelationship', render: function (d) { return esc(d); } },
         { data: 'grantorcontact',      render: function (d) { return esc(d); } },
-        {
-          data: 'identityfile', orderable: false, searchable: false,
-          render: function (d) {
-            if (!d) { return '<span class="text-muted">No file</span>'; }
-            return '<a class="btn btn-secondary act-btn" href="' + encodeURI('../' + d) + '" target="_blank" rel="noopener"><i class="fas fa-id-card" aria-hidden="true"></i> View</a>';
-          }
-        },
+        { data: 'identityfile',        orderable: false, searchable: false, render: function (d, type) { return type === 'display' ? fileButton(d, 'Employee ID') : (d ? 'Yes' : 'No'); } },
+        { data: 'grantoridentityfile', orderable: false, searchable: false, render: function (d, type) { return type === 'display' ? fileButton(d, 'Grantor ID') : (d ? 'Yes' : 'No'); } },
         {
           data: null, orderable: false, searchable: false, className: 'text-center',
           render: function () {
@@ -1792,7 +1802,8 @@ $n         = dt_n();
       commissionpercent: '#eCommission',
       grantorname: '#eGrantorName',
       grantorcontact: '#eGrantorContact',
-      grantorrelationship: '#eGrantorRelationship'
+      grantorrelationship: '#eGrantorRelationship',
+      grantoridentityfile: '#gFile'
     };
     var DEFAULT_FB = {};
     $.each(FIELDS, function (key, sel) { DEFAULT_FB[key] = $(sel + 'Fb').text(); });
@@ -1830,6 +1841,17 @@ $n         = dt_n();
       return isNaN(v) || !isFinite(v) || v < 0 || v > max;
     }
 
+    /* Show the "current file" block of a file field */
+    function showCurrent(prefix, path) {
+      if (path) {
+        $('#' + prefix + 'CurrentName').text(path.split('/').pop());
+        $('#' + prefix + 'Current').prop('hidden', false);
+      } else {
+        $('#' + prefix + 'CurrentName').text('');
+        $('#' + prefix + 'Current').prop('hidden', true);
+      }
+    }
+
     /* ---------- Add / Edit modal ---------- */
     function openEmployeeModal(d) {
       $('#employeeForm')[0].reset();
@@ -1843,14 +1865,9 @@ $n         = dt_n();
       $('#eGrantorName').val(d ? d.grantorname : '');
       $('#eGrantorContact').val(d ? d.grantorcontact : '');
       $('#eGrantorRelationship').val(d ? d.grantorrelationship : '');
-      $('#eRemoveFile').prop('checked', false);
-      if (d && d.identityfile) {
-        $('#eCurrentName').text(d.identityfile.split('/').pop());
-        $('#eCurrent').prop('hidden', false);
-      } else {
-        $('#eCurrentName').text('');
-        $('#eCurrent').prop('hidden', true);
-      }
+      $('#eRemoveFile, #gRemoveFile').prop('checked', false);
+      showCurrent('e', d ? d.identityfile : '');
+      showCurrent('g', d ? d.grantoridentityfile : '');
       $('#employeeModalTitle').text(d ? 'Edit Employee' : 'Add Employee');
       $('#employeeModal').modal('show');
     }
@@ -1860,10 +1877,11 @@ $n         = dt_n();
     $('#employeeModal').on('shown.bs.modal', function () { $('#eName').trigger('focus'); });
     $('#employeeForm input').on('input change', function () { $(this).removeClass('is-invalid'); });
 
-    $('#eFile').on('change', function () {
+    $('#eFile, #gFile').on('change', function () {
+      var key = (this.id === 'eFile') ? 'identityfile' : 'grantoridentityfile';
       var problem = fileProblem(this.files[0]);
       if (problem) {
-        markInvalid('identityfile', problem);
+        markInvalid(key, problem);
         this.value = '';
       }
     });
@@ -1882,9 +1900,14 @@ $n         = dt_n();
       var grContact  = $.trim($('#eGrantorContact').val());
       var grRel      = $.trim($('#eGrantorRelationship').val());
       var file       = $('#eFile')[0].files[0] || null;
+      var grFile     = $('#gFile')[0].files[0] || null;
 
       if (name === '') {
         $(markInvalid('name')).trigger('focus');
+        return;
+      }
+      if (contact === '') {
+        $(markInvalid('contact')).trigger('focus');
         return;
       }
       var problem = fileProblem(file);
@@ -1900,8 +1923,13 @@ $n         = dt_n();
         $(markInvalid('commissionpercent')).trigger('focus');
         return;
       }
-      if (grName === '' && (grContact !== '' || grRel !== '')) {
+      if (grName === '' && (grContact !== '' || grRel !== '' || grFile)) {
         $(markInvalid('grantorname')).trigger('focus');
+        return;
+      }
+      problem = fileProblem(grFile);
+      if (problem) {
+        $(markInvalid('grantoridentityfile', problem)).trigger('focus');
         return;
       }
 
@@ -1917,7 +1945,9 @@ $n         = dt_n();
       fd.append('grantorcontact', grContact);
       fd.append('grantorrelationship', grRel);
       fd.append('removefile', $('#eRemoveFile').is(':checked') ? '1' : '0');
+      fd.append('removegrantorfile', $('#gRemoveFile').is(':checked') ? '1' : '0');
       if (file) { fd.append('identityfile', file); }
+      if (grFile) { fd.append('grantoridentityfile', grFile); }
 
       var $btn = $('#btnSaveEmployee').prop('disabled', true);
       apiForm(fd).done(function (res) {

@@ -144,6 +144,16 @@ const DT_JOURNAL_TYPES = [
 const DT_JOURNAL_OPENING = 'livestockopening'; // journalentries.sourcetype of the opening stock entry (varchar(20))
 
 const DT_ROLE_INFO = [
+    'inventory'  => ['types' => ['Assets'],    'role' => 'inventory'],
+    'receivable' => ['types' => ['Assets'],    'role' => 'receivable'],
+    'payable'    => ['types' => ['Liability'], 'role' => 'payable'],
+    'revenue'    => ['types' => ['Revenue'],   'role' => 'sales_revenue'],
+    'cogs'       => ['types' => ['Expense'],   'role' => 'cogs'],
+    'equity'     => ['types' => ['Equity'],    'role' => 'opening_equity'],
+];
+
+/** Old version (hard-coded default codes), never used (delete it when you want). */
+const DT_ROLE_INFO_V1 = [
     'inventory'  => ['types' => ['Assets'],    'default' => DT_ACC_LIVESTOCK],
     'receivable' => ['types' => ['Assets'],    'default' => DT_ACC_RECEIVABLE],
     'payable'    => ['types' => ['Liability'], 'default' => DT_ACC_PAYABLE],
@@ -413,6 +423,7 @@ const DT_BALANCE_SOURCES = [
     ['accounttransfers', 'toaccountid', 1],
     ['accounttransfers', 'fromaccountid', -1],
     ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
     ['salerefunds', 'accountid', -1],
 ];
 
@@ -1979,7 +1990,30 @@ function dt_log_purchase(PDO $pdo, string $action, string $text): void
  *
  * @throws DtFail When the account is missing, OFF or of the wrong type (nothing is saved).
  */
-function dt_journal_account(PDO $pdo, string $code): int
+function dt_journal_account(PDO $pdo, string $role): int
+{
+    $info = DT_ROLE_INFO[$role] ?? null;
+    if ($info === null) {
+        throw new RuntimeException('Unknown journal role: ' . $role);
+    }
+    $rows = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accounttype FROM accounts a
+          WHERE a.accountrole = :r AND a.status = 'ON'
+            AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)",
+        ['r' => $info['role']]
+    )->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    foreach ($rows as $r) {
+        if (in_array((string)$r['accounttype'], $info['types'], true)) {
+            return (int)$r['accountid'];
+        }
+    }
+    throw new DtFail('Accounting setup error: no active posting account with the role "' . $info['role'] . '" exists in the Chart of Accounts. Nothing was saved.');
+}
+
+/** Old version (by code), never called (delete it when you want). */
+function dt_journal_account_old(PDO $pdo, string $code): int
 {
     $row = dt_q($pdo, 'SELECT accountid, accounttype, status FROM accounts WHERE code = :c LIMIT 1', ['c' => $code])->fetch();
     if (!is_array($row) || strtoupper((string)$row['status']) !== 'ON') {
@@ -2034,6 +2068,27 @@ function dt_journal_post(PDO $pdo, string $sourceType, int $sourceId, string $da
     }
     if ($clean === []) {
         return 0;
+    }
+    $ids = [];
+    foreach ($clean as $l) {
+        $ids[$l['account']] = true;
+    }
+    $marks  = [];
+    $params = [];
+    foreach (array_keys($ids) as $k => $accId) {
+        $marks[]          = ':g' . $k;
+        $params['g' . $k] = (int)$accId;
+    }
+    $group = dt_q(
+        $pdo,
+        'SELECT p.code, p.accountname FROM accounts p
+          WHERE p.accountid IN (' . implode(', ', $marks) . ')
+            AND EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = p.accountid)
+          ORDER BY p.code ASC LIMIT 1',
+        $params
+    )->fetch();
+    if (is_array($group)) {
+        throw new DtFail('Accounting setup error: ' . $group['code'] . ' ' . $group['accountname'] . ' is a group account. Post to one of its sub-accounts. Nothing was saved.');
     }
     if ($debit !== $credit) {
         throw new DtFail('Journal is not balanced (debit ' . dt_format_minor($debit) . ', credit ' . dt_format_minor($credit) . '). Nothing was saved.');
@@ -2111,6 +2166,43 @@ function dt_journal_purchase_lines(array $lines, int $paid, int $payAccountId, i
 
 /** Validate one chosen journal account (exists, ON, right type for its role). Returns the id, or 0 when not needed and not chosen. */
 function dt_pick_account(PDO $pdo, int $id, string $role, bool $needed, string $label, string $field): int
+{
+    if ($id <= 0) {
+        if ($needed) {
+            throw new DtFail($label . ' is required.', false, $field);
+        }
+
+        return 0;
+    }
+    $row = dt_q(
+        $pdo,
+        'SELECT a.accounttype, a.status, a.accountrole,
+                (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The selected ' . $label . ' does not exist.', false, $field);
+    }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected ' . $label . ' is OFF in the Chart of Accounts.', false, $field);
+    }
+    $types = DT_ROLE_INFO[$role]['types'];
+    if (!in_array((string)$row['accounttype'], $types, true)) {
+        throw new DtFail('The ' . $label . ' must be of type ' . implode(' or ', $types) . '.', false, $field);
+    }
+    if ((string)($row['accountrole'] ?? '') !== DT_ROLE_INFO[$role]['role']) {
+        throw new DtFail('The ' . $label . ' must be an account with the role "' . DT_ROLE_INFO[$role]['role'] . '" in the Chart of Accounts.', false, $field);
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The ' . $label . ' is a group account. Select one of its sub-accounts.', false, $field);
+    }
+
+    return $id;
+}
+
+/** Old version (type only), never called (delete it when you want). */
+function dt_pick_account_old(PDO $pdo, int $id, string $role, bool $needed, string $label, string $field): int
 {
     if ($id <= 0) {
         if ($needed) {
@@ -2210,7 +2302,7 @@ function dt_invoice_cost_by_inventory(PDO $pdo, int $invoiceId): array
         if ($cost <= 0) {
             continue;
         }
-        $acc       = (int)$r['acc'] > 0 ? (int)$r['acc'] : dt_journal_account($pdo, DT_ACC_LIVESTOCK);
+        $acc       = (int)$r['acc'] > 0 ? (int)$r['acc'] : dt_journal_account($pdo, 'inventory');
         $out[$acc] = ($out[$acc] ?? 0) + $cost;
     }
     ksort($out);
@@ -2220,6 +2312,45 @@ function dt_invoice_cost_by_inventory(PDO $pdo, int $invoiceId): array
 
 /** Active accounts for the journal selects, by type, and the default account id of every role (matched by the old codes). */
 function dt_lookup_journal_accounts(PDO $pdo): array
+{
+    $typeKeys = ['Assets' => 'assets', 'Liability' => 'liability', 'Expense' => 'expense'];
+    $lists    = [
+        'assets' => [], 'liability' => [], 'expense' => [],
+        'inventory' => [], 'receivable' => [], 'payable' => [], 'revenue' => [], 'cogs' => [], 'equity' => [],
+    ];
+    $rows = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accountname, a.accounttype, a.accountrole,
+                (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a
+          WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Equity', 'Revenue', 'Expense')"
+    )->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    foreach ($rows as $r) {
+        $item = ['accountid' => (int)$r['accountid'], 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname']];
+        $type = (string)$r['accounttype'];
+        if (isset($typeKeys[$type])) {
+            $lists[$typeKeys[$type]][] = $item;
+        }
+        if ((int)$r['kids'] > 0) {
+            continue; // group accounts are never posted to
+        }
+        foreach (DT_ROLE_INFO as $key => $info) {
+            if ((string)($r['accountrole'] ?? '') === $info['role'] && in_array($type, $info['types'], true)) {
+                $lists[$key][] = $item;
+            }
+        }
+    }
+    $defaults = [];
+    foreach (DT_ROLE_INFO as $role => $info) {
+        $defaults[$role] = (int)($lists[$role][0]['accountid'] ?? 0);
+    }
+
+    return ['lists' => $lists, 'defaults' => $defaults];
+}
+
+/** Old version (by type and hard-coded codes), never called (delete it when you want). */
+function dt_lookup_journal_accounts_v2(PDO $pdo): array
 {
     $keys   = ['Assets' => 'assets', 'Liability' => 'liability', 'Equity' => 'equity', 'Revenue' => 'revenue', 'Expense' => 'expense'];
     $lists  = ['assets' => [], 'liability' => [], 'equity' => [], 'revenue' => [], 'expense' => []];
@@ -2298,6 +2429,15 @@ function dt_with_journal_lookups(PDO $pdo, array $data): array
 /** Add the posted opening-stock accounts and the opening value (stock x cost each, minor units) to the clean livestock input. */
 function dt_add_opening_accounts(array $d): array
 {
+    $d             = dt_add_opening_accounts_base($d);
+    $d['opendate'] = trim((string)($_POST['openingdate'] ?? ''));
+
+    return $d;
+}
+
+/** Base of dt_add_opening_accounts(): accounts and opening value (still used). */
+function dt_add_opening_accounts_base(array $d): array
+{
     $d['invacc'] = max(0, (int)($_POST['inventoryaccountid'] ?? 0));
     $d['eqacc']  = max(0, (int)($_POST['equityaccountid'] ?? 0));
     $d['value']  = $d['stock'] * dt_decimal_to_minor($d['cost'], 2);
@@ -2318,6 +2458,59 @@ function dt_add_opening_accounts(array $d): array
  * @throws DtFail When an account is missing, OFF or of the wrong type.
  */
 function dt_sync_opening_journal(PDO $pdo, array $d, int $livestockId, bool $edit): void
+{
+    $s = BF_LIVESTOCK;
+    if ($edit) {
+        $row = dt_q($pdo, "SELECT openingdate, openingqty, openingcost FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $livestockId])->fetch();
+        if (!is_array($row) || $row['openingdate'] === null) {
+            return; // no opening entry: nothing is posted from the current stock
+        }
+        $qty   = (int)$row['openingqty'];
+        $cost  = (string)$row['openingcost'];
+        $value = $qty * dt_decimal_to_minor($cost, 2);
+        $date  = (string)$row['openingdate'];
+        if ($d['opendate'] !== '') {
+            $date = dt_parse_date($d['opendate'], 'Opening date must be a valid date.', 'openingdate');
+        }
+    } else {
+        if ($d['value'] <= 0) {
+            return;
+        }
+        $qty   = (int)$d['stock'];
+        $cost  = (string)$d['cost'];
+        $value = $d['value'];
+        $date  = dt_parse_date($d['opendate'], 'Opening date must be a valid date.', 'openingdate');
+    }
+    if ($value <= 0) {
+        return;
+    }
+
+    $inv = dt_pick_account($pdo, $d['invacc'], 'inventory', true, 'Inventory (debit) account', 'inventoryaccountid');
+    $eq  = dt_pick_account($pdo, $d['eqacc'], 'equity', true, 'Opening Balance / Equity (credit) account', 'equityaccountid');
+
+    if ($edit) {
+        dt_journal_delete($pdo, DT_JOURNAL_OPENING, $livestockId);
+    }
+    dt_journal_post(
+        $pdo,
+        DT_JOURNAL_OPENING,
+        $livestockId,
+        $date,
+        'Opening stock: ' . $d['name'],
+        [
+            ['account' => $inv, 'debit' => $value, 'credit' => 0, 'skip' => 0],
+            ['account' => $eq, 'debit' => 0, 'credit' => $value, 'skip' => 0],
+        ]
+    );
+    dt_q(
+        $pdo,
+        "UPDATE `{$s['table']}` SET `openingdate` = :d, `openingqty` = :q, `openingcost` = :c WHERE `{$s['id']}` = :id",
+        ['d' => $date, 'q' => $qty, 'c' => $cost, 'id' => $livestockId]
+    );
+}
+
+/** Old version (rebuilt the entry from current stock x cost each), never called (delete it when you want). */
+function dt_sync_opening_journal_old(PDO $pdo, array $d, int $livestockId, bool $edit): void
 {
     $oldDate = false;
     if ($edit) {
@@ -2355,7 +2548,13 @@ function dt_sync_opening_journal(PDO $pdo, array $d, int $livestockId, bool $edi
 function dt_act_openingget(PDO $pdo): array
 {
     $id  = max(0, (int)($_POST['livestockid'] ?? 0));
-    $out = ['has' => false, 'inv' => 0, 'eq' => 0];
+    $out = ['has' => false, 'inv' => 0, 'eq' => 0, 'date' => '', 'qty' => 0, 'cost' => '0.00'];
+    $lv  = dt_q($pdo, 'SELECT openingdate, openingqty, openingcost FROM livestock WHERE livestockid = :id', ['id' => $id])->fetch();
+    if (is_array($lv) && $lv['openingdate'] !== null) {
+        $out['date'] = (string)$lv['openingdate'];
+        $out['qty']  = (int)$lv['openingqty'];
+        $out['cost'] = dt_signed_decimal(dt_sum_to_minor((string)$lv['openingcost']));
+    }
     foreach (dt_q(
         $pdo,
         'SELECT l.accountid, l.debit FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
@@ -2552,6 +2751,133 @@ function dt_journal_delete(PDO $pdo, string $sourceType, int $sourceId): void
         }
         throw $e;
     }
+}
+
+/* ---------- Weighted average cost, sale return journal, sale refund journal ---------- */
+
+/**
+ * Weighted average cost each in minor units, rounded half up: (stock x cost + added cost) / (stock + added quantity).
+ *
+ * @param int    $stock        Animals on hand before the purchase.
+ * @param string $costEach     Current cost each (decimal text).
+ * @param int    $addQty       Animals added.
+ * @param int    $addCostMinor Total purchase cost of the added animals (minor units).
+ *
+ * @return int Cost each in minor units.
+ */
+function dt_weighted_cost(int $stock, string $costEach, int $addQty, int $addCostMinor): int
+{
+    $den = $stock + $addQty;
+    if ($den <= 0) {
+        return 0;
+    }
+    $num = $stock * dt_decimal_to_minor($costEach, 2) + $addCostMinor;
+
+    return intdiv(2 * $num + $den, 2 * $den);
+}
+
+/**
+ * Purchase edit: set the cost each of the LAST line of every animal to the weighted average (the lines already saved keep
+ * their own cost each). The old animals of this purchase are taken out at the current cost first.
+ *
+ * @param array<int,array<string,int>> $lines   Clean purchase lines (by reference, returned unchanged in shape).
+ * @param array<int,array<string,mixed>> $animals Locked livestock rows (stock and costeach before the edit).
+ * @param array<int,int>                $back    Animals the old lines added, per livestock id.
+ *
+ * @return array<int,array<string,int>> The lines.
+ */
+function dt_wavg_lines(array &$lines, array $animals, array $back): array
+{
+    $sq   = [];
+    $sc   = [];
+    $last = [];
+    foreach ($lines as $k => $l) {
+        $lid        = (int)$l['livestockid'];
+        $sq[$lid]   = ($sq[$lid] ?? 0) + (int)$l['qty'];
+        $sc[$lid]   = ($sc[$lid] ?? 0) + (int)$l['purchasecost'];
+        $last[$lid] = $k;
+    }
+    foreach ($sq as $lid => $q) {
+        $rem                           = max(0, (int)$animals[$lid]['stock'] - (int)($back[$lid] ?? 0));
+        $lines[$last[$lid]]['costeach'] = dt_weighted_cost($rem, (string)$animals[$lid]['costeach'], $q, $sc[$lid]);
+    }
+
+    return $lines;
+}
+
+/** Saved account id, or the account with the role when none was saved (old rows). */
+function dt_role_account_or(PDO $pdo, int $saved, string $role): int
+{
+    return $saved > 0 ? $saved : dt_journal_account($pdo, $role);
+}
+
+/**
+ * Journal of a sale return: Dr Sales Revenue / Cr Accounts Receivable (value of the animals),
+ * Dr Inventory / Cr Cost of Goods Sold (cost each stored on the invoice line x quantity).
+ *
+ * @param array<int,array<string,int>> $rows Return rows of dt_act_returnsave() (itemid, qty, total).
+ */
+function dt_post_return_journal(PDO $pdo, int $invoiceId, int $returnId, string $date, string $customer, array $rows): void
+{
+    $h = dt_q(
+        $pdo,
+        'SELECT COALESCE(revenueaccountid, 0) AS r, COALESCE(receivableaccountid, 0) AS v, COALESCE(cogsaccountid, 0) AS c FROM invoices WHERE invoiceid = :id',
+        ['id' => $invoiceId]
+    )->fetch();
+    $h = is_array($h) ? $h : ['r' => 0, 'v' => 0, 'c' => 0];
+
+    $value = 0;
+    $cost  = 0;
+    $byInv = [];
+    foreach ($rows as $row) {
+        $line = dt_q(
+            $pdo,
+            'SELECT costeach, COALESCE(inventoryaccountid, 0) AS inv FROM invoiceitems WHERE invoiceitemid = :id',
+            ['id' => (int)$row['itemid']]
+        )->fetch();
+        $unit        = is_array($line) ? (string)$line['costeach'] : '0';
+        $lineCost    = (int)$row['qty'] * dt_decimal_to_minor($unit, 2);
+        $inv         = (is_array($line) && (int)$line['inv'] > 0) ? (int)$line['inv'] : dt_journal_account($pdo, 'inventory');
+        $byInv[$inv] = ($byInv[$inv] ?? 0) + $lineCost;
+        $value      += (int)$row['total'];
+        $cost       += $lineCost;
+    }
+
+    $lines = [];
+    if ($value > 0) {
+        $lines[] = ['account' => dt_role_account_or($pdo, (int)$h['r'], 'revenue'), 'debit' => $value, 'credit' => 0, 'skip' => 0];
+        $lines[] = ['account' => dt_role_account_or($pdo, (int)$h['v'], 'receivable'), 'debit' => 0, 'credit' => $value, 'skip' => 0];
+    }
+    if ($cost > 0) {
+        ksort($byInv);
+        foreach ($byInv as $acc => $amount) {
+            if ($amount > 0) {
+                $lines[] = ['account' => (int)$acc, 'debit' => $amount, 'credit' => 0, 'skip' => 0];
+            }
+        }
+        $lines[] = ['account' => dt_role_account_or($pdo, (int)$h['c'], 'cogs'), 'debit' => 0, 'credit' => $cost, 'skip' => 0];
+    }
+
+    dt_journal_post($pdo, 'salereturn', $returnId, $date, 'Return #' . $returnId . ' of sale #' . $invoiceId . ' ' . $customer, $lines);
+}
+
+/**
+ * Journal of a sale refund: Dr Accounts Receivable / Cr paying account (skip = 1: salerefunds already counts the cash).
+ */
+function dt_post_refund_journal(PDO $pdo, int $invoiceId, int $refundId, string $date, string $customer, int $amount, int $payAccountId): void
+{
+    $recv = (int)dt_q($pdo, 'SELECT COALESCE(receivableaccountid, 0) FROM invoices WHERE invoiceid = :id', ['id' => $invoiceId])->fetchColumn();
+    dt_journal_post(
+        $pdo,
+        'salerefund',
+        $refundId,
+        $date,
+        'Refund #' . $refundId . ' of sale #' . $invoiceId . ' ' . $customer,
+        [
+            ['account' => dt_role_account_or($pdo, $recv, 'receivable'), 'debit' => $amount, 'credit' => 0, 'skip' => 0],
+            ['account' => $payAccountId, 'debit' => 0, 'credit' => $amount, 'skip' => 1],
+        ]
+    );
 }
 
 /* ---------- None supplier, purchase list rules, quotation list rules, customer position ---------- */
@@ -4542,6 +4868,19 @@ function dt_act_purchasesave(PDO $pdo): array
             dt_sync_payment($pdo, $purchaseId, $d['supplierid'], $d['accountid'], $d['paid'], $d['date']);
         }
 
+        /* g0. Weighted average cost (server only): (stock before x cost before + purchase cost) / (stock before + quantity). */
+        $wq = [];
+        $wc = [];
+        foreach ($d['lines'] as $l) {
+            $wq[$l['livestockid']] = ($wq[$l['livestockid']] ?? 0) + $l['qty'];
+            $wc[$l['livestockid']] = ($wc[$l['livestockid']] ?? 0) + $l['purchasecost'];
+        }
+        ksort($wq);
+        foreach ($wq as $lid => $qty) {
+            $avg = dt_weighted_cost((int)$animals[$lid]['stock'], (string)$animals[$lid]['costeach'], $qty, $wc[$lid]);
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($avg, 2), 'id' => $lid]);
+        }
+
         /* g. Double entry: Dr the chosen inventory accounts, Cr paying account, Cr the chosen payable account. */
         dt_journal_post(
             $pdo,
@@ -6306,6 +6645,8 @@ function dt_act_returnsave(PDO $pdo): array
             );
         }
 
+        dt_post_return_journal($pdo, $d['invoiceid'], $returnId, $d['date'], (string)$invoice['customername'], $rows);
+
         dt_log_salereturn($pdo, 'Add', 'Return added: #' . $returnId . ' for invoice #' . $d['invoiceid'] . ' ' . (string)$invoice['customername']);
 
         return ['success' => true, 'message' => 'Return #' . $returnId . ' saved.', 'returnid' => $returnId];
@@ -6463,6 +6804,8 @@ function dt_act_refundsave(PDO $pdo): array
         );
         $refundId = (int)$pdo->lastInsertId();
 
+        dt_post_refund_journal($pdo, $d['invoiceid'], $refundId, $d['date'], (string)$invoice['customername'], $d['amount'], $d['accountid']);
+
         dt_log_salerefund($pdo, 'Add', 'Refund added: #' . $refundId . ' for invoice #' . $d['invoiceid'] . ' ' . (string)$invoice['customername']);
 
         return ['success' => true, 'message' => 'Refund #' . $refundId . ' saved.', 'refundid' => $refundId];
@@ -6574,6 +6917,14 @@ function dt_act_invoicedelete(PDO $pdo): array
             $accountIds[] = (int)$aid;
         }
         dt_lock_accounts($pdo, $accountIds);
+
+        /* e2. Journal entries of the returns and refunds of this invoice go first. */
+        foreach (dt_q($pdo, "SELECT `{$r['id']}` FROM `{$r['table']}` WHERE `{$r['invoiceid']}` = :id", ['id' => $id])->fetchAll(PDO::FETCH_COLUMN) as $rid) {
+            dt_journal_delete($pdo, 'salereturn', (int)$rid);
+        }
+        foreach (dt_q($pdo, "SELECT `{$f['id']}` FROM `{$f['table']}` WHERE `{$f['invoiceid']}` = :id", ['id' => $id])->fetchAll(PDO::FETCH_COLUMN) as $fid) {
+            dt_journal_delete($pdo, 'salerefund', (int)$fid);
+        }
 
         /* f. Delete: refunds, return lines, returns, receipts, invoice lines, invoice. */
         dt_q($pdo, "DELETE FROM `{$f['table']}` WHERE `{$f['invoiceid']}` = :id", ['id' => $id]);
@@ -7465,7 +7816,7 @@ function dt_act_purchaseupdate(PDO $pdo): array
             $id,
             $d['date'],
             'Purchase #' . $id . ' ' . $supplier,
-            dt_journal_purchase_lines($d['lines'], $d['paid'], (int)$newAccount, $payableId)
+            dt_journal_purchase_lines(dt_wavg_lines($d['lines'], $animals, $back), $d['paid'], (int)$newAccount, $payableId)
         );
 
         /* h2. The latest line of each animal decides its Cost Each and Price Each. */
@@ -12035,16 +12386,31 @@ $n         = dt_n();
 
 <!-- ===================== Opening stock accounts: Add / Edit Livestock (overrides the old opener and submit) ===================== -->
 <script nonce="<?= $n ?>">
-    var lvEditing = false, lvHadOpening = false;
+    var lvEditing = false, lvHadOpening = false, lvOpenQty = 0, lvOpenCost = '0.00';
+    $('#lOpeningInfo').after('<div class="form-group"><label for="lOpeningDate">Opening Date <span class="req" id="lOpenDateReq">*</span></label>' +
+      '<input type="date" class="form-control" id="lOpeningDate" aria-describedby="lOpeningDateFb">' +
+      '<div class="invalid-feedback" id="lOpeningDateFb">Opening date must be a valid date.</div></div>');
 
     // Opening value = stock x cost each, exact (BigInt minor units)
     function lvOpeningValue() {
+      if (lvEditing && lvHadOpening) { return BigInt(lvOpenQty) * toMinor(lvOpenCost, 2); }
+      return lvOpeningValue_base();
+    }
+    function lvOpeningValue_base() {
       var stock = $.trim($('#lStock').val()), cost = $.trim($('#lCostEach').val());
       if (!/^\d+$/.test(stock) || !validMoney(cost)) { return 0n; }
       return BigInt(stock) * toMinor(cost, 2);
     }
 
     function lvOpeningRefresh() {
+      var v = lvOpeningValue(), none = lvEditing && !lvHadOpening;
+      $('#lOpeningWrap').prop('hidden', none);
+      $('#lInvReq, #lEqReq, #lOpenDateReq').prop('hidden', false);
+      $('#lOpeningInfo').text(none ? '' : (lvEditing
+        ? 'Opening entry (opening quantity x opening cost): ' + minorMoney(v) + '. Changing the current stock does not change it. You can change the date and the accounts.'
+        : (v > 0n ? 'Opening value (cost each x current stock): ' + minorMoney(v) + '. Posted as Debit Inventory and Credit Opening Balance / Equity on the opening date.' : '')));
+    }
+    function lvOpeningRefresh_old() {
       var v = lvOpeningValue(), show = v > 0n;
       var optional = lvEditing && !lvHadOpening;   // item without an opening entry: accounts are optional
       $('#lOpeningWrap').prop('hidden', false);
@@ -12057,7 +12423,7 @@ $n         = dt_n();
     }
 
     function clearInvalid() {
-      $('#lName, #lType, #lStock, #lCostEach, #lpriceeach, #lStage, #lInvAccount, #lEquityAccount').removeClass('is-invalid');
+      $('#lName, #lType, #lStock, #lCostEach, #lpriceeach, #lStage, #lInvAccount, #lEquityAccount, #lOpeningDate').removeClass('is-invalid');
       $('#lNameFb').text(LV_NAME_REQ);
       $('#lTypeFb').text(LV_TYPE_REQ);
       $('#lStockFb').text(LV_STOCK_MSG);
@@ -12081,6 +12447,9 @@ $n         = dt_n();
           qpResetModal('#livestockModal');
           lvEditing = !!d;
           lvHadOpening = !!res.data.has;
+          lvOpenQty = Number(res.data.qty || 0);
+          lvOpenCost = String(res.data.cost || '0.00');
+          $('#lOpeningDate').val(res.data.date || ymd(new Date()));
           $('#lId').val(d ? d.livestockid : 0);
           $('#lName').val(d ? d.name : '');
           lslFill('#lType', LSL.types, 'Select type', d ? d.type : '');
@@ -12088,7 +12457,7 @@ $n         = dt_n();
           $('#lStock').val(d ? d.currentstock : 0);
           $('#lCostEach').val(d ? d.costeach : '0.00');
           $('#lpriceeach').val(d ? d.priceeach : '0.00');   // fixed: the old code wrote to #lPriceEach (wrong case), so Edit showed 0.00
-          jaFill('#lInvAccount', 'assets', 'Select account', res.data.inv, d ? 0 : JA.defaults.inventory);
+          jaFill('#lInvAccount', 'inventory', 'Select account', res.data.inv, d ? 0 : JA.defaults.inventory);
           jaFill('#lEquityAccount', 'equity', 'Select account', res.data.eq, d ? 0 : JA.defaults.equity);
           lvOpeningRefresh();
           $('#livestockModalTitle').text(d ? 'Edit Livestock' : 'Add Livestock');
@@ -12125,6 +12494,7 @@ $n         = dt_n();
         var need = !(lvEditing && !lvHadOpening) || inv !== '' || eq !== '';
         if (need && inv === '') { $('#lInvAccount').addClass('is-invalid').trigger('focus'); return; }
         if (need && eq === '')  { $('#lEquityAccount').addClass('is-invalid').trigger('focus'); return; }
+        if (need && !realDate($.trim($('#lOpeningDate').val()))) { $('#lOpeningDate').addClass('is-invalid').trigger('focus'); return; }
       }
 
       var $btn = $('#btnSaveLivestock').prop('disabled', true);
@@ -12138,6 +12508,7 @@ $n         = dt_n();
         priceeach: price,
         stage: stage,
         inventoryaccountid: inv || 0,
+        openingdate: $.trim($('#lOpeningDate').val()),
         equityaccountid: eq || 0
       }).done(function (res) {
         if (res.success) {
@@ -12148,7 +12519,8 @@ $n         = dt_n();
         }
         var map = { name: ['#lName', '#lNameFb'], type: ['#lType', '#lTypeFb'], currentstock: ['#lStock', '#lStockFb'],
                     costeach: ['#lCostEach', '#lCostEachFb'], priceeach: ['#lpriceeach', '#lpriceeachFb'], stage: ['#lStage', '#lStageFb'],
-                    inventoryaccountid: ['#lInvAccount', '#lInvAccountFb'], equityaccountid: ['#lEquityAccount', '#lEquityAccountFb'] };
+                    inventoryaccountid: ['#lInvAccount', '#lInvAccountFb'], equityaccountid: ['#lEquityAccount', '#lEquityAccountFb'],
+                    openingdate: ['#lOpeningDate', '#lOpeningDateFb'] };
         if (map[res.field]) {
           $(map[res.field][1]).text(res.message);
           $(map[res.field][0]).addClass('is-invalid').trigger('focus');
@@ -12487,9 +12859,9 @@ $n         = dt_n();
 
     function saLineHtml(seq) {
       return '<tr class="line-row" data-seq="' + seq + '">' +
-        '<td><select class="form-control sl-livestock" aria-describedby="slHelp' + seq + ' slFb' + seq + '"></select>' +
+        '<td><label class="small mb-0" for="slLv' + seq + '">Livestock</label><select class="form-control sl-livestock" id="slLv' + seq + '" aria-describedby="slHelp' + seq + ' slFb' + seq + '"></select>' +
           '<div class="helper-line line-help" id="slHelp' + seq + '" aria-live="polite"></div>' +
-          '<div class="mt-1"><select class="form-control sl-inv" aria-label="Inventory account (credit)"></select>' +
+          '<div class="mt-1"><label class="small mb-0" for="slInv' + seq + '">Inventory Account (Credit)</label><select class="form-control sl-inv" id="slInv' + seq + '"></select>' +
           '<div class="invalid-feedback" data-default="Select the inventory (credit) account.">Select the inventory (credit) account.</div></div>' +
           '<div class="invalid-feedback" id="slFb' + seq + '" data-default="Select a livestock item.">Select a livestock item.</div></td>' +
         '<td class="w-qty"><input type="number" class="form-control sl-qty" min="1" max="999999" step="1" inputmode="numeric" aria-describedby="slQtyFb' + seq + '">' +
@@ -12599,7 +12971,7 @@ $n         = dt_n();
       if (livestockId && SLIVE[String(livestockId)]) { $tr.find('.sl-livestock').val(String(livestockId)); }
       if (qty !== undefined) { $tr.find('.sl-qty').val(qty); }
       if (price !== undefined) { $tr.find('.sl-price').val(price); $tr.data('touched', true); } else { saApplyDefaultPrice($tr); }
-      $tr.find('.sl-inv').html(jaOpts('assets', 'Select inventory account'));
+      $tr.find('.sl-inv').html(jaOpts('inventory', 'Select inventory account'));
       jaSet($tr.find('.sl-inv'), inventory, saInvDefault(livestockId));
       if (Number(inventory) > 0) { $tr.data('invtouched', true); }
       if (saLocked) { $tr.find('input, select, button').prop('disabled', true); }
@@ -12666,8 +13038,8 @@ $n         = dt_n();
       $('#saLockMsg').prop('hidden', true).text('');
       jaTake(SL);
       jaFill('#saRevenue', 'revenue', 'Select account', 0, JA.defaults.revenue);
-      jaFill('#saReceivable', 'assets', 'Select account', 0, JA.defaults.receivable);
-      jaFill('#saCogs', 'expense', 'Select account', 0, JA.defaults.cogs);
+      jaFill('#saReceivable', 'receivable', 'Select account', 0, JA.defaults.receivable);
+      jaFill('#saCogs', 'cogs', 'Select account', 0, JA.defaults.cogs);
       saToggleWalkin();
       $('#saLinesBody').empty();
     }
@@ -14756,9 +15128,9 @@ $n         = dt_n();
 
     function puLineHtml(seq) {
       return '<tr class="line-row" data-seq="' + seq + '">' +
-        '<td><select class="form-control pl-livestock" aria-describedby="plHelp' + seq + ' plFb' + seq + '"></select>' +
+        '<td><label class="small mb-0" for="plLv' + seq + '">Livestock</label><select class="form-control pl-livestock" id="plLv' + seq + '" aria-describedby="plHelp' + seq + ' plFb' + seq + '"></select>' +
           '<div class="helper-line line-help" id="plHelp' + seq + '" aria-live="polite"></div>' +
-          '<div class="mt-1"><select class="form-control pl-debit" aria-label="Inventory account (debit)"></select>' +
+          '<div class="mt-1"><label class="small mb-0" for="plInv' + seq + '">Inventory Account (Debit)</label><select class="form-control pl-debit" id="plInv' + seq + '"></select>' +
           '<div class="invalid-feedback" data-default="Select the inventory (debit) account.">Select the inventory (debit) account.</div></div>' +
           '<div class="invalid-feedback" id="plFb' + seq + '" data-default="Select a livestock item.">Select a livestock item.</div></td>' +
         '<td class="w-qty"><input type="number" class="form-control pl-qty" min="1" max="999999" step="1" inputmode="numeric" aria-describedby="plQtyFb' + seq + '">' +
@@ -14821,7 +15193,7 @@ $n         = dt_n();
       if (qty !== undefined) { $tr.find('.pl-qty').val(qty); }
       if (cost !== undefined) { $tr.find('.pl-cost').val(cost); }
       if (price !== undefined) { $tr.find('.pl-price').val(price); $tr.data('touched', true); } else { puApplyDefaultPrice($tr); }
-      $tr.find('.pl-debit').html(jaOpts('assets', 'Select inventory account'));
+      $tr.find('.pl-debit').html(jaOpts('inventory', 'Select inventory account'));
       jaSet($tr.find('.pl-debit'), debit, puDebitDefault(livestockId));
       if (Number(debit) > 0) { $tr.data('debittouched', true); }
       puRenumber();
@@ -14959,8 +15331,8 @@ $n         = dt_n();
 
       indexPurchaseLookups();
       jaTake(PL);
-      jaFill('#puPayable', 'liability', 'Select account', $('#puPayable').val(), JA.defaults.payable);
-      $('#puLinesBody .pl-debit').each(function () { var cur = $(this).val(); $(this).html(jaOpts('assets', 'Select inventory account')); jaSet($(this), cur, ''); });
+      jaFill('#puPayable', 'payable', 'Select account', $('#puPayable').val(), JA.defaults.payable);
+      $('#puLinesBody .pl-debit').each(function () { var cur = $(this).val(); $(this).html(jaOpts('inventory', 'Select inventory account')); jaSet($(this), cur, ''); });
       $('#puLinesBody .pl-livestock').each(function () {
         var cur = $(this).val();
         $(this).html(puItemOptions());
@@ -15012,7 +15384,7 @@ $n         = dt_n();
         $('#puRef').val(p.reference);
         $('#puNote').val(p.note);
         JA = d.jaccounts || JA;
-        jaFill('#puPayable', 'liability', 'Select account', d.payableaccountid, JA.defaults.payable);
+        jaFill('#puPayable', 'payable', 'Select account', d.payableaccountid, JA.defaults.payable);
         $.each(d.lines, function (i, l) { puAddLine(l.livestockid, l.quantity, l.purchasecost, l.priceeach, l.debitaccountid); });
         $('#puPaid').val(p.paid);
         $('#puAccount').val(p.accountid > 0 && PACC[String(p.accountid)] ? String(p.accountid) : '');
