@@ -149,6 +149,16 @@ const DT_ROLE_INFO = [
     'payable'    => ['types' => ['Liability'], 'role' => 'payable'],
     'revenue'    => ['types' => ['Revenue'],   'role' => 'sales_revenue'],
     'cogs'       => ['types' => ['Expense'],   'role' => 'cogs'],
+    'equity'     => ['types' => ['Revenue'],   'role' => 'opening_revenue'], // opening stock credit (key name kept)
+];
+
+/** Old version (Equity opening credit), never used. */
+const DT_ROLE_INFO_V2 = [
+    'inventory'  => ['types' => ['Assets'],    'role' => 'inventory'],
+    'receivable' => ['types' => ['Assets'],    'role' => 'receivable'],
+    'payable'    => ['types' => ['Liability'], 'role' => 'payable'],
+    'revenue'    => ['types' => ['Revenue'],   'role' => 'sales_revenue'],
+    'cogs'       => ['types' => ['Expense'],   'role' => 'cogs'],
     'equity'     => ['types' => ['Equity'],    'role' => 'opening_equity'],
 ];
 
@@ -2323,6 +2333,46 @@ function dt_lookup_journal_accounts(PDO $pdo): array
         "SELECT a.accountid, a.code, a.accountname, a.accounttype, a.accountrole,
                 (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
            FROM accounts a
+          WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Revenue', 'Expense')"
+    )->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    foreach ($rows as $r) {
+        $item = ['accountid' => (int)$r['accountid'], 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname']];
+        $type = (string)$r['accounttype'];
+        if (isset($typeKeys[$type])) {
+            $lists[$typeKeys[$type]][] = $item;
+        }
+        if ((int)$r['kids'] > 0) {
+            continue; // group accounts are never posted to
+        }
+        // 'equity' list = active leaf Revenue accounts with role opening_revenue (see DT_ROLE_INFO)
+        foreach (DT_ROLE_INFO as $key => $info) {
+            if ((string)($r['accountrole'] ?? '') === $info['role'] && in_array($type, $info['types'], true)) {
+                $lists[$key][] = $item;
+            }
+        }
+    }
+    $defaults = [];
+    foreach (DT_ROLE_INFO as $role => $info) {
+        $defaults[$role] = (int)($lists[$role][0]['accountid'] ?? 0);
+    }
+
+    return ['lists' => $lists, 'defaults' => $defaults];
+}
+
+/** Old version, never called. */
+function dt_lookup_journal_accounts_v3(PDO $pdo): array
+{
+    $typeKeys = ['Assets' => 'assets', 'Liability' => 'liability', 'Expense' => 'expense'];
+    $lists    = [
+        'assets' => [], 'liability' => [], 'expense' => [],
+        'inventory' => [], 'receivable' => [], 'payable' => [], 'revenue' => [], 'cogs' => [], 'equity' => [],
+    ];
+    $rows = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accountname, a.accounttype, a.accountrole,
+                (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a
           WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Equity', 'Revenue', 'Expense')"
     )->fetchAll();
     usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
@@ -2458,6 +2508,59 @@ function dt_add_opening_accounts_base(array $d): array
  * @throws DtFail When an account is missing, OFF or of the wrong type.
  */
 function dt_sync_opening_journal(PDO $pdo, array $d, int $livestockId, bool $edit): void
+{
+    $s = BF_LIVESTOCK;
+    if ($edit) {
+        $row = dt_q($pdo, "SELECT openingdate, openingqty, openingcost FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $livestockId])->fetch();
+        if (!is_array($row) || $row['openingdate'] === null) {
+            return; // no opening entry: nothing is posted from the current stock
+        }
+        $qty   = (int)$row['openingqty'];
+        $cost  = (string)$row['openingcost'];
+        $value = $qty * dt_decimal_to_minor($cost, 2);
+        $date  = (string)$row['openingdate'];
+        if ($d['opendate'] !== '') {
+            $date = dt_parse_date($d['opendate'], 'Opening date must be a valid date.', 'openingdate');
+        }
+    } else {
+        if ($d['value'] <= 0) {
+            return;
+        }
+        $qty   = (int)$d['stock'];
+        $cost  = (string)$d['cost'];
+        $value = $d['value'];
+        $date  = dt_parse_date($d['opendate'], 'Opening date must be a valid date.', 'openingdate');
+    }
+    if ($value <= 0) {
+        return;
+    }
+
+    $inv = dt_pick_account($pdo, $d['invacc'], 'inventory', true, 'Inventory (debit) account', 'inventoryaccountid');
+    $eq  = dt_pick_account($pdo, $d['eqacc'], 'equity', true, 'Opening Balance / Revenue (credit) account', 'equityaccountid');
+
+    if ($edit) {
+        dt_journal_delete($pdo, DT_JOURNAL_OPENING, $livestockId);
+    }
+    dt_journal_post(
+        $pdo,
+        DT_JOURNAL_OPENING,
+        $livestockId,
+        $date,
+        'Opening stock: ' . $d['name'],
+        [
+            ['account' => $inv, 'debit' => $value, 'credit' => 0, 'skip' => 0],
+            ['account' => $eq, 'debit' => 0, 'credit' => $value, 'skip' => 0],
+        ]
+    );
+    dt_q(
+        $pdo,
+        "UPDATE `{$s['table']}` SET `openingdate` = :d, `openingqty` = :q, `openingcost` = :c WHERE `{$s['id']}` = :id",
+        ['d' => $date, 'q' => $qty, 'c' => $cost, 'id' => $livestockId]
+    );
+}
+
+/** Old version (Equity label), never called. */
+function dt_sync_opening_journal_v1(PDO $pdo, array $d, int $livestockId, bool $edit): void
 {
     $s = BF_LIVESTOCK;
     if ($edit) {
@@ -9311,6 +9414,135 @@ function dt_modal_livestock(): void
                 <div class="invalid-feedback" id="lInvAccountFb" data-default="Select the Inventory (debit) account.">Select the Inventory (debit) account.</div>
               </div>
               <div class="form-group col-sm-6">
+                <label for="lEquityAccount">Opening Balance / Revenue (Credit) <span class="req" id="lEqReq">*</span></label>
+                <select class="form-control" id="lEquityAccount" aria-describedby="lEquityAccountFb"><option value="">Select account</option></select>
+                <div class="invalid-feedback" id="lEquityAccountFb" data-default="Select the Opening Balance / Revenue (credit) account.">Select the Opening Balance / Revenue (credit) account.</div>
+              </div>
+            </div>
+          </div>
+          <div class="form-group mb-0">
+            <label for="lStage">Stage <span class="req">*</span></label>
+            <div class="input-group">
+              <select class="form-control" id="lStage" required aria-describedby="lStageFb QsgOk">
+                <option value="">Select stage</option>
+              </select>
+              <div class="input-group-append">
+                <button type="button" class="btn btn-quick-add btn-manage" id="btnMsgOpen" aria-expanded="false" aria-controls="MsgPanel" aria-label="Manage stages" title="Manage stages"><i class="fas fa-list" aria-hidden="true"></i></button>
+                <button type="button" class="btn btn-quick-add" id="btnQsgAdd" aria-expanded="false" aria-controls="QsgPanel" aria-label="Add new stage" title="Add new stage"><i class="fas fa-plus" aria-hidden="true"></i></button>
+              </div>
+              <div class="invalid-feedback" id="lStageFb">Stage is required.</div>
+            </div>
+            <div class="quick-ok" id="QsgOk" role="status" aria-live="polite"></div>
+            <div class="quick-panel" id="MsgPanel" role="group" aria-labelledby="MsgTitle" hidden>
+              <div class="quick-title" id="MsgTitle">Saved stages</div>
+              <div class="manage-list" id="MsgList"></div>
+              <div class="quick-ok" id="MsgOk" role="status" aria-live="polite"></div>
+              <div class="quick-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnMsgClose">Close</button>
+              </div>
+            </div>
+            <div class="quick-panel" id="QsgPanel" role="group" aria-labelledby="QsgTitle" hidden>
+              <div class="quick-title" id="QsgTitle">New stage</div>
+              <div class="form-group">
+                <label for="QsgName">Stage name <span class="req">*</span></label>
+                <input type="text" class="form-control" id="QsgName" maxlength="<?= DT_MAX_STAGE ?>" aria-describedby="QsgNameFb">
+                <div class="invalid-feedback" id="QsgNameFb" data-default="Stage name is required.">Stage name is required.</div>
+              </div>
+              <div class="quick-actions">
+                <button type="button" class="btn btn-success btn-sm btn-quick-save" id="btnQsgSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnQsgCancel">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveLivestock"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** Old version (Equity label), never called. */
+function dt_modal_livestock_v1(): void
+{
+    ?>
+  <div class="modal fade" id="livestockModal" tabindex="-1" role="dialog" aria-labelledby="livestockModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="livestockForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="livestockModalTitle">Add Livestock</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="lId" value="0">
+          <div class="form-group">
+            <label for="lName">Name <span class="req">*</span></label>
+            <input type="text" class="form-control" id="lName" maxlength="<?= DT_MAX_NAME ?>" required aria-describedby="lNameFb">
+            <div class="invalid-feedback" id="lNameFb">Name is required.</div>
+          </div>
+          <div class="form-group">
+            <label for="lType">Type <span class="req">*</span></label>
+            <div class="input-group">
+              <select class="form-control" id="lType" required aria-describedby="lTypeFb qtyOk">
+                <option value="">Select type</option>
+              </select>
+              <div class="input-group-append">
+                <button type="button" class="btn btn-quick-add btn-manage" id="btnMtyOpen" aria-expanded="false" aria-controls="mtyPanel" aria-label="Manage types" title="Manage types"><i class="fas fa-list" aria-hidden="true"></i></button>
+                <button type="button" class="btn btn-quick-add" id="btnQtyAdd" aria-expanded="false" aria-controls="qtyPanel" aria-label="Add new type" title="Add new type"><i class="fas fa-plus" aria-hidden="true"></i></button>
+              </div>
+              <div class="invalid-feedback" id="lTypeFb">Type is required.</div>
+            </div>
+            <div class="quick-ok" id="qtyOk" role="status" aria-live="polite"></div>
+            <div class="quick-panel" id="mtyPanel" role="group" aria-labelledby="mtyTitle" hidden>
+              <div class="quick-title" id="mtyTitle">Saved types</div>
+              <div class="manage-list" id="mtyList"></div>
+              <div class="quick-ok" id="mtyOk" role="status" aria-live="polite"></div>
+              <div class="quick-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnMtyClose">Close</button>
+              </div>
+            </div>
+            <div class="quick-panel" id="qtyPanel" role="group" aria-labelledby="qtyTitle" hidden>
+              <div class="quick-title" id="qtyTitle">New type</div>
+              <div class="form-group">
+                <label for="qtyName">Type name <span class="req">*</span></label>
+                <input type="text" class="form-control" id="qtyName" maxlength="<?= DT_MAX_TYPE ?>" aria-describedby="qtyNameFb">
+                <div class="invalid-feedback" id="qtyNameFb" data-default="Type name is required.">Type name is required.</div>
+              </div>
+              <div class="quick-actions">
+                <button type="button" class="btn btn-success btn-sm btn-quick-save" id="btnQtySave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnQtyCancel">Cancel</button>
+              </div>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="lStock">Current Stock <span class="req">*</span></label>
+            <input type="number" class="form-control" id="lStock" min="0" max="<?= DT_MAX_STOCK ?>" step="1" inputmode="numeric" value="0" required aria-describedby="lStockFb">
+            <div class="invalid-feedback" id="lStockFb">Enter a whole number from 0 to <?= number_format(DT_MAX_STOCK) ?>.</div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-sm-6">
+              <label for="lCostEach">Cost Each <span class="req">*</span></label>
+              <input type="number" class="form-control" id="lCostEach" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" required aria-describedby="lCostEachFb">
+              <div class="invalid-feedback" id="lCostEachFb">Cost each must be 0 or more, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group col-sm-6">
+              <label for="lpriceeach">Price Each <span class="req">*</span></label>
+              <input type="number" class="form-control" id="lpriceeach" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" required aria-describedby="lpriceeachFb">
+              <div class="invalid-feedback" id="lpriceeachFb">Price Each must be 0 or more, with up to 2 decimals.</div>
+            </div>
+          </div>
+          <div id="lOpeningWrap" hidden>
+            <div class="alert alert-info py-2 mb-3" id="lOpeningInfo" role="status" aria-live="polite"></div>
+            <div class="form-row">
+              <div class="form-group col-sm-6">
+                <label for="lInvAccount">Inventory Account (Debit) <span class="req" id="lInvReq">*</span></label>
+                <select class="form-control" id="lInvAccount" aria-describedby="lInvAccountFb"><option value="">Select account</option></select>
+                <div class="invalid-feedback" id="lInvAccountFb" data-default="Select the Inventory (debit) account.">Select the Inventory (debit) account.</div>
+              </div>
+              <div class="form-group col-sm-6">
                 <label for="lEquityAccount">Opening Balance / Equity (Credit) <span class="req" id="lEqReq">*</span></label>
                 <select class="form-control" id="lEquityAccount" aria-describedby="lEquityAccountFb"><option value="">Select account</option></select>
                 <div class="invalid-feedback" id="lEquityAccountFb" data-default="Select the Opening Balance / Equity (credit) account.">Select the Opening Balance / Equity (credit) account.</div>
@@ -9363,6 +9595,77 @@ function dt_modal_livestock(): void
 }
 
 function dt_modal_livestock_old(): void
+{
+    ?>
+  <div class="modal fade" id="livestockModal" tabindex="-1" role="dialog" aria-labelledby="livestockModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <form class="modal-content" id="livestockForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="livestockModalTitle">Add Livestock</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="lId" value="0">
+          <div class="form-group">
+            <label for="lName">Name <span class="req">*</span></label>
+            <input type="text" class="form-control" id="lName" maxlength="<?= DT_MAX_NAME ?>" required aria-describedby="lNameFb">
+            <div class="invalid-feedback" id="lNameFb">Name is required.</div>
+          </div>
+          <div class="form-group">
+            <label for="lType">Type <span class="req">*</span></label>
+            <input type="text" class="form-control" id="lType" maxlength="<?= DT_MAX_TYPE ?>" required aria-describedby="lTypeFb">
+            <div class="invalid-feedback" id="lTypeFb">Type is required.</div>
+          </div>
+          <div class="form-group">
+            <label for="lStock">Current Stock <span class="req">*</span></label>
+            <input type="number" class="form-control" id="lStock" min="0" max="<?= DT_MAX_STOCK ?>" step="1" inputmode="numeric" value="0" required aria-describedby="lStockFb">
+            <div class="invalid-feedback" id="lStockFb">Enter a whole number from 0 to <?= number_format(DT_MAX_STOCK) ?>.</div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-sm-6">
+              <label for="lCostEach">Cost Each <span class="req">*</span></label>
+              <input type="number" class="form-control" id="lCostEach" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" required aria-describedby="lCostEachFb">
+              <div class="invalid-feedback" id="lCostEachFb">Cost each must be 0 or more, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group col-sm-6">
+              <label for="lpriceeach">Price Each <span class="req">*</span></label>
+              <input type="number" class="form-control" id="lpriceeach" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" required aria-describedby="lpriceeachFb">
+              <div class="invalid-feedback" id="lpriceeachFb">Price Each must be 0 or more, with up to 2 decimals.</div>
+            </div>
+          </div>
+          <div id="lOpeningWrap" hidden>
+            <div class="alert alert-info py-2 mb-3" id="lOpeningInfo" role="status" aria-live="polite"></div>
+            <div class="form-row">
+              <div class="form-group col-sm-6">
+                <label for="lInvAccount">Inventory Account (Debit) <span class="req" id="lInvReq">*</span></label>
+                <select class="form-control" id="lInvAccount" aria-describedby="lInvAccountFb"><option value="">Select account</option></select>
+                <div class="invalid-feedback" id="lInvAccountFb" data-default="Select the Inventory (debit) account.">Select the Inventory (debit) account.</div>
+              </div>
+              <div class="form-group col-sm-6">
+                <label for="lEquityAccount">Opening Balance / Revenue (Credit) <span class="req" id="lEqReq">*</span></label>
+                <select class="form-control" id="lEquityAccount" aria-describedby="lEquityAccountFb"><option value="">Select account</option></select>
+                <div class="invalid-feedback" id="lEquityAccountFb" data-default="Select the Opening Balance / Revenue (credit) account.">Select the Opening Balance / Revenue (credit) account.</div>
+              </div>
+            </div>
+          </div>
+          <div class="form-group mb-0">
+            <label for="lStage">Stage <span class="req">*</span></label>
+            <input type="text" class="form-control" id="lStage" maxlength="<?= DT_MAX_STAGE ?>" value="Active" required aria-describedby="lStageFb">
+            <div class="invalid-feedback" id="lStageFb">Stage is required.</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveLivestock"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** Old version (Equity label), never called. */
+function dt_modal_livestock_old2(): void
 {
     ?>
   <div class="modal fade" id="livestockModal" tabindex="-1" role="dialog" aria-labelledby="livestockModalTitle" aria-hidden="true">
@@ -11159,10 +11462,13 @@ function dt_modal_purchasedelete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * LOGIN REQUIRED (same as dashboard.php): signed-in user with the Livestock permission (menu 3, submenu 1).
  * ============================================================== */
 
 dt_security_headers();
+
+dt_require_login();         // anonymous: redirect to login.php (POST = JSON 401)
+dt_require_permission(3, 1); // no Livestock permission: 403
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -11179,11 +11485,88 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 
 $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
-$userName   = 'Administrator';
+$userName   = trim((string)($_SESSION['name'] ?? ''));
+$userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
 $initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
+
+/* Sidebar and user menu, same entries and permission ids as pages/dashboard.php.
+ * Row: key, label, icon, menu id, page, submenu links (label, page, submenu id). */
+$bfMenu = [
+    ['dashboard', 'Dashboard', 'home', 1, 'dashboard.php', []],
+    ['livestock', 'Livestock', 'livestock', 3, 'livestock.php', []],
+    ['products', 'Products', 'products', 4, 'products.php', []],
+    ['people', 'People', 'people', 6, 'customers.php', [
+        ['Customers', 'customers.php', 1],
+        ['Suppliers', 'suppliers.php', 2],
+        ['Shareholders', 'shareholders.php', 3],
+        ['Employees', 'employees.php', 4],
+        ['Lenders', 'lenders.php', 5],
+    ]],
+    ['accounting', 'Accounting', 'accounting', 7, 'chartofaccounts.php', [
+        ['Chart of Accounts', 'chartofaccounts.php', 1],
+        ['Receipts', 'receipts.php', 2],
+        ['Customer Deposit', 'customerdeposit.php', 9],
+        ['Payments', 'payments.php', 3],
+        ['Expenses', 'expenses.php', 4],
+        ['Account Transfer', 'accounttransfer.php', 5],
+        ["Owner's Equity", 'equity.php', 6],
+        ['Payrolls', 'payrolls.php', 7],
+        ['Assets', 'assets.php', 8],
+        ['General Journal', 'generaljournal.php', 10],
+    ]],
+    ['reports', 'Reports', 'reports', 8, 'salesreport.php', [
+        ['Sales Report', 'salesreport.php', 1],
+        ['Purchase Report', 'purchasesreport.php', 2],
+        ['Livestock', 'livestockreport.php', 3],
+        ['Customers', 'customersreport.php', 4],
+        ['Suppliers', 'suppliersreport.php', 5],
+        ['Employees', 'employeesreport.php', 6],
+        ['Shareholders', 'shareholdersreport.php', 7],
+        ['Users', 'usersreport.php', 8],
+        ['Chart of Accounts', 'chartofaccountsreport.php', 9],
+        ['Receipts', 'receiptsreport.php', 10],
+        ['Deposit Report', 'depositreport.php', 21],
+        ['Payments', 'paymentsreport.php', 11],
+        ['Cash Report', 'cashreport.php', 12],
+        ['Expenses', 'expensesreport.php', 13],
+        ['Account Transfer', 'accounttransferreport.php', 14],
+        ['Payrolls', 'payrollsreport.php', 15],
+        ['Assets', 'assetsreport.php', 16],
+        ['Income Statement', 'incomestatement.php', 17],
+        ['Equity Statement', 'equitystatement.php', 18],
+        ['Balance Sheet', 'balancesheet.php', 19],
+        ['Cash Flow', 'cashflow.php', 20],
+    ]],
+    ['settings', 'Settings', 'settings', 9, 'settings.php', []],
+];
+$bfNavigation = [];
+foreach ($bfMenu as [$bfKey, $bfLabel, $bfIcon, $bfMenuId, $bfPage, $bfSubs]) {
+    if ($bfSubs === []) {
+        if (dt_has_permission($bfMenuId, 1)) {
+            $bfNavigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, []];
+        }
+        continue;
+    }
+    $bfAllowed = [];
+    foreach ($bfSubs as [$bfSubLabel, $bfSubPage, $bfSubId]) {
+        if (dt_has_permission($bfMenuId, $bfSubId)) {
+            $bfAllowed[] = [$bfSubLabel, $bfSubPage];
+        }
+    }
+    if ($bfAllowed !== []) {
+        $bfNavigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, $bfAllowed];
+    }
+}
+$bfUserMenu = [];
+if (dt_has_permission(10, 1)) {
+    $bfUserMenu[] = ['Users', 'users.php', 'users'];
+}
+if (dt_has_permission(10, 2)) {
+    $bfUserMenu[] = ['Activities', 'activities.php', 'activities'];
+}
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
@@ -11249,7 +11632,7 @@ $userMenu = [
 ];
 
 $page = [
-    'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
+    'nav' => $bfNavigation, 'userMenu' => $bfUserMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Livestock', 'heading' => 'Livestock',
     'sub' => 'Manage the livestock of the farm.',
@@ -12408,7 +12791,7 @@ $n         = dt_n();
       $('#lInvReq, #lEqReq, #lOpenDateReq').prop('hidden', false);
       $('#lOpeningInfo').text(none ? '' : (lvEditing
         ? 'Opening entry (opening quantity x opening cost): ' + minorMoney(v) + '. Changing the current stock does not change it. You can change the date and the accounts.'
-        : (v > 0n ? 'Opening value (cost each x current stock): ' + minorMoney(v) + '. Posted as Debit Inventory and Credit Opening Balance / Equity on the opening date.' : '')));
+        : (v > 0n ? 'Opening value (cost each x current stock): ' + minorMoney(v) + '. Posted as Debit Inventory and Credit Opening Balance / Revenue on the opening date.' : '')));
     }
     function lvOpeningRefresh_old() {
       var v = lvOpeningValue(), show = v > 0n;
@@ -16107,3 +16490,4 @@ $n         = dt_n();
 
 </body>
 </html>
+<!-- end of pages/livestock.php -->
