@@ -11535,6 +11535,7 @@ $bfMenu = [
         ['Account Transfer', 'accounttransferreport.php', 14],
         ['Payrolls', 'payrollsreport.php', 15],
         ['Assets', 'assetsreport.php', 16],
+        ['Trial Balance', 'trialbalance.php', 22],
         ['Income Statement', 'incomestatement.php', 17],
         ['Equity Statement', 'equitystatement.php', 18],
         ['Balance Sheet', 'balancesheet.php', 19],

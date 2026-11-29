@@ -7,6 +7,11 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Products list (sidebar > Products).
  *
+ * LOGIN REQUIRED (same as pages/dashboard.php): an anonymous visitor is redirected to login.php (dt_require_login),
+ * and a signed-in user needs the Products permission (menu 4, submenu 1).
+ * The sidebar and the user menu only show pages the signed-in user may open
+ * (the first administrator sees everything).
+ *
  * Stock approach: stored integer column products.currentstock (in SALES units), set by Add / Edit (0 to 9,999,999).
  * A purchase made from this page adds its sales units to currentstock (same rule as pages/purchases.php).
  *
@@ -32,9 +37,8 @@ declare(strict_types=1);
  *   same products.unitcost update, same automatic payment row), so it can be edited or deleted there and the
  *   stock and the payment are reversed correctly.
  *
- * NO LOGIN for now: this page does not check a session or a permission.
- * When login returns, call the auth helpers of ../db.php right after the
- * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_product() / dt_log_purchase()).
+ * Activity rows are written with userid NULL ("System" on the dashboard). To store the signed-in user id,
+ * pass it to dt_log_product() / dt_log_purchase().
  * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
@@ -54,6 +58,67 @@ const DT_MAX_UNIT  = 50;
 const DT_MAX_STOCK = 9999999;
 
 const DT_MAX_REFERENCE = 50;
+const DT_MAX_LINES     = 200;
+const DT_MAX_WALKIN    = 100;
+const DT_MAX_PRICE_MINOR = 999999999;
+const DT_SALE_QTY_DIGITS = 7;
+
+const BF_WALKIN_NAME      = 'Walk-in';
+const BF_NO_SUPPLIER_NAME = 'None';
+const DT_JOURNAL_OPENING  = 'productopening';
+
+const DT_ROLE_INFO = [
+    'inventory'  => ['types' => ['Assets'],    'role' => 'inventory'],
+    'receivable' => ['types' => ['Assets'],    'role' => 'receivable'],
+    'payable'    => ['types' => ['Liability'], 'role' => 'payable'],
+    'revenue'    => ['types' => ['Revenue'],   'role' => 'sales_revenue'],
+    'cogs'       => ['types' => ['Expense'],   'role' => 'cogs'],
+    'equity'     => ['types' => ['Revenue'],   'role' => 'opening_revenue'],
+];
+
+const BF_INVOICES = [
+    'table' => 'invoices', 'id' => 'invoiceid', 'customerid' => 'customerid', 'date' => 'invoicedate',
+    'reference' => 'reference', 'total' => 'totalamount', 'paid' => 'paidamount', 'account' => 'receivedinaccountid', 'note' => 'note',
+];
+const BF_INVOICEITEMS = [
+    'table' => 'invoiceitems', 'id' => 'invoiceitemid', 'invoiceid' => 'invoiceid', 'itemtype' => 'itemtype',
+    'livestockid' => 'livestockid', 'productid' => 'productid', 'quantity' => 'quantity', 'priceeach' => 'priceeach',
+    'costeach' => 'costeach', 'linetotal' => 'linetotal',
+];
+const BF_SALERETURNS = [
+    'table' => 'salereturns', 'id' => 'returnid', 'invoiceid' => 'invoiceid', 'customerid' => 'customerid',
+    'date' => 'returndate', 'total' => 'totalamount', 'note' => 'note',
+];
+const BF_SALERETURNITEMS = [
+    'table' => 'salereturnitems', 'id' => 'returnitemid', 'returnid' => 'returnid', 'invoiceitemid' => 'invoiceitemid',
+    'livestockid' => 'livestockid', 'productid' => 'productid', 'quantity' => 'quantity', 'priceeach' => 'priceeach', 'linetotal' => 'linetotal',
+];
+const BF_SALEREFUNDS = [
+    'table' => 'salerefunds', 'id' => 'refundid', 'invoiceid' => 'invoiceid', 'returnid' => 'returnid',
+    'customerid' => 'customerid', 'accountid' => 'accountid', 'amount' => 'amount', 'date' => 'refunddate', 'note' => 'note',
+];
+const BF_RECEIPTS = [
+    'table' => 'receipts', 'customerid' => 'customerid', 'invoiceid' => 'invoiceid', 'accountid' => 'accountid',
+    'amount' => 'amount', 'date' => 'receiptdate', 'note' => 'note',
+];
+const BF_RECEIPT_NOTE = 'Received with invoice';
+
+/** Account balance sources, each ONCE (livestock.php lists salerefunds twice: that is a bug). */
+const DT_BALANCE_SOURCES_V2 = [
+    ['receipts', 'accountid', 1],
+    ['payments', 'accountid', -1],
+    ['accounttransfers', 'toaccountid', 1],
+    ['accounttransfers', 'fromaccountid', -1],
+    ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
+];
+
+const DT_PRODUCT_REFS_V2 = [
+    ['purchaseitems', 'productid', 'purchase line'],
+    ['invoiceitems', 'productid', 'invoice line'],
+    ['quotationitems', 'productid', 'quotation line'],
+    ['salereturnitems', 'productid', 'sale return line'],
+];
 const DT_MAX_NOTE      = 255;
 
 const DT_FACTOR_INT_DIGITS = 6;  // 999,999.9999
@@ -72,6 +137,20 @@ const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pag
 
 /** Table and column names of the products table (fixed values, never user input). Fix a name here if your schema differs. */
 const BF_PRODUCTS = [
+    'table'    => 'products',
+    'id'       => 'productid',
+    'name'     => 'productname',
+    'purchase' => 'purchaseunit',
+    'sales'    => 'salesunit',
+    'ratio'    => 'UnitRatio',
+    'stock'    => 'quantity',
+    'cost'     => 'unitcost',
+    'price'    => 'unitprice',
+    'expire'   => 'expiredate',
+];
+
+/** Old version (wholesale / retail), never used. */
+const BF_PRODUCTS_OLD = [
     'table'        => 'products',
     'id'           => 'productid',
     'name'         => 'name',
@@ -100,6 +179,21 @@ const BF_PURCHASES = [
 
 /** Table and column names of the purchase lines table (fixed values, never user input). */
 const BF_PURCHASEITEMS = [
+    'table'        => 'purchaseitems',
+    'id'           => 'purchaseitemid',
+    'purchaseid'   => 'purchaseid',
+    'itemtype'     => 'itemtype',
+    'livestockid'  => 'livestockid',
+    'productid'    => 'productid',
+    'quantity'     => 'quantity',
+    'costeach'     => 'costeach',
+    'priceeach'    => 'priceeach',
+    'purchasecost' => 'purchasecost',
+    'stockadded'   => 'stockadded',
+];
+
+/** Old version, never used. */
+const BF_PURCHASEITEMS_OLD = [
     'table'       => 'purchaseitems',
     'id'          => 'purchaseitemid',
     'purchaseid'  => 'purchaseid',
@@ -788,7 +882,7 @@ function dt_count_references(PDO $pdo, int $id): array
 }
 
 /**
- * Write a product activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard).
+ * Write a product activity row (call before commit). The user id is not stored: userid is NULL ("System" on the dashboard).
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -803,6 +897,730 @@ function dt_log_product(PDO $pdo, string $action, string $text): void
         'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (NULL, :a, :d, NOW())',
         ['a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
+}
+
+/* ================================================================
+ * v2 RULES: Unit Ratio, one unit price, double entry journal
+ * ============================================================== */
+
+function dt_trim_qty(string $q): string
+{
+    return str_contains($q, '.') ? rtrim(rtrim($q, '0'), '.') : $q;
+}
+
+/** Sales units added by a purchase: quantity (scale 4) x unit ratio (scale 4), half up. At least 1. */
+function dt_added_units(int $qty4, int $ratio4, string $field = 'quantity'): int
+{
+    if ($ratio4 <= 0 || $qty4 > intdiv(PHP_INT_MAX - 50000000, $ratio4)) {
+        throw new DtFail('The stock to add is too large.', false, $field);
+    }
+    $added = intdiv($qty4 * $ratio4 + 50000000, 100000000);
+    if ($added < 1) {
+        throw new DtFail('The quantity is too small: it adds less than 1 sales unit.', false, $field);
+    }
+
+    return $added;
+}
+
+/** Cost of ONE purchase unit = purchase cost (minor, scale 2) / quantity (scale 4), half up, scale 2. */
+function dt_cost_per_unit(int $costMinor, int $qty4): int
+{
+    return intdiv(2 * $costMinor * 10000 + $qty4, 2 * $qty4);
+}
+
+/** Weighted average cost of one sales unit (minor units, half up). */
+function dt_weighted_cost(int $stock, string $costEach, int $addQty, int $addCostMinor): int
+{
+    $den = $stock + $addQty;
+    if ($den <= 0) {
+        return 0;
+    }
+    $num = $stock * dt_decimal_to_minor($costEach, 2) + $addCostMinor;
+
+    return intdiv(2 * $num + $den, 2 * $den);
+}
+
+/**
+ * Read and validate the posted product fields (save). Posted names: productid, productname, purchaseunit, salesunit,
+ * unitratio, quantity, unitcost, unitprice, expiredate, inventoryaccountid, equityaccountid, openingdate.
+ *
+ * @return array<string,mixed>
+ */
+function dt_read_product_input_v2(): array
+{
+    $id        = max(0, (int)($_POST['productid'] ?? 0));
+    $name      = trim((string)($_POST['productname'] ?? ''));
+    $pu        = trim((string)($_POST['purchaseunit'] ?? ''));
+    $su        = trim((string)($_POST['salesunit'] ?? ''));
+    $rawRatio  = trim((string)($_POST['unitratio'] ?? ''));
+    $rawCost   = trim((string)($_POST['unitcost'] ?? ''));
+    $rawPrice  = trim((string)($_POST['unitprice'] ?? ''));
+    $rawStock  = trim((string)($_POST['quantity'] ?? ''));
+    $rawExpire = trim((string)($_POST['expiredate'] ?? ''));
+    $rawCost   = $rawCost === '' ? '0' : $rawCost;
+    $rawPrice  = $rawPrice === '' ? '0' : $rawPrice;
+    $rawStock  = $rawStock === '' ? '0' : $rawStock;
+
+    if ($name === '') {
+        throw new DtFail('Product name is required.', false, 'productname');
+    }
+    if (mb_strlen($name) > DT_MAX_NAME) {
+        throw new DtFail('Product name is too long (maximum ' . DT_MAX_NAME . ' characters).', false, 'productname');
+    }
+    if ($pu === '') {
+        throw new DtFail('Purchase unit is required.', false, 'purchaseunit');
+    }
+    if (mb_strlen($pu) > DT_MAX_UNIT) {
+        throw new DtFail('Purchase unit is too long (maximum ' . DT_MAX_UNIT . ' characters).', false, 'purchaseunit');
+    }
+    if ($su === '') {
+        throw new DtFail('Sales unit is required.', false, 'salesunit');
+    }
+    if (mb_strlen($su) > DT_MAX_UNIT) {
+        throw new DtFail('Sales unit is too long (maximum ' . DT_MAX_UNIT . ' characters).', false, 'salesunit');
+    }
+
+    $ratio = dt_parse_decimal($rawRatio, DT_FACTOR_INT_DIGITS, DT_FACTOR_SCALE, true, 'Unit ratio must be greater than 0, with up to 4 decimals (maximum 999,999.9999).', 'unitratio');
+    $msg   = ' must be 0 or more, with up to 2 decimals (maximum 9,999,999.99).';
+    $cost  = dt_parse_decimal($rawCost, DT_PRICE_INT_DIGITS, DT_PRICE_SCALE, false, 'Unit cost' . $msg, 'unitcost');
+    $price = dt_parse_decimal($rawPrice, DT_PRICE_INT_DIGITS, DT_PRICE_SCALE, false, 'Unit price' . $msg, 'unitprice');
+
+    if (!ctype_digit($rawStock) || strlen($rawStock) > 10 || (int)$rawStock > DT_MAX_STOCK) {
+        throw new DtFail('Quantity must be a whole number from 0 to ' . number_format(DT_MAX_STOCK) . '.', false, 'quantity');
+    }
+
+    $d = [
+        'id'           => $id,
+        'name'         => $name,
+        'purchaseunit' => $pu,
+        'salesunit'    => $su,
+        'ratio'        => dt_minor_to_decimal($ratio, DT_FACTOR_SCALE),
+        'unitcost'     => dt_minor_to_decimal($cost, 2),
+        'unitprice'    => dt_minor_to_decimal($price, 2),
+        'stock'        => (int)$rawStock,
+        'expire'       => dt_parse_date($rawExpire),
+        'invacc'       => max(0, (int)($_POST['inventoryaccountid'] ?? 0)),
+        'eqacc'        => max(0, (int)($_POST['equityaccountid'] ?? 0)),
+        'opendate'     => trim((string)($_POST['openingdate'] ?? '')),
+    ];
+    $d['value'] = $d['stock'] * $cost;
+    if ($d['value'] > DT_MAX_TOTAL_MINOR) {
+        throw new DtFail('The opening value (unit cost x quantity) is too large (maximum 999,999,999.99).', false, 'quantity');
+    }
+
+    return $d;
+}
+
+/** Load and lock a product row. Keys: id, name, stock, ratio, cost, price. */
+function dt_lock_product_v2(PDO $pdo, int $id, string $field = ''): array
+{
+    $s   = BF_PRODUCTS;
+    $row = dt_q(
+        $pdo,
+        "SELECT `{$s['id']}` AS id, `{$s['name']}` AS name, `{$s['stock']}` AS stock, `{$s['ratio']}` AS ratio, `{$s['cost']}` AS cost, `{$s['price']}` AS price
+           FROM `{$s['table']}` WHERE `{$s['id']}` = :id FOR UPDATE",
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Product not found.', false, $field);
+    }
+
+    return $row;
+}
+
+/** Lock product rows in ascending id order. $firstLine maps id => first line number (for the field key). */
+function dt_lock_product_set_v2(PDO $pdo, array $ids, array $firstLine = []): array
+{
+    $ids = array_values(array_unique(array_map('intval', $ids)));
+    sort($ids);
+    $out = [];
+    foreach ($ids as $pid) {
+        try {
+            $out[$pid] = dt_lock_product_v2($pdo, $pid);
+        } catch (DtFail $e) {
+            $n = $firstLine[$pid] ?? 0;
+            if ($n > 0) {
+                throw new DtFail('Line ' . $n . ': the selected product does not exist.', false, 'lines:' . $n . ':product');
+            }
+            throw $e;
+        }
+    }
+
+    return $out;
+}
+
+function dt_assert_unique_name_v2(PDO $pdo, string $name, int $exceptId): void
+{
+    $s = BF_PRODUCTS;
+    $c = (int)dt_q(
+        $pdo,
+        "SELECT COUNT(*) FROM `{$s['table']}` WHERE LOWER(`{$s['name']}`) = LOWER(:n) AND `{$s['id']}` <> :id",
+        ['n' => $name, 'id' => $exceptId]
+    )->fetchColumn();
+    if ($c > 0) {
+        throw new DtFail('A product named "' . $name . '" already exists.', false, 'productname');
+    }
+}
+
+function dt_count_references_v2(PDO $pdo, int $id): array
+{
+    $used = [];
+    foreach (DT_PRODUCT_REFS_V2 as [$table, $column, $noun]) {
+        try {
+            $count = (int)dt_q($pdo, "SELECT COUNT(*) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $id])->fetchColumn();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[products refs] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        if ($count > 0) {
+            $used[] = $count . ' ' . $noun . ($count > 1 ? 's' : '');
+        }
+    }
+
+    return $used;
+}
+
+/** Balance of accounts in signed minor units: receipts - payments + transfers in - transfers out - expenses - sale refunds. */
+function dt_account_balances_v2(PDO $pdo, ?int $only = null): array
+{
+    $balances = [];
+    foreach (DT_BALANCE_SOURCES_V2 as [$table, $column, $sign]) {
+        $sql    = "SELECT `{$column}` AS accountid, SUM(amount) AS total FROM `{$table}` WHERE `{$column}` IS NOT NULL"
+            . ($only !== null ? " AND `{$column}` = :id" : '') . " GROUP BY `{$column}`";
+        $params = $only !== null ? ['id' => $only] : [];
+        try {
+            $rows = dt_q($pdo, $sql, $params)->fetchAll();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[products balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        foreach ($rows as $r) {
+            $id            = (int)$r['accountid'];
+            $balances[$id] = ($balances[$id] ?? 0) + $sign * dt_sum_to_minor((string)($r['total'] ?? '0'));
+        }
+    }
+
+    return $balances;
+}
+
+/** No negative balance: the account (already locked) must hold at least $needMinor. */
+function dt_assert_balance(PDO $pdo, int $accountId, int $needMinor, string $field): void
+{
+    $available = dt_account_balances_v2($pdo, $accountId)[$accountId] ?? 0;
+    if ($needMinor > $available) {
+        $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
+        $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $accountId;
+        throw new DtFail('Insufficient balance in ' . $label . ': available ' . dt_format_minor($available) . ', required ' . dt_format_minor($needMinor) . '.', false, $field);
+    }
+}
+
+/* ---------- Double entry journal ---------- */
+
+/** Active leaf account with the role of $role (first by code). */
+function dt_journal_account(PDO $pdo, string $role): int
+{
+    $info = DT_ROLE_INFO[$role] ?? null;
+    if ($info === null) {
+        throw new RuntimeException('Unknown journal role: ' . $role);
+    }
+    $rows = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accounttype FROM accounts a
+          WHERE a.accountrole = :r AND a.status = 'ON'
+            AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)",
+        ['r' => $info['role']]
+    )->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    foreach ($rows as $r) {
+        if (in_array((string)$r['accounttype'], $info['types'], true)) {
+            return (int)$r['accountid'];
+        }
+    }
+    throw new DtFail('Accounting setup error: no active posting account with the role "' . $info['role'] . '" exists in the Chart of Accounts. Nothing was saved.');
+}
+
+/** Validate one chosen account (exists, ON, right type, right role, leaf). 0 when not needed and not chosen. */
+function dt_pick_account(PDO $pdo, int $id, string $role, bool $needed, string $label, string $field): int
+{
+    if ($id <= 0) {
+        if ($needed) {
+            throw new DtFail($label . ' is required.', false, $field);
+        }
+
+        return 0;
+    }
+    $row = dt_q(
+        $pdo,
+        'SELECT a.accounttype, a.status, a.accountrole,
+                (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The selected ' . $label . ' does not exist.', false, $field);
+    }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected ' . $label . ' is OFF in the Chart of Accounts.', false, $field);
+    }
+    $types = DT_ROLE_INFO[$role]['types'];
+    if (!in_array((string)$row['accounttype'], $types, true)) {
+        throw new DtFail('The ' . $label . ' must be of type ' . implode(' or ', $types) . '.', false, $field);
+    }
+    if ((string)($row['accountrole'] ?? '') !== DT_ROLE_INFO[$role]['role']) {
+        throw new DtFail('The ' . $label . ' must be an account with the role "' . DT_ROLE_INFO[$role]['role'] . '" in the Chart of Accounts.', false, $field);
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The ' . $label . ' is a group account. Select one of its sub-accounts.', false, $field);
+    }
+
+    return $id;
+}
+
+/** Saved account id, or the account with the role when none was saved (old rows). */
+function dt_role_account_or(PDO $pdo, int $saved, string $role): int
+{
+    return $saved > 0 ? $saved : dt_journal_account($pdo, $role);
+}
+
+/**
+ * Post a balanced journal entry inside the transaction of the source record.
+ * Lines: ['account' => id, 'debit' => minor, 'credit' => minor, 'skip' => 0|1]. skip = 1: cash already counted by
+ * receipts / payments / salerefunds. Zero lines are dropped; an entry with no amounts is not saved (returns 0).
+ */
+function dt_journal_post(PDO $pdo, string $sourceType, int $sourceId, string $date, string $description, array $lines): int
+{
+    if (!$pdo->inTransaction()) {
+        throw new RuntimeException('dt_journal_post must run inside the transaction of the source record.');
+    }
+    $debit  = 0;
+    $credit = 0;
+    $clean  = [];
+    foreach ($lines as $l) {
+        $dr = (int)$l['debit'];
+        $cr = (int)$l['credit'];
+        if ($dr === 0 && $cr === 0) {
+            continue;
+        }
+        if ($dr < 0 || $cr < 0 || ($dr > 0 && $cr > 0) || (int)$l['account'] <= 0) {
+            throw new DtFail('Journal line is not valid. Nothing was saved.');
+        }
+        $debit  += $dr;
+        $credit += $cr;
+        $clean[] = ['account' => (int)$l['account'], 'debit' => $dr, 'credit' => $cr, 'skip' => (int)!empty($l['skip'])];
+    }
+    if ($clean === []) {
+        return 0;
+    }
+    $ids = [];
+    foreach ($clean as $l) {
+        $ids[$l['account']] = true;
+    }
+    $marks  = [];
+    $params = [];
+    foreach (array_keys($ids) as $k => $accId) {
+        $marks[]          = ':g' . $k;
+        $params['g' . $k] = (int)$accId;
+    }
+    $group = dt_q(
+        $pdo,
+        'SELECT p.code, p.accountname FROM accounts p
+          WHERE p.accountid IN (' . implode(', ', $marks) . ')
+            AND EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = p.accountid) ORDER BY p.code ASC LIMIT 1',
+        $params
+    )->fetch();
+    if (is_array($group)) {
+        throw new DtFail('Accounting setup error: ' . $group['code'] . ' ' . $group['accountname'] . ' is a group account. Post to one of its sub-accounts. Nothing was saved.');
+    }
+    if ($debit !== $credit) {
+        throw new DtFail('Journal is not balanced (debit ' . dt_format_minor($debit) . ', credit ' . dt_format_minor($credit) . '). Nothing was saved.');
+    }
+
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => $sourceType, 's' => $sourceId, 'x' => mb_substr($description, 0, 255), 'a' => dt_minor_to_decimal($debit, 2)]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        foreach ($clean as $l) {
+            $ins->execute([
+                'j' => $entryId, 'a' => $l['account'],
+                'dr' => dt_minor_to_decimal($l['debit'], 2), 'cr' => dt_minor_to_decimal($l['credit'], 2), 'sk' => $l['skip'],
+            ]);
+        }
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
+
+    return $entryId;
+}
+
+/** Remove the journal entry (and lines) of a source record. */
+function dt_journal_delete(PDO $pdo, string $sourceType, int $sourceId): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid WHERE e.sourcetype = :t AND e.sourceid = :s',
+            ['t' => $sourceType, 's' => $sourceId]
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => $sourceType, 's' => $sourceId]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/** Active accounts for the selects (by type) and the default account id of every role. */
+function dt_lookup_journal_accounts_v2(PDO $pdo): array
+{
+    $typeKeys = ['Assets' => 'assets', 'Liability' => 'liability', 'Expense' => 'expense'];
+    $lists    = ['assets' => [], 'liability' => [], 'expense' => [], 'inventory' => [], 'receivable' => [], 'payable' => [], 'revenue' => [], 'cogs' => [], 'equity' => []];
+    $rows     = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accountname, a.accounttype, a.accountrole,
+                (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Revenue', 'Expense')"
+    )->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    foreach ($rows as $r) {
+        $item = ['accountid' => (int)$r['accountid'], 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname']];
+        $type = (string)$r['accounttype'];
+        if (isset($typeKeys[$type])) {
+            $lists[$typeKeys[$type]][] = $item;
+        }
+        if ((int)$r['kids'] > 0) {
+            continue;
+        }
+        foreach (DT_ROLE_INFO as $key => $info) {
+            if ((string)($r['accountrole'] ?? '') === $info['role'] && in_array($type, $info['types'], true)) {
+                $lists[$key][] = $item;
+            }
+        }
+    }
+    $defaults = [];
+    foreach (DT_ROLE_INFO as $role => $info) {
+        $defaults[$role] = (int)($lists[$role][0]['accountid'] ?? 0);
+    }
+
+    return ['lists' => $lists, 'defaults' => $defaults];
+}
+
+/**
+ * Opening stock entry: Dr Inventory / Cr Opening Revenue for quantity x unit cost.
+ * Add: both accounts and the date are required when the value is above 0.
+ * Edit: an existing entry is replaced from the stored opening quantity and cost (changing the current quantity does not change it).
+ */
+function dt_sync_opening_journal_v2(PDO $pdo, array $d, int $productId, bool $edit): void
+{
+    $s = BF_PRODUCTS;
+    if ($edit) {
+        $row = dt_q($pdo, "SELECT openingdate, openingqty, openingcost FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $productId])->fetch();
+        if (!is_array($row) || $row['openingdate'] === null) {
+            return;
+        }
+        $qty   = (int)$row['openingqty'];
+        $cost  = (string)$row['openingcost'];
+        $value = $qty * dt_decimal_to_minor($cost, 2);
+        $date  = (string)$row['openingdate'];
+        if ($d['opendate'] !== '') {
+            $date = dt_parse_required_date($d['opendate'], 'Opening date must be a valid date.', 'openingdate');
+        }
+    } else {
+        if ($d['value'] <= 0) {
+            return;
+        }
+        $qty   = (int)$d['stock'];
+        $cost  = (string)$d['unitcost'];
+        $value = $d['value'];
+        $date  = dt_parse_required_date($d['opendate'], 'Opening date must be a valid date.', 'openingdate');
+    }
+    if ($value <= 0) {
+        return;
+    }
+
+    $inv = dt_pick_account($pdo, $d['invacc'], 'inventory', true, 'Inventory (debit) account', 'inventoryaccountid');
+    $eq  = dt_pick_account($pdo, $d['eqacc'], 'equity', true, 'Opening Balance / Revenue (credit) account', 'equityaccountid');
+
+    if ($edit) {
+        dt_journal_delete($pdo, DT_JOURNAL_OPENING, $productId);
+    }
+    dt_journal_post($pdo, DT_JOURNAL_OPENING, $productId, $date, 'Opening stock: ' . $d['name'], [
+        ['account' => $inv, 'debit' => $value, 'credit' => 0, 'skip' => 0],
+        ['account' => $eq, 'debit' => 0, 'credit' => $value, 'skip' => 0],
+    ]);
+    dt_q(
+        $pdo,
+        "UPDATE `{$s['table']}` SET openingdate = :d, openingqty = :q, openingcost = :c WHERE `{$s['id']}` = :id",
+        ['d' => $date, 'q' => $qty, 'c' => $cost, 'id' => $productId]
+    );
+}
+
+/* ---------- Parties, receipts, purchase journal lines ---------- */
+
+function dt_none_supplier_id(PDO $pdo): int
+{
+    $find = static function (bool $lock) use ($pdo): int {
+        $id = dt_q($pdo, 'SELECT supplierid FROM suppliers WHERE LOWER(name) = LOWER(:n) ORDER BY supplierid ASC LIMIT 1' . ($lock ? ' FOR UPDATE' : ''), ['n' => BF_NO_SUPPLIER_NAME])->fetchColumn();
+
+        return $id === false ? 0 : (int)$id;
+    };
+    $id = $find(false);
+    if ($id > 0) {
+        return $id;
+    }
+    $key = 'bf_none_supplier';
+    if ((int)dt_q($pdo, 'SELECT GET_LOCK(:k, 10)', ['k' => $key])->fetchColumn() !== 1) {
+        throw new DtFail('Cannot prepare the None supplier. Please try again.');
+    }
+    register_shutdown_function(static function () use ($pdo, $key): void {
+        try {
+            dt_q($pdo, 'SELECT RELEASE_LOCK(:k)', ['k' => $key])->fetchColumn();
+        } catch (Throwable $e) {
+            dt_log_error('[products none supplier] release lock failed: ' . dt_describe_throwable($e));
+        }
+    });
+    $id = $find(true);
+    if ($id === 0) {
+        dt_q($pdo, 'INSERT INTO suppliers (name, contact, address) VALUES (:n, NULL, NULL)', ['n' => BF_NO_SUPPLIER_NAME]);
+        $id = (int)$pdo->lastInsertId();
+    }
+
+    return $id;
+}
+
+function dt_walkin_customer_id(PDO $pdo): int
+{
+    $find = static function (bool $lock) use ($pdo): int {
+        $id = dt_q($pdo, 'SELECT customerid FROM customers WHERE LOWER(name) = LOWER(:n) ORDER BY customerid ASC LIMIT 1' . ($lock ? ' FOR UPDATE' : ''), ['n' => BF_WALKIN_NAME])->fetchColumn();
+
+        return $id === false ? 0 : (int)$id;
+    };
+    $id = $find(false);
+    if ($id > 0) {
+        return $id;
+    }
+    $key = 'bf_walkin_customer';
+    if ((int)dt_q($pdo, 'SELECT GET_LOCK(:k, 10)', ['k' => $key])->fetchColumn() !== 1) {
+        throw new DtFail('Cannot prepare the Walk-in customer. Please try again.');
+    }
+    register_shutdown_function(static function () use ($pdo, $key): void {
+        try {
+            dt_q($pdo, 'SELECT RELEASE_LOCK(:k)', ['k' => $key])->fetchColumn();
+        } catch (Throwable $e) {
+            dt_log_error('[products walkin] release lock failed: ' . dt_describe_throwable($e));
+        }
+    });
+    $id = $find(true);
+    if ($id === 0) {
+        dt_q($pdo, 'INSERT INTO customers (name, primarycontact, address) VALUES (:n, NULL, NULL)', ['n' => BF_WALKIN_NAME]);
+        $id = (int)$pdo->lastInsertId();
+    }
+
+    return $id;
+}
+
+/** Note of a sale: "Walk-in: NAME - note" (prefix only for a walk-in with a name). */
+function dt_compose_note(bool $walkin, string $walkinName, string $note): ?string
+{
+    $parts = [];
+    if ($walkin && $walkinName !== '') {
+        $parts[] = BF_WALKIN_NAME . ': ' . $walkinName;
+    }
+    if ($note !== '') {
+        $parts[] = $note;
+    }
+    $out = implode(' - ', $parts);
+    if (mb_strlen($out) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters, including the walk-in name).', false, 'note');
+    }
+
+    return $out === '' ? null : $out;
+}
+
+/** Create, update or remove the automatic receipt row of an invoice. */
+function dt_sync_receipt(PDO $pdo, int $invoiceId, int $customerId, int $accountId, int $paidMinor, string $date): void
+{
+    $s = BF_RECEIPTS;
+    try {
+        $count = (int)dt_q($pdo, "SELECT COUNT(*) FROM `{$s['table']}` WHERE `{$s['invoiceid']}` = :p AND `{$s['note']}` = :m", ['p' => $invoiceId, 'm' => BF_RECEIPT_NOTE])->fetchColumn();
+        if ($paidMinor <= 0) {
+            if ($count > 0) {
+                dt_q($pdo, "DELETE FROM `{$s['table']}` WHERE `{$s['invoiceid']}` = :p AND `{$s['note']}` = :m", ['p' => $invoiceId, 'm' => BF_RECEIPT_NOTE]);
+            }
+
+            return;
+        }
+        $amount = dt_minor_to_decimal($paidMinor, 2);
+        if ($count > 0) {
+            dt_q(
+                $pdo,
+                "UPDATE `{$s['table']}` SET `{$s['customerid']}` = :c, `{$s['accountid']}` = :a, `{$s['amount']}` = :amt, `{$s['date']}` = :d WHERE `{$s['invoiceid']}` = :p AND `{$s['note']}` = :m",
+                ['c' => $customerId, 'a' => $accountId, 'amt' => $amount, 'd' => $date, 'p' => $invoiceId, 'm' => BF_RECEIPT_NOTE]
+            );
+
+            return;
+        }
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$s['table']}` (`{$s['customerid']}`, `{$s['invoiceid']}`, `{$s['accountid']}`, `{$s['amount']}`, `{$s['date']}`, `{$s['note']}`) VALUES (:c, :p, :a, :amt, :d, :m)",
+            ['c' => $customerId, 'p' => $invoiceId, 'a' => $accountId, 'amt' => $amount, 'd' => $date, 'm' => BF_RECEIPT_NOTE]
+        );
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[products receipt] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/** Purchase journal: Dr inventory per line; Cr paying account (paid, skip=1); Cr payable (balance due). */
+function dt_journal_purchase_lines_v2(array $lines, int $paid, int $payAccountId, int $payableAccountId): array
+{
+    $total   = 0;
+    $byDebit = [];
+    foreach ($lines as $l) {
+        $total += (int)$l['purchasecost'];
+        $byDebit[(int)$l['debit']] = ($byDebit[(int)$l['debit']] ?? 0) + (int)$l['purchasecost'];
+    }
+    $due = $total - $paid;
+    if ($due < 0) {
+        throw new DtFail('Paid amount cannot be more than the purchase cost.', false, 'paidamount');
+    }
+    $out = [];
+    ksort($byDebit);
+    foreach ($byDebit as $acc => $amount) {
+        if ($amount > 0) {
+            $out[] = ['account' => $acc, 'debit' => $amount, 'credit' => 0, 'skip' => 0];
+        }
+    }
+    if ($paid > 0) {
+        $out[] = ['account' => $payAccountId, 'debit' => 0, 'credit' => $paid, 'skip' => 1];
+    }
+    if ($due > 0) {
+        $out[] = ['account' => $payableAccountId, 'debit' => 0, 'credit' => $due, 'skip' => 0];
+    }
+
+    return $out;
+}
+
+/** Purchase lines (JSON in $_POST['lines']): productid, quantity (purchase units, 4 dec), purchasecost, priceeach, debitaccountid. */
+function dt_read_purchase_lines_v2(bool $calcOnly): array
+{
+    $decoded = json_decode((string)($_POST['lines'] ?? ''), true);
+    if (!is_array($decoded) || $decoded === []) {
+        throw new DtFail('Add at least one line.', false, 'lines');
+    }
+    if (count($decoded) > DT_MAX_LINES) {
+        throw new DtFail('A purchase can have at most ' . DT_MAX_LINES . ' lines.', false, 'lines');
+    }
+    $lines = [];
+    $total = 0;
+    foreach (array_values($decoded) as $k => $raw) {
+        $n = $k + 1;
+        if (!is_array($raw)) {
+            throw new DtFail('Line ' . $n . ' is not valid.', false, 'lines');
+        }
+        $pid = 0;
+        if (!$calcOnly) {
+            $pid = max(0, (int)($raw['productid'] ?? 0));
+            if ($pid <= 0) {
+                throw new DtFail('Line ' . $n . ': select a product.', false, 'lines:' . $n . ':product');
+            }
+        }
+        $qty4 = dt_parse_decimal(trim((string)($raw['quantity'] ?? '')), DT_QTY_INT_DIGITS, DT_QTY_SCALE, true, 'Line ' . $n . ': quantity must be greater than 0, with up to 4 decimals.', 'lines:' . $n . ':quantity');
+        $cost = dt_parse_decimal(trim((string)($raw['purchasecost'] ?? '')), DT_TOTAL_INT_DIGITS, 2, false, 'Line ' . $n . ': purchase cost must be 0 or more, with up to 2 decimals.', 'lines:' . $n . ':purchasecost');
+        $each = dt_cost_per_unit($cost, $qty4);
+        if ($each > DT_MAX_PRICE_MINOR) {
+            throw new DtFail('Line ' . $n . ': cost each is too large (maximum 9,999,999.99). Check the purchase cost and the quantity.', false, 'lines:' . $n . ':purchasecost');
+        }
+        $price = 0;
+        if (!$calcOnly) {
+            $price = dt_parse_decimal(trim((string)($raw['priceeach'] ?? '')), DT_PRICE_INT_DIGITS, DT_PRICE_SCALE, false, 'Line ' . $n . ': unit price must be 0 or more, with up to 2 decimals.', 'lines:' . $n . ':priceeach');
+        }
+        $total += $cost;
+        if ($total > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('The purchase total is too large.', false, 'lines');
+        }
+        $lines[] = [
+            'productid' => $pid, 'qty4' => $qty4, 'purchasecost' => $cost, 'costeach' => $each, 'priceeach' => $price,
+            'debit' => max(0, (int)($raw['debitaccountid'] ?? 0)),
+        ];
+    }
+
+    return $lines;
+}
+
+/** Purchase header + lines + paid + accounts (payableaccountid, debit per line). */
+function dt_read_purchase_input_v2(): array
+{
+    $rawSupplier = trim((string)($_POST['supplierid'] ?? ''));
+    $none        = strtolower($rawSupplier) === 'none';
+    $supplierId  = $none ? 0 : max(0, (int)$rawSupplier);
+    $date        = dt_parse_required_date(trim((string)($_POST['purchasedate'] ?? '')), 'Purchase date must be a valid date.', 'purchasedate');
+    $reference   = trim((string)($_POST['reference'] ?? ''));
+    $note        = trim((string)($_POST['note'] ?? ''));
+    $rawPaid     = trim((string)($_POST['paidamount'] ?? ''));
+    $accountId   = max(0, (int)($_POST['paidfromaccountid'] ?? 0));
+
+    if (!$none && $supplierId <= 0) {
+        throw new DtFail('Supplier is required.', false, 'supplierid');
+    }
+    if (mb_strlen($reference) > DT_MAX_REFERENCE) {
+        throw new DtFail('Reference is too long (maximum ' . DT_MAX_REFERENCE . ' characters).', false, 'reference');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+    $lines = dt_read_purchase_lines_v2(false);
+    $total = 0;
+    foreach ($lines as $l) {
+        $total += $l['purchasecost'];
+    }
+    $paid = dt_parse_decimal($rawPaid === '' ? '0' : $rawPaid, DT_TOTAL_INT_DIGITS, 2, false, 'Paid amount must be 0 or more, with up to 2 decimals.', 'paidamount');
+    if ($paid > $total) {
+        throw new DtFail('Paid amount cannot be more than the purchase cost.', false, 'paidamount');
+    }
+    if ($none && $paid !== $total) {
+        throw new DtFail('A purchase without a supplier must be paid in full.', false, 'paidamount');
+    }
+    if ($paid > 0 && $accountId <= 0) {
+        throw new DtFail('Select the account the payment came from.', false, 'paidfromaccountid');
+    }
+
+    return [
+        'supplierid' => $supplierId, 'nosupplier' => $none, 'date' => $date,
+        'reference' => $reference === '' ? null : $reference, 'note' => $note === '' ? null : $note,
+        'lines' => $lines, 'total' => $total, 'paid' => $paid, 'accountid' => $paid > 0 ? $accountId : 0,
+        'payable' => max(0, (int)($_POST['payableaccountid'] ?? 0)),
+    ];
+}
+
+/** Server validation of the purchase accounts. Returns the payable account id (0 when paid in full and none chosen). */
+function dt_purchase_check_accounts_v2(PDO $pdo, array $d): int
+{
+    foreach ($d['lines'] as $k => $l) {
+        dt_pick_account($pdo, (int)$l['debit'], 'inventory', true, 'Line ' . ($k + 1) . ': inventory (debit) account', 'lines:' . ($k + 1) . ':debit');
+    }
+
+    return dt_pick_account($pdo, (int)$d['payable'], 'payable', ($d['total'] - $d['paid']) > 0, 'Accounts Payable (credit) account', 'payableaccountid');
 }
 
 /* ---------- Purchase rules (copied from pages/purchases.php) ---------- */
@@ -1006,7 +1824,7 @@ function dt_sync_payment(PDO $pdo, int $purchaseId, int $supplierId, int $accoun
 }
 
 /**
- * Write a purchase activity row (call before commit). Without login the user is unknown: userid is NULL.
+ * Write a purchase activity row (call before commit). The user id is not stored: userid is NULL.
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -1028,7 +1846,307 @@ function dt_log_purchase(PDO $pdo, string $action, string $text): void
  * ============================================================== */
 
 /**
- * List all products ordered by name.
+  * Old list action, never called (the dispatcher uses dt_act_list_v2).
+ */
+
+/**
+ * List all products ordered by name (money as decimal text, no float).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ */
+function dt_act_list_v2(PDO $pdo): array
+{
+    $s    = BF_PRODUCTS;
+    $rows = dt_q(
+        $pdo,
+        "SELECT `{$s['id']}` AS productid, `{$s['name']}` AS productname, `{$s['purchase']}` AS purchaseunit, `{$s['sales']}` AS salesunit,
+                `{$s['ratio']}` AS unitratio, `{$s['stock']}` AS quantity, `{$s['cost']}` AS unitcost, `{$s['price']}` AS unitprice, `{$s['expire']}` AS expiredate
+           FROM `{$s['table']}` ORDER BY `{$s['name']}` ASC"
+    )->fetchAll();
+    $out = [];
+    foreach ($rows as $r) {
+        $expire = $r['expiredate'] ?? null;
+        $out[]  = [
+            'productid'    => (int)$r['productid'],
+            'productname'  => (string)$r['productname'],
+            'purchaseunit' => (string)$r['purchaseunit'],
+            'salesunit'    => (string)$r['salesunit'],
+            'unitratio'    => dt_trim_qty((string)$r['unitratio']),
+            'quantity'     => (int)$r['quantity'],
+            'unitcost'     => dt_signed_decimal(dt_sum_to_minor((string)$r['unitcost'])),
+            'unitprice'    => dt_signed_decimal(dt_sum_to_minor((string)$r['unitprice'])),
+            'expiredate'   => ($expire === null || $expire === '') ? '' : substr((string)$expire, 0, 10),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** Account lists and defaults for the Add / Edit product modal (opening stock accounts). */
+function dt_act_productlookups_v2(PDO $pdo): array
+{
+    return ['success' => true, 'data' => ['jaccounts' => dt_lookup_journal_accounts_v2($pdo)]];
+}
+
+/** Opening entry of a product for the Edit modal: exists, accounts, date, opening quantity and cost. */
+function dt_act_openingget_v2(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['productid'] ?? 0));
+    $out = ['has' => false, 'inv' => 0, 'eq' => 0, 'date' => '', 'qty' => 0, 'cost' => '0.00'];
+    $p   = dt_q($pdo, 'SELECT openingdate, openingqty, openingcost FROM products WHERE productid = :id', ['id' => $id])->fetch();
+    if (is_array($p) && $p['openingdate'] !== null) {
+        $out['date'] = (string)$p['openingdate'];
+        $out['qty']  = (int)$p['openingqty'];
+        $out['cost'] = dt_signed_decimal(dt_sum_to_minor((string)$p['openingcost']));
+    }
+    foreach (dt_q(
+        $pdo,
+        'SELECT l.accountid, l.debit FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid WHERE e.sourcetype = :t AND e.sourceid = :s',
+        ['t' => DT_JOURNAL_OPENING, 's' => $id]
+    )->fetchAll() as $r) {
+        $out['has'] = true;
+        if (dt_sum_to_minor((string)$r['debit']) > 0) {
+            $out['inv'] = (int)$r['accountid'];
+        } else {
+            $out['eq'] = (int)$r['accountid'];
+        }
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** Add (id = 0) or edit a product (one transaction), with the opening stock journal entry. */
+function dt_act_save_v2(PDO $pdo): array
+{
+    $d = dt_read_product_input_v2();
+    $s = BF_PRODUCTS;
+
+    return dt_transaction(static function (PDO $pdo) use ($d, $s): array {
+        $params = ['n' => $d['name'], 'pu' => $d['purchaseunit'], 'su' => $d['salesunit'], 'r' => $d['ratio'], 'q' => $d['stock'], 'c' => $d['unitcost'], 'p' => $d['unitprice'], 'e' => $d['expire']];
+        if ($d['id'] > 0) {
+            dt_lock_product_v2($pdo, $d['id']);
+            dt_assert_unique_name_v2($pdo, $d['name'], $d['id']);
+            dt_q(
+                $pdo,
+                "UPDATE `{$s['table']}` SET `{$s['name']}` = :n, `{$s['purchase']}` = :pu, `{$s['sales']}` = :su, `{$s['ratio']}` = :r, `{$s['stock']}` = :q,
+                        `{$s['cost']}` = :c, `{$s['price']}` = :p, `{$s['expire']}` = :e WHERE `{$s['id']}` = :id",
+                $params + ['id' => $d['id']]
+            );
+            dt_sync_opening_journal_v2($pdo, $d, $d['id'], true);
+            dt_log_product($pdo, 'Update', 'Product updated: ' . $d['name']);
+
+            return ['success' => true, 'message' => 'Product updated successfully.'];
+        }
+        dt_assert_unique_name_v2($pdo, $d['name'], 0);
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$s['table']}` (`{$s['name']}`, `{$s['purchase']}`, `{$s['sales']}`, `{$s['ratio']}`, `{$s['stock']}`, `{$s['cost']}`, `{$s['price']}`, `{$s['expire']}`)
+             VALUES (:n, :pu, :su, :r, :q, :c, :p, :e)",
+            $params
+        );
+        dt_sync_opening_journal_v2($pdo, $d, (int)$pdo->lastInsertId(), false);
+        dt_log_product($pdo, 'Add', 'Product added: ' . $d['name']);
+
+        return ['success' => true, 'message' => 'Product added successfully.'];
+    });
+}
+
+/** Delete a product unless used or stock is not zero; its opening journal entry goes with it. */
+function dt_act_delete_v2(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['productid'] ?? 0));
+    $s  = BF_PRODUCTS;
+
+    return dt_transaction(static function (PDO $pdo) use ($id, $s): array {
+        $row  = dt_lock_product_v2($pdo, $id);
+        $used = dt_count_references_v2($pdo, $id);
+        if ($used) {
+            throw new DtFail('Cannot delete "' . $row['name'] . '": the product has ' . implode(', ', $used) . '.', true);
+        }
+        if ((int)$row['stock'] > 0) {
+            throw new DtFail('Cannot delete: quantity on hand is not zero.', true);
+        }
+        dt_q($pdo, "DELETE FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $id]);
+        dt_journal_delete($pdo, DT_JOURNAL_OPENING, $id);
+        dt_log_product($pdo, 'Delete', 'Product deleted: ' . $row['name']);
+
+        return ['success' => true, 'message' => 'Product deleted successfully.'];
+    });
+}
+
+/** Options for the purchase modal: suppliers (no None row), products, Assets leaf accounts with balance, journal accounts. */
+function dt_act_purchaselookups_v2(PDO $pdo): array
+{
+    $s         = BF_PRODUCTS;
+    $suppliers = [];
+    foreach (dt_q($pdo, 'SELECT supplierid, name FROM suppliers WHERE LOWER(name) <> LOWER(:n) ORDER BY name ASC', ['n' => BF_NO_SUPPLIER_NAME])->fetchAll() as $row) {
+        $suppliers[] = ['supplierid' => (int)$row['supplierid'], 'name' => (string)$row['name']];
+    }
+    $products = [];
+    foreach (dt_q(
+        $pdo,
+        "SELECT `{$s['id']}` AS productid, `{$s['name']}` AS name, `{$s['purchase']}` AS purchaseunit, `{$s['sales']}` AS salesunit, `{$s['ratio']}` AS unitratio,
+                `{$s['stock']}` AS quantity, `{$s['cost']}` AS unitcost, `{$s['price']}` AS unitprice
+           FROM `{$s['table']}` ORDER BY `{$s['name']}` ASC"
+    )->fetchAll() as $row) {
+        $products[] = [
+            'productid' => (int)$row['productid'], 'name' => (string)$row['name'], 'purchaseunit' => (string)$row['purchaseunit'],
+            'salesunit' => (string)$row['salesunit'], 'unitratio' => dt_trim_qty((string)$row['unitratio']), 'quantity' => (int)$row['quantity'],
+            'unitcost' => dt_signed_decimal(dt_sum_to_minor((string)$row['unitcost'])), 'unitprice' => dt_signed_decimal(dt_sum_to_minor((string)$row['unitprice'])),
+        ];
+    }
+    $rows = dt_q($pdo, "SELECT accountid, code, accountname FROM accounts WHERE accounttype = 'Assets' AND status = 'ON' AND parentaccountid IS NOT NULL")->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    $balances = dt_account_balances_v2($pdo);
+    $accounts = [];
+    foreach ($rows as $row) {
+        $accounts[] = [
+            'accountid' => (int)$row['accountid'], 'code' => (string)$row['code'], 'accountname' => (string)$row['accountname'],
+            'balance' => dt_signed_decimal($balances[(int)$row['accountid']] ?? 0),
+        ];
+    }
+
+    return ['success' => true, 'data' => ['suppliers' => $suppliers, 'products' => $products, 'accounts' => $accounts, 'jaccounts' => dt_lookup_journal_accounts_v2($pdo)]];
+}
+
+/** Read-only calculation for the purchase form: Cost Each per line, totals, balance due. All from the server. */
+function dt_act_purchasecalc_v2(PDO $pdo): array
+{
+    $rawPaid  = trim((string)($_POST['paidamount'] ?? ''));
+    $complete = (string)($_POST['complete'] ?? '') === '1';
+    $lines    = dt_read_purchase_lines_v2(true);
+    $total    = 0;
+    $each     = [];
+    foreach ($lines as $l) {
+        $total += $l['purchasecost'];
+        $each[] = dt_minor_to_decimal($l['costeach'], 2);
+    }
+    $paid = dt_parse_decimal($rawPaid === '' ? '0' : $rawPaid, DT_TOTAL_INT_DIGITS, 2, false, 'Paid amount must be 0 or more, with up to 2 decimals.', 'paidamount');
+    if ($complete && $paid > $total) {
+        throw new DtFail('Paid amount cannot be more than the purchase cost.', false, 'paidamount');
+    }
+
+    return ['success' => true, 'data' => [
+        'lines' => $each, 'purchasecost' => dt_minor_to_decimal($total, 2), 'paid' => dt_minor_to_decimal($paid, 2),
+        'balance' => dt_minor_to_decimal(max(0, $total - $paid), 2),
+    ]];
+}
+
+/**
+ * Save a product purchase (one transaction): header, lines, stock (+ quantity x UnitRatio), weighted average unit cost,
+ * unit price, payment row, journal (Dr inventory / Cr paying account skip=1 / Cr payable).
+ */
+function dt_act_purchasesave_v2(PDO $pdo): array
+{
+    $d = dt_read_purchase_input_v2();
+
+    return dt_transaction(static function (PDO $pdo) use ($d): array {
+        $p = BF_PURCHASES;
+        $i = BF_PURCHASEITEMS;
+        $s = BF_PRODUCTS;
+
+        if ($d['nosupplier']) {
+            $d['supplierid'] = dt_none_supplier_id($pdo);
+        }
+        $supplier = dt_q($pdo, 'SELECT name FROM suppliers WHERE supplierid = :id', ['id' => $d['supplierid']])->fetchColumn();
+        if ($supplier === false) {
+            throw new DtFail('The selected supplier does not exist.', false, 'supplierid');
+        }
+        $supplier = (string)$supplier;
+
+        if ($d['paid'] > 0) {
+            $type = dt_q($pdo, 'SELECT accounttype FROM accounts WHERE accountid = :id', ['id' => $d['accountid']])->fetchColumn();
+            if ($type === false) {
+                throw new DtFail('The selected account does not exist.', false, 'paidfromaccountid');
+            }
+            if ((string)$type !== 'Assets') {
+                throw new DtFail('The paying account must be an Assets account.', false, 'paidfromaccountid');
+            }
+        }
+        $payableId = dt_purchase_check_accounts_v2($pdo, $d);
+
+        /* a. Lock products (ascending id), compute the sales units added per line, stock limit per product. */
+        $first = [];
+        foreach ($d['lines'] as $k => $l) {
+            $first[$l['productid']] ??= $k + 1;
+        }
+        $products = dt_lock_product_set_v2($pdo, array_keys($first), $first);
+        $added    = [];
+        $units    = [];
+        foreach ($d['lines'] as $k => $l) {
+            $pid         = $l['productid'];
+            $units[$k]   = dt_added_units($l['qty4'], dt_decimal_to_minor((string)$products[$pid]['ratio'], 4), 'lines:' . ($k + 1) . ':quantity');
+            $added[$pid] = ($added[$pid] ?? 0) + $units[$k];
+            if ((int)$products[$pid]['stock'] + $added[$pid] > DT_MAX_STOCK) {
+                throw new DtFail('Cannot purchase: ' . $products[$pid]['name'] . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', false, 'lines:' . ($k + 1) . ':quantity');
+            }
+        }
+
+        /* b. Balance rule: lock the paying account and check inside this transaction. */
+        if ($d['paid'] > 0) {
+            dt_lock_accounts($pdo, [$d['accountid']]);
+            dt_assert_balance($pdo, $d['accountid'], $d['paid'], 'paidamount');
+        }
+
+        /* c. Header and lines. */
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$p['table']}` (`{$p['supplierid']}`, `{$p['date']}`, `{$p['reference']}`, `{$p['total']}`, `{$p['paid']}`, `{$p['account']}`, `payableaccountid`, `{$p['note']}`)
+             VALUES (:sup, :dt, :ref, :tot, :pd, :acc, :pay, :nt)",
+            [
+                'sup' => $d['supplierid'], 'dt' => $d['date'], 'ref' => $d['reference'],
+                'tot' => dt_minor_to_decimal($d['total'], 2), 'pd' => dt_minor_to_decimal($d['paid'], 2),
+                'acc' => $d['paid'] > 0 ? $d['accountid'] : null, 'pay' => $payableId > 0 ? $payableId : null, 'nt' => $d['note'],
+            ]
+        );
+        $purchaseId = (int)$pdo->lastInsertId();
+        $ins        = $pdo->prepare(
+            "INSERT INTO `{$i['table']}` (`{$i['purchaseid']}`, `{$i['itemtype']}`, `{$i['livestockid']}`, `{$i['productid']}`, `{$i['quantity']}`, `{$i['costeach']}`, `{$i['priceeach']}`, `{$i['purchasecost']}`, `{$i['stockadded']}`, `debitaccountid`)
+             VALUES (:p, 'Product', NULL, :pr, :q, :u, :sp, :lt, :sa, :da)"
+        );
+        foreach ($d['lines'] as $k => $l) {
+            $ins->execute([
+                'p' => $purchaseId, 'pr' => $l['productid'], 'q' => dt_minor_to_decimal($l['qty4'], DT_QTY_SCALE),
+                'u' => dt_minor_to_decimal($l['costeach'], 2), 'sp' => dt_minor_to_decimal($l['priceeach'], 2),
+                'lt' => dt_minor_to_decimal($l['purchasecost'], 2), 'sa' => $units[$k], 'da' => $l['debit'],
+            ]);
+        }
+
+        /* d. Stock, weighted average unit cost (server only) and unit price of the latest line (ascending id order). */
+        $sumCost   = [];
+        $lastPrice = [];
+        foreach ($d['lines'] as $l) {
+            $sumCost[$l['productid']]   = ($sumCost[$l['productid']] ?? 0) + $l['purchasecost'];
+            $lastPrice[$l['productid']] = $l['priceeach'];
+        }
+        ksort($added);
+        foreach ($added as $pid => $qty) {
+            $avg = dt_weighted_cost((int)$products[$pid]['stock'], (string)$products[$pid]['cost'], $qty, $sumCost[$pid]);
+            dt_q(
+                $pdo,
+                "UPDATE `{$s['table']}` SET `{$s['stock']}` = `{$s['stock']}` + :q, `{$s['cost']}` = :c, `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
+                ['q' => $qty, 'c' => dt_minor_to_decimal($avg, 2), 'p' => dt_minor_to_decimal($lastPrice[$pid], 2), 'id' => $pid]
+            );
+        }
+
+        /* e. Automatic payment row. */
+        if ($d['paid'] > 0) {
+            dt_sync_payment($pdo, $purchaseId, $d['supplierid'], $d['accountid'], $d['paid'], $d['date']);
+        }
+
+        /* f. Double entry. */
+        dt_journal_post($pdo, 'purchase', $purchaseId, $d['date'], 'Purchase #' . $purchaseId . ' ' . $supplier, dt_journal_purchase_lines_v2($d['lines'], $d['paid'], $d['accountid'], $payableId));
+
+        dt_log_purchase($pdo, 'Add', 'Purchase added: #' . $purchaseId . ' ' . $supplier);
+
+        return ['success' => true, 'message' => 'Purchase #' . $purchaseId . ' saved.', 'purchaseid' => $purchaseId];
+    });
+}
+
+/**
+ * Old docblock start (kept so the next old function keeps its comment).
  *
  * @param PDO $pdo Connection.
  *
@@ -1327,7 +2445,1956 @@ function dt_act_purchasesave(PDO $pdo): array
  *
  * @return never
  */
+/* ---------- Sale rules (products) ---------- */
+
+/** One invoice row with customer and totals computed in SQL. Shared by the list, the invoice, the return and the refund. */
+function dt_sale_sql(string $tail): string
+{
+    $v  = BF_INVOICES;
+    $it = BF_INVOICEITEMS;
+    $r  = BF_SALERETURNS;
+    $ri = BF_SALERETURNITEMS;
+    $f  = BF_SALEREFUNDS;
+
+    return "SELECT i.`{$v['id']}` AS invoiceid, i.`{$v['customerid']}` AS customerid, COALESCE(c.name, '(customer deleted)') AS customername,
+                   c.primarycontact AS primarycontact, c.address AS address,
+                   i.`{$v['date']}` AS invoicedate, i.`{$v['reference']}` AS reference, i.`{$v['note']}` AS note,
+                   i.`{$v['total']}` AS totalamount, i.`{$v['paid']}` AS paidamount,
+                   COALESCE((SELECT SUM(r.`{$r['total']}`) FROM `{$r['table']}` r WHERE r.`{$r['invoiceid']}` = i.`{$v['id']}`), 0) AS returnedamount,
+                   COALESCE((SELECT SUM(f.`{$f['amount']}`) FROM `{$f['table']}` f WHERE f.`{$f['invoiceid']}` = i.`{$v['id']}`), 0) AS refundedamount,
+                   COALESCE((SELECT SUM(x.`{$it['quantity']}`) FROM `{$it['table']}` x WHERE x.`{$it['invoiceid']}` = i.`{$v['id']}` AND x.`{$it['itemtype']}` = 'Product'), 0) AS soldqty,
+                   COALESCE((SELECT SUM(q.`{$ri['quantity']}`) FROM `{$ri['table']}` q INNER JOIN `{$r['table']}` r2 ON r2.`{$r['id']}` = q.`{$ri['returnid']}` WHERE r2.`{$r['invoiceid']}` = i.`{$v['id']}`), 0) AS returnedqty
+              FROM `{$v['table']}` i
+        LEFT JOIN customers c ON c.customerid = i.`{$v['customerid']}` " . $tail;
+}
+
+/** Invoice payload: net = total - returns; balance = net - (paid - refunded), never below 0 (overpaid shows credit). */
+function dt_sale_row(array $r): array
+{
+    $total    = dt_sum_to_minor((string)$r['totalamount']);
+    $paid     = dt_sum_to_minor((string)$r['paidamount']);
+    $returned = dt_sum_to_minor((string)$r['returnedamount']);
+    $refunded = dt_sum_to_minor((string)$r['refundedamount']);
+    $net      = $total - $returned;
+    $netPaid  = $paid - $refunded;
+    $balance  = $net - $netPaid;
+    $due      = max(0, $balance);
+    $credit   = max(0, -$balance);
+
+    return [
+        'invoiceid' => (int)$r['invoiceid'], 'customerid' => (int)$r['customerid'], 'customername' => (string)$r['customername'],
+        'primarycontact' => (string)($r['primarycontact'] ?? ''), 'address' => (string)($r['address'] ?? ''),
+        'invoicedate' => (string)$r['invoicedate'], 'reference' => (string)($r['reference'] ?? ''), 'note' => (string)($r['note'] ?? ''),
+        'total' => dt_signed_decimal($total), 'returned' => dt_signed_decimal($returned), 'net' => dt_signed_decimal($net),
+        'paid' => dt_signed_decimal($paid), 'refunded' => dt_signed_decimal($refunded),
+        'balance' => dt_minor_to_decimal($due, 2), 'credit' => dt_minor_to_decimal($credit, 2),
+        'status' => $due <= 0 ? 'Paid' : ($netPaid > 0 ? 'Partial' : 'Unpaid'),
+        'returnable' => max(0, (int)$r['soldqty'] - (int)$r['returnedqty']),
+        'refundable' => dt_minor_to_decimal(max(0, $paid - $refunded), 2),
+    ];
+}
+
+function dt_lock_invoice(PDO $pdo, int $id, string $field = ''): array
+{
+    $v   = BF_INVOICES;
+    $row = dt_q(
+        $pdo,
+        "SELECT `{$v['id']}` AS invoiceid, `{$v['customerid']}` AS customerid, `{$v['date']}` AS invoicedate, `{$v['total']}` AS totalamount, `{$v['paid']}` AS paidamount
+           FROM `{$v['table']}` WHERE `{$v['id']}` = :id FOR UPDATE",
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Invoice not found.', false, $field);
+    }
+    $name                = dt_q($pdo, 'SELECT name FROM customers WHERE customerid = :id', ['id' => (int)$row['customerid']])->fetchColumn();
+    $row['customername'] = $name === false ? '' : (string)$name;
+
+    return $row;
+}
+
+/** Cost of the goods of an invoice grouped by inventory account (minor units). Old lines without account use the role default. */
+function dt_invoice_cost_by_inventory(PDO $pdo, int $invoiceId): array
+{
+    $out = [];
+    foreach (dt_q(
+        $pdo,
+        'SELECT COALESCE(inventoryaccountid, 0) AS acc, SUM(quantity * costeach) AS cost FROM invoiceitems WHERE invoiceid = :id GROUP BY COALESCE(inventoryaccountid, 0)',
+        ['id' => $invoiceId]
+    )->fetchAll() as $r) {
+        $cost = dt_sum_to_minor((string)$r['cost']);
+        if ($cost <= 0) {
+            continue;
+        }
+        $acc       = (int)$r['acc'] > 0 ? (int)$r['acc'] : dt_journal_account($pdo, 'inventory');
+        $out[$acc] = ($out[$acc] ?? 0) + $cost;
+    }
+    ksort($out);
+
+    return $out;
+}
+
+/** Sale journal: Dr receiving account (paid, skip=1) + Dr receivable (due) + Dr COGS (cost); Cr revenue (total) + Cr inventory (cost). */
+function dt_journal_sale_lines(int $total, int $paid, int $recvAccount, array $costByInv, array $acc): array
+{
+    $due = $total - $paid;
+    if ($due < 0) {
+        throw new DtFail('Paid amount cannot be more than the total.', false, 'paidamount');
+    }
+    $cost  = array_sum($costByInv);
+    $lines = [];
+    if ($paid > 0) {
+        $lines[] = ['account' => $recvAccount, 'debit' => $paid, 'credit' => 0, 'skip' => 1];
+    }
+    if ($due > 0) {
+        $lines[] = ['account' => $acc['receivable'], 'debit' => $due, 'credit' => 0, 'skip' => 0];
+    }
+    if ($cost > 0) {
+        $lines[] = ['account' => $acc['cogs'], 'debit' => $cost, 'credit' => 0, 'skip' => 0];
+    }
+    if ($total > 0) {
+        $lines[] = ['account' => $acc['revenue'], 'debit' => 0, 'credit' => $total, 'skip' => 0];
+    }
+    ksort($costByInv);
+    foreach ($costByInv as $inv => $amount) {
+        if ($amount > 0) {
+            $lines[] = ['account' => (int)$inv, 'debit' => 0, 'credit' => $amount, 'skip' => 0];
+        }
+    }
+
+    return $lines;
+}
+
+/** Sale input: header, walk-in, paid, lines (productid, quantity whole sales units, priceeach) and the posted journal accounts. */
+function dt_read_sale_input_v2(): array
+{
+    $rawCustomer = trim((string)($_POST['customerid'] ?? ''));
+    $walkin      = strtolower($rawCustomer) === 'walkin';
+    $customerId  = $walkin ? 0 : max(0, (int)$rawCustomer);
+    $walkinName  = $walkin ? trim((string)($_POST['walkinname'] ?? '')) : '';
+    $date        = dt_parse_required_date(trim((string)($_POST['saledate'] ?? '')), 'Sale date must be a valid date.', 'saledate');
+    $reference   = trim((string)($_POST['reference'] ?? ''));
+    $note        = trim((string)($_POST['note'] ?? ''));
+    $rawPaid     = trim((string)($_POST['paidamount'] ?? ''));
+    $accountId   = max(0, (int)($_POST['receivedinaccountid'] ?? 0));
+
+    if (!$walkin && $customerId <= 0) {
+        throw new DtFail('Customer is required.', false, 'customerid');
+    }
+    if (mb_strlen($walkinName) > DT_MAX_WALKIN) {
+        throw new DtFail('Walk-in name is too long (maximum ' . DT_MAX_WALKIN . ' characters).', false, 'walkinname');
+    }
+    if (mb_strlen($reference) > DT_MAX_REFERENCE) {
+        throw new DtFail('Reference is too long (maximum ' . DT_MAX_REFERENCE . ' characters).', false, 'reference');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+    $finalNote = dt_compose_note($walkin, $walkinName, $note);
+
+    $decoded = json_decode((string)($_POST['lines'] ?? ''), true);
+    if (!is_array($decoded) || $decoded === []) {
+        throw new DtFail('Add at least one line.', false, 'lines');
+    }
+    if (count($decoded) > DT_MAX_LINES) {
+        throw new DtFail('A sale can have at most ' . DT_MAX_LINES . ' lines.', false, 'lines');
+    }
+    $inv   = json_decode((string)($_POST['inventoryaccounts'] ?? ''), true);
+    $inv   = is_array($inv) ? array_values($inv) : [];
+    $lines = [];
+    $total = 0;
+    foreach (array_values($decoded) as $k => $raw) {
+        $n = $k + 1;
+        if (!is_array($raw)) {
+            throw new DtFail('Line ' . $n . ' is not valid.', false, 'lines');
+        }
+        $pid = max(0, (int)($raw['productid'] ?? 0));
+        if ($pid <= 0) {
+            throw new DtFail('Line ' . $n . ': select a product.', false, 'lines:' . $n . ':product');
+        }
+        $rawQty = trim((string)($raw['quantity'] ?? ''));
+        if (!preg_match('/^\d{1,' . DT_SALE_QTY_DIGITS . '}$/D', $rawQty) || (int)$rawQty <= 0) {
+            throw new DtFail('Line ' . $n . ': quantity must be a whole number greater than 0.', false, 'lines:' . $n . ':quantity');
+        }
+        $price     = dt_parse_decimal(trim((string)($raw['priceeach'] ?? '')), DT_PRICE_INT_DIGITS, DT_PRICE_SCALE, false, 'Line ' . $n . ': unit price must be 0 or more, with up to 2 decimals.', 'lines:' . $n . ':priceeach');
+        $lineTotal = (int)$rawQty * $price;
+        if ($lineTotal > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('Line ' . $n . ': the line total is too large.', false, 'lines:' . $n . ':quantity');
+        }
+        $total += $lineTotal;
+        if ($total > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('The sale total is too large.', false, 'lines');
+        }
+        $lines[] = ['productid' => $pid, 'qty' => (int)$rawQty, 'price' => $price, 'total' => $lineTotal, 'inventory' => max(0, (int)($inv[$k] ?? 0))];
+    }
+
+    $paid = dt_parse_decimal($rawPaid === '' ? '0' : $rawPaid, DT_TOTAL_INT_DIGITS, 2, false, 'Paid amount must be 0 or more, with up to 2 decimals.', 'paidamount');
+    if ($paid > $total) {
+        throw new DtFail('Paid amount cannot be more than the total.', false, 'paidamount');
+    }
+    if ($walkin && $paid !== $total) {
+        throw new DtFail('A walk-in sale must be paid in full.', false, 'paidamount');
+    }
+    if ($paid > 0 && $accountId <= 0) {
+        throw new DtFail('Select the account the money was received into.', false, 'receivedinaccountid');
+    }
+
+    return [
+        'customerid' => $customerId, 'walkin' => $walkin, 'date' => $date,
+        'reference' => $reference === '' ? null : $reference, 'note' => $finalNote,
+        'total' => $total, 'paid' => $paid, 'accountid' => $paid > 0 ? $accountId : 0, 'lines' => $lines,
+        'revenue' => max(0, (int)($_POST['revenueaccountid'] ?? 0)),
+        'receivable' => max(0, (int)($_POST['receivableaccountid'] ?? 0)),
+        'cogs' => max(0, (int)($_POST['cogsaccountid'] ?? 0)),
+    ];
+}
+
+/** Options for the sale modal. */
+function dt_act_salelookups_v2(PDO $pdo): array
+{
+    $s         = BF_PRODUCTS;
+    $customers = [];
+    foreach (dt_q($pdo, 'SELECT customerid, name FROM customers WHERE LOWER(name) <> LOWER(:w) ORDER BY name ASC', ['w' => BF_WALKIN_NAME])->fetchAll() as $row) {
+        $customers[] = ['customerid' => (int)$row['customerid'], 'name' => (string)$row['name']];
+    }
+    $products = [];
+    foreach (dt_q(
+        $pdo,
+        "SELECT `{$s['id']}` AS productid, `{$s['name']}` AS name, `{$s['sales']}` AS salesunit, `{$s['stock']}` AS quantity, `{$s['cost']}` AS unitcost, `{$s['price']}` AS unitprice
+           FROM `{$s['table']}` ORDER BY `{$s['name']}` ASC"
+    )->fetchAll() as $row) {
+        $products[] = [
+            'productid' => (int)$row['productid'], 'name' => (string)$row['name'], 'salesunit' => (string)$row['salesunit'], 'quantity' => (int)$row['quantity'],
+            'unitcost' => dt_signed_decimal(dt_sum_to_minor((string)$row['unitcost'])), 'unitprice' => dt_signed_decimal(dt_sum_to_minor((string)$row['unitprice'])),
+        ];
+    }
+    $rows = dt_q($pdo, "SELECT accountid, code, accountname FROM accounts WHERE accounttype = 'Assets' AND status = 'ON' AND parentaccountid IS NOT NULL")->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    $accounts = [];
+    foreach ($rows as $row) {
+        $accounts[] = ['accountid' => (int)$row['accountid'], 'code' => (string)$row['code'], 'accountname' => (string)$row['accountname']];
+    }
+
+    return ['success' => true, 'data' => ['customers' => $customers, 'products' => $products, 'accounts' => $accounts, 'jaccounts' => dt_lookup_journal_accounts_v2($pdo)]];
+}
+
+/** Save a product sale as an invoice (one transaction): stock out, receipt, journal. */
+function dt_act_salesave_v2(PDO $pdo): array
+{
+    $d = dt_read_sale_input_v2();
+
+    return dt_transaction(static function (PDO $pdo) use ($d): array {
+        $p = BF_INVOICES;
+        $i = BF_INVOICEITEMS;
+        $s = BF_PRODUCTS;
+
+        if ($d['walkin']) {
+            $d['customerid'] = dt_walkin_customer_id($pdo);
+        }
+        $customer = dt_q($pdo, 'SELECT name FROM customers WHERE customerid = :id', ['id' => $d['customerid']])->fetchColumn();
+        if ($customer === false) {
+            throw new DtFail('The selected customer does not exist.', false, 'customerid');
+        }
+        $customer = (string)$customer;
+        if ($d['paid'] > 0) {
+            $type = dt_q($pdo, 'SELECT accounttype FROM accounts WHERE accountid = :id', ['id' => $d['accountid']])->fetchColumn();
+            if ($type === false) {
+                throw new DtFail('The selected account does not exist.', false, 'receivedinaccountid');
+            }
+            if ((string)$type !== 'Assets') {
+                throw new DtFail('The receiving account must be an Assets account.', false, 'receivedinaccountid');
+            }
+        }
+
+        /* a. Lock products (ascending), then the account. */
+        $first = [];
+        foreach ($d['lines'] as $k => $l) {
+            $first[$l['productid']] ??= $k + 1;
+        }
+        $products = dt_lock_product_set_v2($pdo, array_keys($first), $first);
+        if ($d['paid'] > 0) {
+            dt_lock_accounts($pdo, [$d['accountid']]);
+        }
+
+        /* b. Stock rule: SUM per product over the lines. */
+        $taken = [];
+        foreach ($d['lines'] as $k => $l) {
+            $pid  = $l['productid'];
+            $left = (int)$products[$pid]['stock'] - ($taken[$pid] ?? 0);
+            if ($l['qty'] > $left) {
+                throw new DtFail('Line ' . ($k + 1) . ': only ' . number_format(max(0, $left)) . ' of ' . $products[$pid]['name'] . ' available.', false, 'lines:' . ($k + 1) . ':quantity');
+            }
+            $taken[$pid] = ($taken[$pid] ?? 0) + $l['qty'];
+        }
+
+        /* c. Journal accounts (server validation). Cost of a line = quantity x unit cost of the product today. */
+        $costTotal = 0;
+        foreach ($d['lines'] as $l) {
+            $costTotal += $l['qty'] * dt_decimal_to_minor((string)$products[$l['productid']]['cost'], 2);
+        }
+        $acc = [
+            'revenue'    => dt_pick_account($pdo, $d['revenue'], 'revenue', $d['total'] > 0, 'Sales Revenue (credit) account', 'revenueaccountid'),
+            'receivable' => dt_pick_account($pdo, $d['receivable'], 'receivable', ($d['total'] - $d['paid']) > 0, 'Accounts Receivable (debit) account', 'receivableaccountid'),
+            'cogs'       => dt_pick_account($pdo, $d['cogs'], 'cogs', $costTotal > 0, 'Cost of Goods Sold (debit) account', 'cogsaccountid'),
+            'lines'      => [],
+        ];
+        foreach ($d['lines'] as $k => $l) {
+            $lineCost         = $l['qty'] * dt_decimal_to_minor((string)$products[$l['productid']]['cost'], 2);
+            $acc['lines'][$k] = dt_pick_account($pdo, $l['inventory'], 'inventory', $lineCost > 0, 'Line ' . ($k + 1) . ': inventory (credit) account', 'lines:' . ($k + 1) . ':inventory');
+        }
+
+        /* d. Invoice and lines (cost each = unit cost today, kept for profit reports and returns). */
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$p['table']}` (`{$p['customerid']}`, `{$p['date']}`, `{$p['reference']}`, `{$p['total']}`, `{$p['paid']}`, `{$p['account']}`, `revenueaccountid`, `receivableaccountid`, `cogsaccountid`, `{$p['note']}`)
+             VALUES (:cus, :dt, :ref, :tot, :pd, :acc, :rev, :rec, :cg, :nt)",
+            [
+                'cus' => $d['customerid'], 'dt' => $d['date'], 'ref' => $d['reference'],
+                'tot' => dt_minor_to_decimal($d['total'], 2), 'pd' => dt_minor_to_decimal($d['paid'], 2),
+                'acc' => $d['paid'] > 0 ? $d['accountid'] : null,
+                'rev' => $acc['revenue'] > 0 ? $acc['revenue'] : null, 'rec' => $acc['receivable'] > 0 ? $acc['receivable'] : null,
+                'cg' => $acc['cogs'] > 0 ? $acc['cogs'] : null, 'nt' => $d['note'],
+            ]
+        );
+        $invoiceId = (int)$pdo->lastInsertId();
+        $ins       = $pdo->prepare(
+            "INSERT INTO `{$i['table']}` (`{$i['invoiceid']}`, `{$i['itemtype']}`, `{$i['livestockid']}`, `{$i['productid']}`, `{$i['quantity']}`, `{$i['priceeach']}`, `{$i['costeach']}`, `{$i['linetotal']}`, `inventoryaccountid`)
+             VALUES (:p, 'Product', NULL, :pr, :q, :u, :uc, :lt, :ia)"
+        );
+        foreach ($d['lines'] as $k => $l) {
+            $ins->execute([
+                'p' => $invoiceId, 'pr' => $l['productid'], 'q' => $l['qty'], 'u' => dt_minor_to_decimal($l['price'], 2),
+                'uc' => (string)$products[$l['productid']]['cost'], 'lt' => dt_minor_to_decimal($l['total'], 2),
+                'ia' => $acc['lines'][$k] > 0 ? $acc['lines'][$k] : null,
+            ]);
+        }
+
+        /* e. Stock out (never below 0), ascending id order. */
+        ksort($taken);
+        foreach ($taken as $pid => $qty) {
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => max(0, (int)$products[$pid]['stock'] - $qty), 'id' => $pid]);
+        }
+
+        /* f. Receipt row and journal. */
+        if ($d['paid'] > 0) {
+            dt_sync_receipt($pdo, $invoiceId, $d['customerid'], $d['accountid'], $d['paid'], $d['date']);
+        }
+        dt_journal_post($pdo, 'sale', $invoiceId, $d['date'], 'Sale #' . $invoiceId . ' ' . $customer, dt_journal_sale_lines($d['total'], $d['paid'], $d['accountid'], dt_invoice_cost_by_inventory($pdo, $invoiceId), $acc));
+
+        dt_log_purchase($pdo, 'Add', 'Sale added: #' . $invoiceId . ' ' . $customer);
+
+        return ['success' => true, 'message' => 'Sale #' . $invoiceId . ' saved.', 'invoiceid' => $invoiceId];
+    });
+}
+
+/** Sales list: invoices with at least one product line, newest first. */
+function dt_act_saleslist_v2(PDO $pdo): array
+{
+    header('Cache-Control: no-store');
+    $out = [];
+    foreach (dt_q($pdo, dt_sale_sql("WHERE EXISTS (SELECT 1 FROM invoiceitems z WHERE z.invoiceid = i.invoiceid AND z.itemtype = 'Product') ORDER BY i.invoicedate DESC, i.invoiceid DESC"))->fetchAll() as $row) {
+        $out[] = dt_sale_row($row);
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** One invoice with product lines, returns (with lines) and refunds. */
+function dt_act_saleget_v2(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $row = dt_q($pdo, dt_sale_sql('WHERE i.invoiceid = :id'), ['id' => $id])->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Invoice not found.');
+    }
+    $lines = [];
+    foreach (dt_q(
+        $pdo,
+        "SELECT x.invoiceitemid, x.quantity, x.priceeach, x.linetotal, p.productname AS name, p.salesunit AS unit,
+                COALESCE((SELECT SUM(q.quantity) FROM salereturnitems q WHERE q.invoiceitemid = x.invoiceitemid), 0) AS returnedqty
+           FROM invoiceitems x LEFT JOIN products p ON p.productid = x.productid
+          WHERE x.invoiceid = :id AND x.itemtype = 'Product' ORDER BY x.invoiceitemid ASC",
+        ['id' => $id]
+    )->fetchAll() as $r) {
+        $lines[] = [
+            'invoiceitemid' => (int)$r['invoiceitemid'], 'name' => (string)($r['name'] ?? ''), 'unit' => (string)($r['unit'] ?? ''),
+            'quantity' => (int)$r['quantity'], 'returnedqty' => (int)$r['returnedqty'], 'returnable' => max(0, (int)$r['quantity'] - (int)$r['returnedqty']),
+            'priceeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['priceeach'])), 'linetotal' => dt_signed_decimal(dt_sum_to_minor((string)$r['linetotal'])),
+        ];
+    }
+    $returns = [];
+    foreach (dt_q($pdo, 'SELECT returnid, returndate, totalamount, note FROM salereturns WHERE invoiceid = :id ORDER BY returndate ASC, returnid ASC', ['id' => $id])->fetchAll() as $r) {
+        $returns[] = ['returnid' => (int)$r['returnid'], 'returndate' => (string)$r['returndate'], 'totalamount' => dt_signed_decimal(dt_sum_to_minor((string)$r['totalamount'])), 'note' => (string)($r['note'] ?? '')];
+    }
+    $refunds = [];
+    foreach (dt_q(
+        $pdo,
+        'SELECT f.refundid, f.returnid, f.refunddate, f.amount, f.note, a.code, a.accountname FROM salerefunds f LEFT JOIN accounts a ON a.accountid = f.accountid WHERE f.invoiceid = :id ORDER BY f.refunddate ASC, f.refundid ASC',
+        ['id' => $id]
+    )->fetchAll() as $r) {
+        $refunds[] = [
+            'refundid' => (int)$r['refundid'], 'returnid' => $r['returnid'] === null ? 0 : (int)$r['returnid'], 'refunddate' => (string)$r['refunddate'],
+            'amount' => dt_signed_decimal(dt_sum_to_minor((string)$r['amount'])), 'account' => trim((string)($r['code'] ?? '') . ' ' . (string)($r['accountname'] ?? '')), 'note' => (string)($r['note'] ?? ''),
+        ];
+    }
+
+    return ['success' => true, 'data' => ['invoice' => dt_sale_row($row), 'lines' => $lines, 'returns' => $returns, 'refunds' => $refunds]];
+}
+
+/** Return journal: Dr revenue / Cr receivable (value); Dr inventory / Cr COGS (cost each stored on the invoice line x quantity). */
+function dt_post_return_journal_v2(PDO $pdo, int $invoiceId, int $returnId, string $date, string $customer, array $rows): void
+{
+    $h = dt_q($pdo, 'SELECT COALESCE(revenueaccountid, 0) AS r, COALESCE(receivableaccountid, 0) AS v, COALESCE(cogsaccountid, 0) AS c FROM invoices WHERE invoiceid = :id', ['id' => $invoiceId])->fetch();
+    $h = is_array($h) ? $h : ['r' => 0, 'v' => 0, 'c' => 0];
+    $value = 0;
+    $cost  = 0;
+    $byInv = [];
+    foreach ($rows as $row) {
+        $line     = dt_q($pdo, 'SELECT costeach, COALESCE(inventoryaccountid, 0) AS inv FROM invoiceitems WHERE invoiceitemid = :id', ['id' => (int)$row['itemid']])->fetch();
+        $lineCost = (int)$row['qty'] * dt_decimal_to_minor(is_array($line) ? (string)$line['costeach'] : '0', 2);
+        $inv      = (is_array($line) && (int)$line['inv'] > 0) ? (int)$line['inv'] : dt_journal_account($pdo, 'inventory');
+        $byInv[$inv] = ($byInv[$inv] ?? 0) + $lineCost;
+        $value += (int)$row['total'];
+        $cost  += $lineCost;
+    }
+    $lines = [];
+    if ($value > 0) {
+        $lines[] = ['account' => dt_role_account_or($pdo, (int)$h['r'], 'revenue'), 'debit' => $value, 'credit' => 0, 'skip' => 0];
+        $lines[] = ['account' => dt_role_account_or($pdo, (int)$h['v'], 'receivable'), 'debit' => 0, 'credit' => $value, 'skip' => 0];
+    }
+    if ($cost > 0) {
+        ksort($byInv);
+        foreach ($byInv as $acc => $amount) {
+            if ($amount > 0) {
+                $lines[] = ['account' => (int)$acc, 'debit' => $amount, 'credit' => 0, 'skip' => 0];
+            }
+        }
+        $lines[] = ['account' => dt_role_account_or($pdo, (int)$h['c'], 'cogs'), 'debit' => 0, 'credit' => $cost, 'skip' => 0];
+    }
+    dt_journal_post($pdo, 'salereturn', $returnId, $date, 'Return #' . $returnId . ' of sale #' . $invoiceId . ' ' . $customer, $lines);
+}
+
+/** Sale return (one transaction): lines by invoiceitemid + quantity, stock back, journal. A return moves no money. */
+function dt_act_returnsave_v2(PDO $pdo): array
+{
+    $invoiceId = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $date      = dt_parse_required_date(trim((string)($_POST['returndate'] ?? '')), 'Return date must be a valid date.', 'returndate');
+    $note      = trim((string)($_POST['note'] ?? ''));
+    if ($invoiceId <= 0) {
+        throw new DtFail('Invoice is required.', false, 'invoiceid');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+    $decoded = json_decode((string)($_POST['lines'] ?? ''), true);
+    if (!is_array($decoded) || $decoded === [] || count($decoded) > DT_MAX_LINES) {
+        throw new DtFail('Add at least one line.', false, 'lines');
+    }
+    $req  = [];
+    $seen = [];
+    $any  = false;
+    foreach (array_values($decoded) as $k => $raw) {
+        $n      = $k + 1;
+        $itemId = is_array($raw) ? max(0, (int)($raw['invoiceitemid'] ?? 0)) : 0;
+        if ($itemId <= 0 || isset($seen[$itemId])) {
+            throw new DtFail('Line ' . $n . ' is not valid.', false, 'lines');
+        }
+        $seen[$itemId] = true;
+        $rawQty        = trim((string)($raw['quantity'] ?? ''));
+        if (!preg_match('/^\d{1,' . DT_SALE_QTY_DIGITS . '}$/D', $rawQty)) {
+            throw new DtFail('Line ' . $n . ': quantity must be a whole number, 0 or more.', false, 'lines:' . $n . ':quantity');
+        }
+        $any   = $any || (int)$rawQty > 0;
+        $req[] = ['n' => $n, 'itemid' => $itemId, 'qty' => (int)$rawQty];
+    }
+    if (!$any) {
+        throw new DtFail('Enter a quantity to return on at least one line.', false, 'lines');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($invoiceId, $date, $note, $req): array {
+        $r  = BF_SALERETURNS;
+        $ri = BF_SALERETURNITEMS;
+        $it = BF_INVOICEITEMS;
+        $s  = BF_PRODUCTS;
+
+        $invoice = dt_lock_invoice($pdo, $invoiceId, 'invoiceid');
+        if ($date < (string)$invoice['invoicedate']) {
+            throw new DtFail('Return date cannot be before the invoice date.', false, 'returndate');
+        }
+        $invoiceLines = [];
+        foreach (dt_q(
+            $pdo,
+            "SELECT `{$it['id']}` AS invoiceitemid, `{$it['productid']}` AS productid, `{$it['quantity']}` AS quantity, `{$it['priceeach']}` AS priceeach
+               FROM `{$it['table']}` WHERE `{$it['invoiceid']}` = :id AND `{$it['itemtype']}` = 'Product'",
+            ['id' => $invoiceId]
+        )->fetchAll() as $row) {
+            $invoiceLines[(int)$row['invoiceitemid']] = $row;
+        }
+        $lock = [];
+        foreach ($req as $l) {
+            if ($l['qty'] <= 0) {
+                continue;
+            }
+            if (!isset($invoiceLines[$l['itemid']])) {
+                throw new DtFail('Line ' . $l['n'] . ': the invoice line does not exist.', false, 'lines:' . $l['n'] . ':quantity');
+            }
+            $lock[(int)$invoiceLines[$l['itemid']]['productid']] = true;
+        }
+        $lock = array_keys($lock);
+        sort($lock);
+        $products = [];
+        foreach ($lock as $pid) {
+            $products[$pid] = dt_lock_product_v2($pdo, $pid);
+        }
+
+        $total   = 0;
+        $running = [];
+        $added   = [];
+        $rows    = [];
+        foreach ($req as $l) {
+            if ($l['qty'] <= 0) {
+                continue;
+            }
+            $line    = $invoiceLines[$l['itemid']];
+            $pid     = (int)$line['productid'];
+            $already = (int)dt_q($pdo, "SELECT COALESCE(SUM(`{$ri['quantity']}`), 0) FROM `{$ri['table']}` WHERE `{$ri['invoiceitemid']}` = :id", ['id' => $l['itemid']])->fetchColumn();
+            $can     = (int)$line['quantity'] - $already;
+            if ($l['qty'] > $can) {
+                throw new DtFail('Line ' . $l['n'] . ': only ' . number_format(max(0, $can)) . ' can be returned.', false, 'lines:' . $l['n'] . ':quantity');
+            }
+            $running[$pid] = ($running[$pid] ?? (int)$products[$pid]['stock']) + $l['qty'];
+            if ($running[$pid] > DT_MAX_STOCK) {
+                throw new DtFail('Cannot return: ' . $products[$pid]['name'] . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', false, 'lines:' . $l['n'] . ':quantity');
+            }
+            $added[$pid] = ($added[$pid] ?? 0) + $l['qty'];
+            $price       = dt_decimal_to_minor((string)$line['priceeach'], 2);
+            $lineTotal   = $l['qty'] * $price;
+            $total      += $lineTotal;
+            if ($total > DT_MAX_TOTAL_MINOR) {
+                throw new DtFail('The return total is too large.', false, 'lines');
+            }
+            $rows[] = ['itemid' => $l['itemid'], 'productid' => $pid, 'qty' => $l['qty'], 'price' => $price, 'total' => $lineTotal];
+        }
+
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$r['table']}` (`{$r['invoiceid']}`, `{$r['customerid']}`, `{$r['date']}`, `{$r['total']}`, `{$r['note']}`) VALUES (:inv, :cus, :dt, :tot, :nt)",
+            ['inv' => $invoiceId, 'cus' => (int)$invoice['customerid'], 'dt' => $date, 'tot' => dt_minor_to_decimal($total, 2), 'nt' => $note === '' ? null : $note]
+        );
+        $returnId = (int)$pdo->lastInsertId();
+        foreach ($rows as $row) {
+            dt_q(
+                $pdo,
+                "INSERT INTO `{$ri['table']}` (`{$ri['returnid']}`, `{$ri['invoiceitemid']}`, `{$ri['livestockid']}`, `{$ri['productid']}`, `{$ri['quantity']}`, `{$ri['priceeach']}`, `{$ri['linetotal']}`)
+                 VALUES (:r, :ii, NULL, :p, :q, :u, :lt)",
+                ['r' => $returnId, 'ii' => $row['itemid'], 'p' => $row['productid'], 'q' => $row['qty'], 'u' => dt_minor_to_decimal($row['price'], 2), 'lt' => dt_minor_to_decimal($row['total'], 2)]
+            );
+        }
+        ksort($added);
+        foreach ($added as $pid => $qty) {
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = `{$s['stock']}` + :q WHERE `{$s['id']}` = :id", ['q' => $qty, 'id' => $pid]);
+        }
+        dt_post_return_journal_v2($pdo, $invoiceId, $returnId, $date, (string)$invoice['customername'], $rows);
+        dt_log_purchase($pdo, 'Add', 'Return added: #' . $returnId . ' for invoice #' . $invoiceId . ' ' . (string)$invoice['customername']);
+
+        return ['success' => true, 'message' => 'Return #' . $returnId . ' saved.', 'returnid' => $returnId];
+    });
+}
+
+/** Options for the refund modal: invoice summary, its returns, Assets accounts with balance. */
+function dt_act_refundlookups_v2(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $row = dt_q($pdo, dt_sale_sql('WHERE i.invoiceid = :id'), ['id' => $id])->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Invoice not found.');
+    }
+    $inv     = dt_sale_row($row);
+    $returns = [];
+    foreach (dt_q($pdo, 'SELECT returnid, returndate, totalamount FROM salereturns WHERE invoiceid = :id ORDER BY returndate ASC, returnid ASC', ['id' => $id])->fetchAll() as $r) {
+        $returns[] = ['returnid' => (int)$r['returnid'], 'returndate' => (string)$r['returndate'], 'totalamount' => dt_signed_decimal(dt_sum_to_minor((string)$r['totalamount']))];
+    }
+    $rows = dt_q($pdo, "SELECT accountid, code, accountname FROM accounts WHERE accounttype = 'Assets' AND status = 'ON' AND parentaccountid IS NOT NULL")->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    $balances = dt_account_balances_v2($pdo);
+    $accounts = [];
+    foreach ($rows as $r) {
+        $accounts[] = ['accountid' => (int)$r['accountid'], 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname'], 'balance' => dt_signed_decimal($balances[(int)$r['accountid']] ?? 0)];
+    }
+
+    return ['success' => true, 'data' => [
+        'invoice' => ['invoiceid' => $inv['invoiceid'], 'invoicedate' => $inv['invoicedate'], 'customername' => $inv['customername'], 'paid' => $inv['paid'], 'refunded' => $inv['refunded'], 'refundable' => $inv['refundable']],
+        'returns' => $returns, 'accounts' => $accounts,
+    ]];
+}
+
+/** Refund (one transaction): amount <= paid - refunded; balance rule on the paying account; journal Dr receivable / Cr account (skip=1). */
+function dt_act_refundsave_v2(PDO $pdo): array
+{
+    $invoiceId = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $date      = dt_parse_required_date(trim((string)($_POST['refunddate'] ?? '')), 'Refund date must be a valid date.', 'refunddate');
+    $returnId  = max(0, (int)($_POST['returnid'] ?? 0));
+    $amount    = dt_parse_decimal(trim((string)($_POST['amount'] ?? '')), DT_TOTAL_INT_DIGITS, 2, true, 'Amount must be greater than 0, with up to 2 decimals.', 'amount');
+    $accountId = max(0, (int)($_POST['accountid'] ?? 0));
+    $note      = trim((string)($_POST['note'] ?? ''));
+    if ($invoiceId <= 0) {
+        throw new DtFail('Invoice is required.', false, 'invoiceid');
+    }
+    if ($accountId <= 0) {
+        throw new DtFail('Select the account the refund is paid from.', false, 'accountid');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($invoiceId, $date, $returnId, $amount, $accountId, $note): array {
+        $f       = BF_SALEREFUNDS;
+        $invoice = dt_lock_invoice($pdo, $invoiceId, 'invoiceid');
+        if ($date < (string)$invoice['invoicedate']) {
+            throw new DtFail('Refund date cannot be before the invoice date.', false, 'refunddate');
+        }
+        if ($returnId > 0 && (int)dt_q($pdo, 'SELECT COUNT(*) FROM salereturns WHERE returnid = :r AND invoiceid = :i', ['r' => $returnId, 'i' => $invoiceId])->fetchColumn() === 0) {
+            throw new DtFail('The selected return does not belong to this invoice.', false, 'returnid');
+        }
+        $type = dt_q($pdo, 'SELECT accounttype FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetchColumn();
+        if ($type === false) {
+            throw new DtFail('The selected account does not exist.', false, 'accountid');
+        }
+        if ((string)$type !== 'Assets') {
+            throw new DtFail('The paying account must be an Assets account.', false, 'accountid');
+        }
+        dt_lock_accounts($pdo, [$accountId]);
+
+        $paid = dt_sum_to_minor((string)$invoice['paidamount']);
+        if ($paid <= 0) {
+            throw new DtFail('Nothing was paid on this invoice.', false, 'amount');
+        }
+        $refunded   = dt_sum_to_minor((string)dt_q($pdo, "SELECT COALESCE(SUM(`{$f['amount']}`), 0) FROM `{$f['table']}` WHERE `{$f['invoiceid']}` = :id", ['id' => $invoiceId])->fetchColumn());
+        $refundable = max(0, $paid - $refunded);
+        if ($amount > $refundable) {
+            throw new DtFail('Refund cannot be more than ' . dt_format_minor($refundable) . ' (paid minus refunds already made).', false, 'amount');
+        }
+        dt_assert_balance($pdo, $accountId, $amount, 'amount');
+
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$f['table']}` (`{$f['invoiceid']}`, `{$f['returnid']}`, `{$f['customerid']}`, `{$f['accountid']}`, `{$f['amount']}`, `{$f['date']}`, `{$f['note']}`)
+             VALUES (:inv, :ret, :cus, :acc, :amt, :dt, :nt)",
+            ['inv' => $invoiceId, 'ret' => $returnId > 0 ? $returnId : null, 'cus' => (int)$invoice['customerid'], 'acc' => $accountId, 'amt' => dt_minor_to_decimal($amount, 2), 'dt' => $date, 'nt' => $note === '' ? null : $note]
+        );
+        $refundId = (int)$pdo->lastInsertId();
+        $recv     = (int)dt_q($pdo, 'SELECT COALESCE(receivableaccountid, 0) FROM invoices WHERE invoiceid = :id', ['id' => $invoiceId])->fetchColumn();
+        dt_journal_post($pdo, 'salerefund', $refundId, $date, 'Refund #' . $refundId . ' of sale #' . $invoiceId . ' ' . (string)$invoice['customername'], [
+            ['account' => dt_role_account_or($pdo, $recv, 'receivable'), 'debit' => $amount, 'credit' => 0, 'skip' => 0],
+            ['account' => $accountId, 'debit' => 0, 'credit' => $amount, 'skip' => 1],
+        ]);
+        dt_log_purchase($pdo, 'Add', 'Refund added: #' . $refundId . ' for invoice #' . $invoiceId . ' ' . (string)$invoice['customername']);
+
+        return ['success' => true, 'message' => 'Refund #' . $refundId . ' saved.', 'refundid' => $refundId];
+    });
+}
+
+/**
+ * Delete an invoice and reverse everything (one transaction): stock back (sold - already returned), journals of the
+ * sale, returns and refunds, refunds, returns, automatic receipt, lines. Blocked by product-less invoices, manual receipts,
+ * or when removing the receipt would make the receiving account negative.
+ */
+function dt_act_invoicedelete_v2(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['invoiceid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $s       = BF_PRODUCTS;
+        $invoice = dt_lock_invoice($pdo, $id, 'invoiceid');
+
+        $receiptAccounts = [];
+        $hasReceipts     = true;
+        try {
+            foreach (dt_q($pdo, 'SELECT accountid, note FROM receipts WHERE invoiceid = :id', ['id' => $id])->fetchAll() as $row) {
+                if ((string)($row['note'] ?? '') !== BF_RECEIPT_NOTE) {
+                    throw new DtFail('Cannot delete invoice #' . $id . ': it has receipts entered on the Receipts page. Delete those receipts first.', true);
+                }
+                $receiptAccounts[(int)$row['accountid']] = true;
+            }
+        } catch (PDOException $e) {
+            if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                throw $e;
+            }
+            $hasReceipts = false;
+        }
+
+        $back = [];
+        foreach (dt_q($pdo, 'SELECT itemtype, productid, quantity FROM invoiceitems WHERE invoiceid = :id', ['id' => $id])->fetchAll() as $row) {
+            if ((string)$row['itemtype'] !== 'Product') {
+                throw new DtFail('Cannot delete invoice #' . $id . ': it has livestock lines. Delete it in the Livestock page.', true);
+            }
+            $back[(int)$row['productid']] = ($back[(int)$row['productid']] ?? 0) + (int)$row['quantity'];
+        }
+        foreach (dt_q(
+            $pdo,
+            'SELECT q.productid, SUM(q.quantity) AS qty FROM salereturnitems q INNER JOIN salereturns r ON r.returnid = q.returnid WHERE r.invoiceid = :id GROUP BY q.productid',
+            ['id' => $id]
+        )->fetchAll() as $row) {
+            $back[(int)$row['productid']] = ($back[(int)$row['productid']] ?? 0) - (int)$row['qty'];
+        }
+
+        ksort($back);
+        foreach ($back as $pid => $qty) {
+            $product = dt_lock_product_v2($pdo, (int)$pid);
+            $qty     = max(0, (int)$qty);
+            if ($qty <= 0) {
+                continue;
+            }
+            if ((int)$product['stock'] + $qty > DT_MAX_STOCK) {
+                throw new DtFail('Cannot delete: ' . $product['name'] . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', true);
+            }
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = `{$s['stock']}` + :q WHERE `{$s['id']}` = :id", ['q' => $qty, 'id' => (int)$pid]);
+        }
+
+        $accountIds = array_keys($receiptAccounts);
+        foreach (dt_q($pdo, 'SELECT DISTINCT accountid FROM salerefunds WHERE invoiceid = :id', ['id' => $id])->fetchAll(PDO::FETCH_COLUMN) as $aid) {
+            $accountIds[] = (int)$aid;
+        }
+        dt_lock_accounts($pdo, $accountIds);
+
+        foreach (dt_q($pdo, 'SELECT returnid FROM salereturns WHERE invoiceid = :id', ['id' => $id])->fetchAll(PDO::FETCH_COLUMN) as $rid) {
+            dt_journal_delete($pdo, 'salereturn', (int)$rid);
+        }
+        foreach (dt_q($pdo, 'SELECT refundid FROM salerefunds WHERE invoiceid = :id', ['id' => $id])->fetchAll(PDO::FETCH_COLUMN) as $fid) {
+            dt_journal_delete($pdo, 'salerefund', (int)$fid);
+        }
+        dt_q($pdo, 'DELETE FROM salerefunds WHERE invoiceid = :id', ['id' => $id]);
+        dt_q($pdo, 'DELETE FROM salereturnitems WHERE returnid IN (SELECT returnid FROM salereturns WHERE invoiceid = :id)', ['id' => $id]);
+        dt_q($pdo, 'DELETE FROM salereturns WHERE invoiceid = :id', ['id' => $id]);
+        if ($hasReceipts) {
+            dt_q($pdo, 'DELETE FROM receipts WHERE invoiceid = :id', ['id' => $id]);
+        }
+        dt_q($pdo, 'DELETE FROM invoiceitems WHERE invoiceid = :id', ['id' => $id]);
+        dt_journal_delete($pdo, 'sale', $id);
+        dt_q($pdo, 'DELETE FROM invoices WHERE invoiceid = :id', ['id' => $id]);
+
+        foreach (array_keys($receiptAccounts) as $aid) {
+            if ($aid <= 0) {
+                continue;
+            }
+            $balance = dt_account_balances_v2($pdo, $aid)[$aid] ?? 0;
+            if ($balance < 0) {
+                $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $aid])->fetch();
+                $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $aid;
+                throw new DtFail('Cannot delete: the money of this invoice was already spent. The balance of ' . $label . ' would be ' . dt_format_minor($balance) . '.', true);
+            }
+        }
+        dt_log_purchase($pdo, 'Delete', 'Sale deleted: #' . $id . ' ' . (string)$invoice['customername']);
+
+        return ['success' => true, 'message' => 'Invoice #' . $id . ' deleted.'];
+    });
+}
+
+/**
+ * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping. Maps ONLY the _v2 actions.
+ *
+ * @return never
+ */
 function dt_handle_post(): never
+{
+    if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
+        dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
+    }
+    $handlers = [
+        'list'            => 'dt_act_list_v2',
+        'quotationlookups'     => 'dt_act_quotationlookups_v3',
+        'quotationsave'        => 'dt_act_quotationsave_v3',
+        'quotationslist'       => 'dt_act_quotationslist_v3',
+        'quotationget'         => 'dt_act_quotationget_v3',
+        'quotationeditlookups' => 'dt_act_quotationeditlookups_v3',
+        'quotationupdate'      => 'dt_act_quotationupdate_v3',
+        'quotationdelete'      => 'dt_act_quotationdelete_v3',
+        'purchaseslist'        => 'dt_act_purchaseslist_v3',
+        'purchaseget'          => 'dt_act_purchaseget_v3',
+        'purchaseeditlookups'  => 'dt_act_purchaseeditlookups_v3',
+        'purchaseupdate'       => 'dt_act_purchaseupdate_v3',
+        'purchasedelete'       => 'dt_act_purchasedelete_v3',
+        'saleeditlookups'      => 'dt_act_saleeditlookups_v3',
+        'saleupdate'           => 'dt_act_saleupdate_v3',
+        'suppliersave'         => 'dt_act_suppliersave_v3',
+        'productquicksave'     => 'dt_act_productquicksave_v3',
+        'save'            => 'dt_act_save_v2',
+        'delete'          => 'dt_act_delete_v2',
+        'openingget'      => 'dt_act_openingget_v2',
+        'productlookups'  => 'dt_act_productlookups_v2',
+        'purchaselookups' => 'dt_act_purchaselookups_v2',
+        'purchasecalc'    => 'dt_act_purchasecalc_v2',
+        'purchasesave'    => 'dt_act_purchasesave_v2',
+        'salelookups'     => 'dt_act_salelookups_v2',
+        'salesave'        => 'dt_act_salesave_v2',
+        'saleslist'       => 'dt_act_saleslist_v2',
+        'saleget'         => 'dt_act_saleget_v2',
+        'returnsave'      => 'dt_act_returnsave_v2',
+        'refundlookups'   => 'dt_act_refundlookups_v2',
+        'refundsave'      => 'dt_act_refundsave_v2',
+        'invoicedelete'   => 'dt_act_invoicedelete_v2',
+    ];
+    $action = (string)($_POST['action'] ?? '');
+    if (!isset($handlers[$action])) {
+        dt_json(dt_fail('Unknown action.'), 400);
+    }
+    try {
+        dt_json($handlers[$action](dt_pdo()));
+    } catch (DtFail $e) {
+        $out = dt_fail($e->getMessage());
+        if ($e->blocked) {
+            $out['blocked'] = true;
+        }
+        if ($e->field !== '') {
+            $out['field'] = $e->field;
+        }
+        dt_json($out);
+    } catch (PDOException $e) {
+        dt_log_error('[products ' . $action . '] ' . dt_describe_throwable($e));
+        $code = (string)$e->getCode();
+        if ($code === '23000' && $action === 'productquicksave') {
+            dt_json(['success' => false, 'field' => 'productname', 'message' => 'A product with this name already exists.']);
+        }
+        if (in_array($code, ['23000', '45000'], true) && in_array($action, ['purchaseupdate', 'saleupdate', 'quotationsave', 'quotationupdate'], true)) {
+            dt_json(dt_fail('Cannot save: a customer, supplier, account or product of this record is missing or in use.'));
+        }
+        if (in_array($code, ['23000', '45000'], true) && in_array($action, ['purchasedelete', 'quotationdelete'], true)) {
+            dt_json(['success' => false, 'blocked' => true, 'message' => 'Cannot delete: the record is used in other records.']);
+        }
+        if ($code === '23000' && $action === 'delete') {
+            dt_json(['success' => false, 'blocked' => true, 'message' => 'Cannot delete: the product is used in other records.']);
+        }
+        if ($code === '23000' && $action === 'save') {
+            dt_json(['success' => false, 'field' => 'productname', 'message' => 'A product with this name already exists.']);
+        }
+        if (in_array($code, ['23000', '45000'], true) && in_array($action, ['purchasesave', 'salesave', 'returnsave', 'refundsave'], true)) {
+            dt_json(dt_fail('Cannot save: a customer, supplier, account or product of this record is missing or in use.'));
+        }
+        if (in_array($code, ['23000', '45000'], true) && $action === 'invoicedelete') {
+            dt_json(['success' => false, 'blocked' => true, 'message' => 'Cannot delete: the invoice is used in other records.']);
+        }
+        dt_json(dt_fail('Server error. Please try again.'), 500);
+    } catch (Throwable $e) {
+        dt_log_error('[products ' . $action . '] ' . dt_describe_throwable($e));
+        dt_json(dt_fail('Server error. Please try again.'), 500);
+    }
+}
+
+/* ================================================================
+ * v3 (EDIT 3): constants and QUOTATIONS (product lines only)
+ * ============================================================== */
+const DT_QUOTATION_STATUSES = ['Draft', 'Sent', 'Accepted', 'Rejected', 'Expired'];
+const DT_MAX_CONTACT = 50;
+const DT_MAX_ADDRESS = 255;
+const DT_Q_HAS_PRODUCTS = 'EXISTS (SELECT 1 FROM quotationitems z WHERE z.quotationid = q.quotationid AND z.productid IS NOT NULL)';
+const BF_QUOTATIONS = [
+    'table' => 'quotations', 'id' => 'quotationid', 'customerid' => 'customerid', 'date' => 'quotationdate', 'validuntil' => 'validuntil',
+    'reference' => 'reference', 'total' => 'totalamount', 'status' => 'status', 'note' => 'note',
+];
+const BF_QUOTATIONITEMS = [
+    'table' => 'quotationitems', 'id' => 'quotationitemid', 'quotationid' => 'quotationid', 'productid' => 'productid',
+    'quantity' => 'quantity', 'priceeach' => 'priceeach', 'linetotal' => 'linetotal',
+];
+
+/** "Walk-in: NAME - note" split into walk-in name and user note. */
+function dt_parse_walkin_note_v3(string $customerName, string $note): array
+{
+    $is     = strcasecmp($customerName, BF_WALKIN_NAME) === 0;
+    $out    = ['is' => $is, 'name' => '', 'note' => $note];
+    $prefix = BF_WALKIN_NAME . ': ';
+    if ($is && strncmp($note, $prefix, strlen($prefix)) === 0) {
+        $rest        = substr($note, strlen($prefix));
+        $k           = strpos($rest, ' - ');
+        $out['name'] = $k === false ? $rest : substr($rest, 0, $k);
+        $out['note'] = $k === false ? '' : substr($rest, $k + 3);
+    }
+
+    return $out;
+}
+
+function dt_read_quotation_line_v3(mixed $l, int $n): array
+{
+    if (!is_array($l)) {
+        throw new DtFail('Line ' . $n . ' is not valid.', false, 'lines');
+    }
+    $pid = max(0, (int)($l['productid'] ?? 0));
+    if ($pid <= 0) {
+        throw new DtFail('Line ' . $n . ': select a product.', false, 'lines:' . $n . ':product');
+    }
+    $rawQty = trim((string)($l['quantity'] ?? ''));
+    if (!preg_match('/^\d{1,' . DT_SALE_QTY_DIGITS . '}$/D', $rawQty) || (int)$rawQty <= 0) {
+        throw new DtFail('Line ' . $n . ': quantity must be a whole number greater than 0.', false, 'lines:' . $n . ':quantity');
+    }
+    $price = dt_parse_decimal(trim((string)($l['priceeach'] ?? '')), DT_PRICE_INT_DIGITS, DT_PRICE_SCALE, false, 'Line ' . $n . ': unit price must be 0 or more, with up to 2 decimals.', 'lines:' . $n . ':priceeach');
+    $total = (int)$rawQty * $price;
+    if ($total > DT_MAX_TOTAL_MINOR) {
+        throw new DtFail('Line ' . $n . ': the line total is too large.', false, 'lines:' . $n . ':quantity');
+    }
+
+    return ['productid' => $pid, 'qty' => (int)$rawQty, 'price' => $price, 'total' => $total];
+}
+
+function dt_read_quotation_input_v3(): array
+{
+    $rawCustomer = trim((string)($_POST['customerid'] ?? ''));
+    $walkin      = strtolower($rawCustomer) === 'walkin';
+    $customerId  = $walkin ? 0 : max(0, (int)$rawCustomer);
+    $walkinName  = $walkin ? trim((string)($_POST['walkinname'] ?? '')) : '';
+    $rawValid    = trim((string)($_POST['validuntil'] ?? ''));
+    $reference   = trim((string)($_POST['reference'] ?? ''));
+    $status      = trim((string)($_POST['status'] ?? ''));
+    $note        = trim((string)($_POST['note'] ?? ''));
+
+    if (!$walkin && $customerId <= 0) {
+        throw new DtFail('Customer is required.', false, 'customerid');
+    }
+    if (mb_strlen($walkinName) > DT_MAX_WALKIN) {
+        throw new DtFail('Walk-in name is too long (maximum ' . DT_MAX_WALKIN . ' characters).', false, 'walkinname');
+    }
+    $date       = dt_parse_required_date(trim((string)($_POST['quotationdate'] ?? '')), 'Quotation date must be a valid date.', 'quotationdate');
+    $validUntil = null;
+    if ($rawValid !== '') {
+        $validUntil = dt_parse_required_date($rawValid, 'Valid until must be a valid date.', 'validuntil');
+        if ($validUntil < $date) {
+            throw new DtFail('Valid until cannot be before the quotation date.', false, 'validuntil');
+        }
+    }
+    if (mb_strlen($reference) > DT_MAX_REFERENCE) {
+        throw new DtFail('Reference is too long (maximum ' . DT_MAX_REFERENCE . ' characters).', false, 'reference');
+    }
+    if (!in_array($status, DT_QUOTATION_STATUSES, true)) {
+        throw new DtFail('Select a valid status.', false, 'status');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+    $finalNote = dt_compose_note($walkin, $walkinName, $note);
+
+    $decoded = json_decode((string)($_POST['lines'] ?? ''), true);
+    if (!is_array($decoded) || $decoded === []) {
+        throw new DtFail('Add at least one line.', false, 'lines');
+    }
+    if (count($decoded) > DT_MAX_LINES) {
+        throw new DtFail('A quotation can have at most ' . DT_MAX_LINES . ' lines.', false, 'lines');
+    }
+    $lines = [];
+    $total = 0;
+    foreach (array_values($decoded) as $k => $raw) {
+        $line    = dt_read_quotation_line_v3($raw, $k + 1);
+        $total  += $line['total'];
+        $lines[] = $line;
+        if ($total > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('The quotation total is too large.', false, 'lines');
+        }
+    }
+
+    return [
+        'customerid' => $customerId, 'walkin' => $walkin, 'date' => $date, 'validuntil' => $validUntil,
+        'reference' => $reference === '' ? null : $reference, 'status' => $status, 'note' => $finalNote,
+        'total' => $total, 'lines' => $lines,
+    ];
+}
+
+function dt_quotation_sql_v3(string $tail): string
+{
+    $q = BF_QUOTATIONS;
+
+    return "SELECT q.`{$q['id']}` AS quotationid, q.`{$q['customerid']}` AS customerid, COALESCE(c.name, '(customer deleted)') AS customername,
+                   c.primarycontact AS primarycontact, c.address AS address,
+                   q.`{$q['date']}` AS quotationdate, q.`{$q['validuntil']}` AS validuntil, q.`{$q['reference']}` AS reference,
+                   q.`{$q['note']}` AS note, q.`{$q['total']}` AS totalamount, q.`{$q['status']}` AS status,
+                   CASE WHEN q.`{$q['validuntil']}` IS NOT NULL AND q.`{$q['validuntil']}` < CURDATE() AND q.`{$q['status']}` IN ('Draft', 'Sent')
+                        THEN 'Expired' ELSE q.`{$q['status']}` END AS displaystatus
+              FROM `{$q['table']}` q
+         LEFT JOIN customers c ON c.customerid = q.`{$q['customerid']}` " . $tail;
+}
+
+function dt_quotation_row_v3(array $r): array
+{
+    $w     = dt_parse_walkin_note_v3((string)$r['customername'], (string)($r['note'] ?? ''));
+    $label = $w['is'] ? BF_WALKIN_NAME . ($w['name'] !== '' ? ' (' . $w['name'] . ')' : '') : (string)$r['customername'];
+
+    return [
+        'quotationid' => (int)$r['quotationid'], 'customerid' => (int)$r['customerid'], 'customername' => $label,
+        'walkin' => $w['is'], 'walkinname' => $w['name'],
+        'primarycontact' => (string)($r['primarycontact'] ?? ''), 'address' => (string)($r['address'] ?? ''),
+        'quotationdate' => (string)$r['quotationdate'], 'validuntil' => (string)($r['validuntil'] ?? ''),
+        'reference' => (string)($r['reference'] ?? ''), 'note' => (string)($r['note'] ?? ''), 'usernote' => $w['note'],
+        'total' => dt_signed_decimal(dt_sum_to_minor((string)$r['totalamount'])),
+        'status' => (string)$r['status'], 'displaystatus' => (string)$r['displaystatus'],
+    ];
+}
+
+function dt_quotation_customer_v3(PDO $pdo, array &$d): string
+{
+    if ($d['walkin']) {
+        $d['customerid'] = dt_walkin_customer_id($pdo);
+    }
+    $c = dt_q($pdo, 'SELECT name FROM customers WHERE customerid = :id', ['id' => $d['customerid']])->fetchColumn();
+    if ($c === false) {
+        throw new DtFail('The selected customer does not exist.', false, 'customerid');
+    }
+
+    return (string)$c;
+}
+
+function dt_assert_products_exist_v3(PDO $pdo, array $lines): void
+{
+    foreach ($lines as $k => $l) {
+        if ((int)dt_q($pdo, 'SELECT COUNT(*) FROM products WHERE productid = :i', ['i' => $l['productid']])->fetchColumn() === 0) {
+            throw new DtFail('Line ' . ($k + 1) . ': the selected product does not exist.', false, 'lines:' . ($k + 1) . ':product');
+        }
+    }
+}
+
+function dt_assert_quotation_products_only_v3(PDO $pdo, int $id): void
+{
+    if ((int)dt_q($pdo, 'SELECT COUNT(*) FROM quotationitems WHERE quotationid = :id AND productid IS NULL', ['id' => $id])->fetchColumn() > 0) {
+        throw new DtFail('This quotation has livestock lines. Change it in the Livestock page.', true);
+    }
+}
+
+function dt_quotation_lines_v3(PDO $pdo, int $qid, array $lines): void
+{
+    $i   = BF_QUOTATIONITEMS;
+    $ins = $pdo->prepare("INSERT INTO `{$i['table']}` (`{$i['quotationid']}`, `livestockid`, `{$i['productid']}`, `{$i['quantity']}`, `{$i['priceeach']}`, `{$i['linetotal']}`) VALUES (:q, NULL, :p, :n, :u, :lt)");
+    foreach ($lines as $l) {
+        $ins->execute(['q' => $qid, 'p' => $l['productid'], 'n' => $l['qty'], 'u' => dt_minor_to_decimal($l['price'], 2), 'lt' => dt_minor_to_decimal($l['total'], 2)]);
+    }
+}
+
+function dt_act_quotationlookups_v3(PDO $pdo): array
+{
+    $r = dt_act_salelookups_v2($pdo)['data'];
+
+    return ['success' => true, 'data' => ['customers' => $r['customers'], 'products' => $r['products']]];
+}
+
+function dt_act_quotationsave_v3(PDO $pdo): array
+{
+    $d = dt_read_quotation_input_v3();
+
+    return dt_transaction(static function (PDO $pdo) use ($d): array {
+        $p        = BF_QUOTATIONS;
+        $customer = dt_quotation_customer_v3($pdo, $d);
+        dt_assert_products_exist_v3($pdo, $d['lines']);
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$p['table']}` (`{$p['customerid']}`, `{$p['date']}`, `{$p['validuntil']}`, `{$p['reference']}`, `{$p['total']}`, `{$p['status']}`, `{$p['note']}`)
+             VALUES (:cus, :dt, :vu, :ref, :tot, :st, :nt)",
+            ['cus' => $d['customerid'], 'dt' => $d['date'], 'vu' => $d['validuntil'], 'ref' => $d['reference'], 'tot' => dt_minor_to_decimal($d['total'], 2), 'st' => $d['status'], 'nt' => $d['note']]
+        );
+        $qid = (int)$pdo->lastInsertId();
+        dt_quotation_lines_v3($pdo, $qid, $d['lines']);
+        dt_log_purchase($pdo, 'Add', 'Quotation added: #' . $qid . ' ' . $customer);
+
+        return ['success' => true, 'message' => 'Quotation #' . $qid . ' saved.', 'quotationid' => $qid];
+    });
+}
+
+function dt_act_quotationupdate_v3(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['quotationid'] ?? 0));
+    $d  = dt_read_quotation_input_v3();
+
+    return dt_transaction(static function (PDO $pdo) use ($id, $d): array {
+        $p  = BF_QUOTATIONS;
+        $ex = dt_q($pdo, "SELECT `{$p['id']}` FROM `{$p['table']}` WHERE `{$p['id']}` = :id FOR UPDATE", ['id' => $id])->fetchColumn();
+        if ($ex === false) {
+            throw new DtFail('Quotation not found.', false, 'quotationid');
+        }
+        dt_assert_quotation_products_only_v3($pdo, $id);
+        $customer = dt_quotation_customer_v3($pdo, $d);
+        dt_assert_products_exist_v3($pdo, $d['lines']);
+        dt_q(
+            $pdo,
+            "UPDATE `{$p['table']}` SET `{$p['customerid']}` = :cus, `{$p['date']}` = :dt, `{$p['validuntil']}` = :vu, `{$p['reference']}` = :ref,
+                    `{$p['total']}` = :tot, `{$p['status']}` = :st, `{$p['note']}` = :nt WHERE `{$p['id']}` = :id",
+            ['cus' => $d['customerid'], 'dt' => $d['date'], 'vu' => $d['validuntil'], 'ref' => $d['reference'], 'tot' => dt_minor_to_decimal($d['total'], 2), 'st' => $d['status'], 'nt' => $d['note'], 'id' => $id]
+        );
+        dt_q($pdo, 'DELETE FROM quotationitems WHERE quotationid = :id', ['id' => $id]);
+        dt_quotation_lines_v3($pdo, $id, $d['lines']);
+        dt_log_purchase($pdo, 'Update', 'Quotation updated: #' . $id . ' ' . $customer);
+
+        return ['success' => true, 'message' => 'Quotation #' . $id . ' updated.', 'quotationid' => $id];
+    });
+}
+
+function dt_act_quotationslist_v3(PDO $pdo): array
+{
+    header('Cache-Control: no-store');
+    $out = [];
+    foreach (dt_q($pdo, dt_quotation_sql_v3('WHERE ' . DT_Q_HAS_PRODUCTS . ' ORDER BY q.quotationdate DESC, q.quotationid DESC'))->fetchAll() as $row) {
+        $out[] = dt_quotation_row_v3($row);
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function dt_act_quotationget_v3(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['quotationid'] ?? 0));
+    $row = dt_q($pdo, dt_quotation_sql_v3('WHERE q.quotationid = :id'), ['id' => $id])->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Quotation not found.');
+    }
+    $lines = [];
+    foreach (dt_q(
+        $pdo,
+        'SELECT pr.productname AS name, pr.salesunit AS unit, x.quantity, x.priceeach, x.linetotal
+           FROM quotationitems x LEFT JOIN products pr ON pr.productid = x.productid
+          WHERE x.quotationid = :id AND x.productid IS NOT NULL ORDER BY x.quotationitemid ASC',
+        ['id' => $id]
+    )->fetchAll() as $r) {
+        $lines[] = [
+            'name' => (string)($r['name'] ?? ''), 'unit' => (string)($r['unit'] ?? ''), 'quantity' => (int)$r['quantity'],
+            'priceeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['priceeach'])), 'linetotal' => dt_signed_decimal(dt_sum_to_minor((string)$r['linetotal'])),
+        ];
+    }
+
+    return ['success' => true, 'data' => ['quotation' => dt_quotation_row_v3($row), 'lines' => $lines]];
+}
+
+function dt_act_quotationeditlookups_v3(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['quotationid'] ?? 0));
+    $row = dt_q($pdo, dt_quotation_sql_v3('WHERE q.quotationid = :id'), ['id' => $id])->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Quotation not found.');
+    }
+    dt_assert_quotation_products_only_v3($pdo, $id);
+    $lines = [];
+    foreach (dt_q($pdo, 'SELECT productid, quantity, priceeach FROM quotationitems WHERE quotationid = :id ORDER BY quotationitemid ASC', ['id' => $id])->fetchAll() as $r) {
+        $lines[] = ['productid' => (int)$r['productid'], 'quantity' => (int)$r['quantity'], 'priceeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['priceeach']))];
+    }
+    $l = dt_act_quotationlookups_v3($pdo)['data'];
+
+    return ['success' => true, 'data' => ['customers' => $l['customers'], 'products' => $l['products'], 'quotation' => dt_quotation_row_v3($row), 'lines' => $lines]];
+}
+
+function dt_act_quotationdelete_v3(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['quotationid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $name = dt_q(
+            $pdo,
+            "SELECT COALESCE(c.name, '(customer deleted)') FROM quotations q LEFT JOIN customers c ON c.customerid = q.customerid WHERE q.quotationid = :id FOR UPDATE",
+            ['id' => $id]
+        )->fetchColumn();
+        if ($name === false) {
+            throw new DtFail('Quotation not found.', false, 'quotationid');
+        }
+        dt_assert_quotation_products_only_v3($pdo, $id);
+        dt_q($pdo, 'DELETE FROM quotationitems WHERE quotationid = :id', ['id' => $id]);
+        dt_q($pdo, 'DELETE FROM quotations WHERE quotationid = :id', ['id' => $id]);
+        dt_log_purchase($pdo, 'Delete', 'Quotation deleted: #' . $id . ' ' . (string)$name);
+
+        return ['success' => true, 'message' => 'Quotation #' . $id . ' deleted.'];
+    });
+}
+
+/* ================================================================
+ * v3 (EDIT 4): PURCHASES list, view, edit, delete (product lines only)
+ * ============================================================== */
+function dt_purchase_sql_v3(string $tail): string
+{
+    return "SELECT p.purchaseid AS purchaseid, p.supplierid AS supplierid, s.name AS suppliername, p.purchasedate AS purchasedate,
+                   p.reference AS reference, p.note AS note, p.totalamount AS totalamount, p.paidamount AS paidamount, p.paidfromaccountid AS accountid,
+                   (SELECT COUNT(*) FROM purchaseitems x WHERE x.purchaseid = p.purchaseid) AS linecount,
+                   (SELECT COUNT(*) FROM purchaseitems x WHERE x.purchaseid = p.purchaseid AND x.itemtype = 'Product') AS productcount
+              FROM purchases p LEFT JOIN suppliers s ON s.supplierid = p.supplierid " . $tail;
+}
+
+function dt_purchase_row_v3(array $r): array
+{
+    $total = dt_sum_to_minor((string)$r['totalamount']);
+    $paid  = dt_sum_to_minor((string)$r['paidamount']);
+    $due   = max(0, $total - $paid);
+    $name  = trim((string)($r['suppliername'] ?? ''));
+    $none  = $name === '' || strcasecmp($name, BF_NO_SUPPLIER_NAME) === 0;
+    $ok    = (int)$r['linecount'] > 0 && (int)$r['productcount'] === (int)$r['linecount'];
+
+    return [
+        'purchaseid' => (int)$r['purchaseid'], 'supplierid' => (int)$r['supplierid'], 'suppliername' => $none ? BF_NO_SUPPLIER_NAME : $name, 'nosupplier' => $none,
+        'purchasedate' => (string)$r['purchasedate'], 'reference' => (string)($r['reference'] ?? ''), 'note' => (string)($r['note'] ?? ''),
+        'total' => dt_signed_decimal($total), 'paid' => dt_signed_decimal($paid), 'balance' => dt_minor_to_decimal($due, 2),
+        'status' => $due <= 0 ? 'Paid' : ($paid > 0 ? 'Partial' : 'Unpaid'), 'accountid' => (int)($r['accountid'] ?? 0),
+        'editable' => $ok, 'deletable' => $ok,
+    ];
+}
+
+/** Automatic payment (amount, account) of a purchase and whether payments entered on the Payments page exist. */
+function dt_purchase_payments_v3(PDO $pdo, int $purchaseId): array
+{
+    $s   = BF_PAYMENTS;
+    $out = ['auto' => 0, 'account' => 0, 'manual' => false];
+    try {
+        foreach (dt_q($pdo, "SELECT `{$s['accountid']}` AS accountid, `{$s['amount']}` AS amount, `{$s['note']}` AS note FROM `{$s['table']}` WHERE `{$s['purchaseid']}` = :id", ['id' => $purchaseId])->fetchAll() as $row) {
+            if ((string)($row['note'] ?? '') === BF_PAYMENT_NOTE) {
+                $out['auto']   += dt_sum_to_minor((string)$row['amount']);
+                $out['account'] = (int)$row['accountid'];
+            } else {
+                $out['manual'] = true;
+            }
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+    }
+
+    return $out;
+}
+
+function dt_act_purchaseslist_v3(PDO $pdo): array
+{
+    header('Cache-Control: no-store');
+    $out = [];
+    foreach (dt_q($pdo, dt_purchase_sql_v3("WHERE EXISTS (SELECT 1 FROM purchaseitems z WHERE z.purchaseid = p.purchaseid AND z.itemtype = 'Product') ORDER BY p.purchasedate DESC, p.purchaseid DESC"))->fetchAll() as $row) {
+        $out[] = dt_purchase_row_v3($row);
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function dt_act_purchaseget_v3(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['purchaseid'] ?? 0));
+    $row = dt_q($pdo, dt_purchase_sql_v3('WHERE p.purchaseid = :id'), ['id' => $id])->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Purchase not found.');
+    }
+    $purchase            = dt_purchase_row_v3($row);
+    $purchase['account'] = '';
+    if ($purchase['accountid'] > 0) {
+        $a = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $purchase['accountid']])->fetch();
+        if (is_array($a)) {
+            $purchase['account'] = trim((string)$a['code'] . ' ' . (string)$a['accountname']);
+        }
+    }
+    $lines = [];
+    foreach (dt_q(
+        $pdo,
+        "SELECT x.quantity, x.costeach, x.purchasecost, x.stockadded, pr.productname AS name, pr.purchaseunit AS unit, pr.salesunit AS sunit
+           FROM purchaseitems x LEFT JOIN products pr ON pr.productid = x.productid
+          WHERE x.purchaseid = :id AND x.itemtype = 'Product' ORDER BY x.purchaseitemid ASC",
+        ['id' => $id]
+    )->fetchAll() as $r) {
+        $lines[] = [
+            'name' => (string)($r['name'] ?? ''), 'quantity' => dt_trim_qty((string)$r['quantity']) . ' ' . (string)($r['unit'] ?? ''),
+            'added' => number_format((int)$r['stockadded']) . ' ' . (string)($r['sunit'] ?? ''),
+            'costeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['costeach'])), 'purchasecost' => dt_signed_decimal(dt_sum_to_minor((string)$r['purchasecost'])),
+        ];
+    }
+
+    return ['success' => true, 'data' => ['purchase' => $purchase, 'lines' => $lines]];
+}
+
+function dt_act_purchaseeditlookups_v3(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['purchaseid'] ?? 0));
+    $row = dt_q($pdo, dt_purchase_sql_v3('WHERE p.purchaseid = :id'), ['id' => $id])->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Purchase not found.');
+    }
+    $purchase = dt_purchase_row_v3($row);
+    if (!$purchase['editable']) {
+        throw new DtFail('This purchase has livestock lines. Change it in the Livestock page.', true);
+    }
+    $lines = [];
+    $held  = [];
+    foreach (dt_q(
+        $pdo,
+        "SELECT productid, quantity, purchasecost, priceeach, stockadded, COALESCE(debitaccountid, 0) AS debit
+           FROM purchaseitems WHERE purchaseid = :id AND itemtype = 'Product' ORDER BY purchaseitemid ASC",
+        ['id' => $id]
+    )->fetchAll() as $r) {
+        $pid        = (int)$r['productid'];
+        $held[$pid] = ($held[$pid] ?? 0) + (int)$r['stockadded'];
+        $lines[]    = [
+            'productid' => $pid, 'quantity' => dt_trim_qty((string)$r['quantity']),
+            'purchasecost' => dt_signed_decimal(dt_sum_to_minor((string)$r['purchasecost'])), 'priceeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['priceeach'])),
+            'debitaccountid' => (int)$r['debit'],
+        ];
+    }
+    $pay  = dt_purchase_payments_v3($pdo, $id);
+    $data = dt_act_purchaselookups_v2($pdo)['data'];
+    foreach ($data['products'] as $k => $a) {
+        if (isset($held[(int)$a['productid']])) {
+            $data['products'][$k]['quantity'] = max(0, (int)$a['quantity'] - $held[(int)$a['productid']]);
+        }
+    }
+    foreach ($data['accounts'] as $k => $a) {
+        if ($pay['account'] > 0 && (int)$a['accountid'] === $pay['account']) {
+            $data['accounts'][$k]['balance'] = dt_signed_decimal(dt_sum_to_minor((string)$a['balance']) + $pay['auto']);
+        }
+    }
+    $payable = (int)dt_q($pdo, 'SELECT COALESCE(payableaccountid, 0) FROM purchases WHERE purchaseid = :id', ['id' => $id])->fetchColumn();
+
+    return ['success' => true, 'data' => [
+        'suppliers' => $data['suppliers'], 'products' => $data['products'], 'accounts' => $data['accounts'], 'jaccounts' => $data['jaccounts'],
+        'purchase' => $purchase, 'lines' => $lines, 'payableaccountid' => $payable, 'manual' => $pay['manual'],
+    ]];
+}
+
+/** Update a product purchase (one transaction): old stock out, new stock in, weighted cost, payment, journal. */
+function dt_act_purchaseupdate_v3(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['purchaseid'] ?? 0));
+    $d  = dt_read_purchase_input_v2();
+
+    return dt_transaction(static function (PDO $pdo) use ($id, $d): array {
+        $p = BF_PURCHASES;
+        $i = BF_PURCHASEITEMS;
+        $s = BF_PRODUCTS;
+
+        $head = dt_q($pdo, "SELECT `{$p['paid']}` AS paidamount, `{$p['account']}` AS accountid FROM `{$p['table']}` WHERE `{$p['id']}` = :id FOR UPDATE", ['id' => $id])->fetch();
+        if (!is_array($head)) {
+            throw new DtFail('Purchase not found.', false, 'purchaseid');
+        }
+        $old = dt_q($pdo, "SELECT `{$i['itemtype']}` AS itemtype, `{$i['productid']}` AS productid, `{$i['stockadded']}` AS stockadded FROM `{$i['table']}` WHERE `{$i['purchaseid']}` = :id FOR UPDATE", ['id' => $id])->fetchAll();
+        $back = [];
+        foreach ($old as $o) {
+            if ((string)$o['itemtype'] !== 'Product') {
+                throw new DtFail('Cannot change purchase #' . $id . ': it has livestock lines. Change it in the Livestock page.', true);
+            }
+            $back[(int)$o['productid']] = ($back[(int)$o['productid']] ?? 0) + (int)$o['stockadded'];
+        }
+        if ($old === []) {
+            throw new DtFail('Cannot change purchase #' . $id . ': it has no product lines.', true);
+        }
+        $oldPaid    = dt_sum_to_minor((string)$head['paidamount']);
+        $oldAccount = (int)($head['accountid'] ?? 0);
+        $pay        = dt_purchase_payments_v3($pdo, $id);
+
+        if ($d['nosupplier']) {
+            $d['supplierid'] = dt_none_supplier_id($pdo);
+        }
+        $supplier = dt_q($pdo, 'SELECT name FROM suppliers WHERE supplierid = :id', ['id' => $d['supplierid']])->fetchColumn();
+        if ($supplier === false) {
+            throw new DtFail('The selected supplier does not exist.', false, 'supplierid');
+        }
+        $supplier = (string)$supplier;
+
+        if ($pay['manual'] && $d['paid'] !== $oldPaid) {
+            throw new DtFail('Cannot change the paid amount: this purchase has payments entered on the Payments page. Change those payments instead.', false, 'paidamount');
+        }
+        $newAccount   = $pay['manual'] ? $oldAccount : $d['accountid'];
+        $accountLabel = '';
+        if (!$pay['manual'] && $d['paid'] > 0) {
+            $a = dt_q($pdo, 'SELECT accounttype, code, accountname FROM accounts WHERE accountid = :id', ['id' => $d['accountid']])->fetch();
+            if (!is_array($a)) {
+                throw new DtFail('The selected account does not exist.', false, 'paidfromaccountid');
+            }
+            if ((string)$a['accounttype'] !== 'Assets') {
+                throw new DtFail('The paying account must be an Assets account.', false, 'paidfromaccountid');
+            }
+            $accountLabel = (string)$a['code'] . ' ' . (string)$a['accountname'];
+        }
+        $payableId = dt_purchase_check_accounts_v2($pdo, $d);
+
+        /* Locks: products (old and new, ascending), then accounts (ascending). */
+        $first = [];
+        foreach ($d['lines'] as $k => $l) {
+            $first[$l['productid']] ??= $k + 1;
+        }
+        $products = dt_lock_product_set_v2($pdo, array_merge(array_keys($first), array_keys($back)), $first);
+        dt_lock_accounts($pdo, [$oldAccount, $pay['account'], $newAccount]);
+
+        /* Stock: take the old purchase out, then add the new lines. */
+        $stock = [];
+        foreach ($products as $pid => $pr) {
+            $stock[$pid] = (int)$pr['stock'];
+        }
+        foreach ($back as $pid => $q) {
+            $stock[$pid] -= $q;
+            if ($stock[$pid] < 0) {
+                throw new DtFail('Cannot change: ' . number_format(-$stock[$pid]) . ' units of ' . $products[$pid]['name'] . ' were already sold.', false, 'lines');
+            }
+        }
+        $remaining = $stock;
+        $units     = [];
+        $added     = [];
+        $sumCost   = [];
+        $lastPrice = [];
+        foreach ($d['lines'] as $k => $l) {
+            $pid          = $l['productid'];
+            $units[$k]    = dt_added_units($l['qty4'], dt_decimal_to_minor((string)$products[$pid]['ratio'], 4), 'lines:' . ($k + 1) . ':quantity');
+            $stock[$pid] += $units[$k];
+            if ($stock[$pid] > DT_MAX_STOCK) {
+                throw new DtFail('Cannot purchase: ' . $products[$pid]['name'] . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', false, 'lines:' . ($k + 1) . ':quantity');
+            }
+            $added[$pid]     = ($added[$pid] ?? 0) + $units[$k];
+            $sumCost[$pid]   = ($sumCost[$pid] ?? 0) + $l['purchasecost'];
+            $lastPrice[$pid] = $l['priceeach'];
+        }
+
+        /* Balance rule: the automatic payment of this purchase is given back first. */
+        if (!$pay['manual'] && $d['paid'] > 0) {
+            $available = (dt_account_balances_v2($pdo, $d['accountid'])[$d['accountid']] ?? 0) + ($pay['account'] === $d['accountid'] ? $pay['auto'] : 0);
+            if ($d['paid'] > $available) {
+                throw new DtFail('Insufficient balance in ' . $accountLabel . ': available ' . dt_format_minor($available) . ', required ' . dt_format_minor($d['paid']) . '.', false, 'paidamount');
+            }
+        }
+
+        /* Header, then lines replaced. */
+        $accountValue = $pay['manual'] ? ($oldAccount > 0 ? $oldAccount : null) : ($d['paid'] > 0 ? $d['accountid'] : null);
+        dt_q(
+            $pdo,
+            "UPDATE `{$p['table']}` SET `{$p['supplierid']}` = :sup, `{$p['date']}` = :dt, `{$p['reference']}` = :ref, `{$p['total']}` = :tot,
+                    `{$p['paid']}` = :pd, `{$p['account']}` = :acc, `payableaccountid` = :pay, `{$p['note']}` = :nt WHERE `{$p['id']}` = :id",
+            [
+                'sup' => $d['supplierid'], 'dt' => $d['date'], 'ref' => $d['reference'], 'tot' => dt_minor_to_decimal($d['total'], 2),
+                'pd' => dt_minor_to_decimal($d['paid'], 2), 'acc' => $accountValue, 'pay' => $payableId > 0 ? $payableId : null, 'nt' => $d['note'], 'id' => $id,
+            ]
+        );
+        dt_q($pdo, "DELETE FROM `{$i['table']}` WHERE `{$i['purchaseid']}` = :id", ['id' => $id]);
+        $ins = $pdo->prepare(
+            "INSERT INTO `{$i['table']}` (`{$i['purchaseid']}`, `{$i['itemtype']}`, `{$i['livestockid']}`, `{$i['productid']}`, `{$i['quantity']}`, `{$i['costeach']}`, `{$i['priceeach']}`, `{$i['purchasecost']}`, `{$i['stockadded']}`, `debitaccountid`)
+             VALUES (:p, 'Product', NULL, :pr, :q, :u, :sp, :lt, :sa, :da)"
+        );
+        foreach ($d['lines'] as $k => $l) {
+            $ins->execute([
+                'p' => $id, 'pr' => $l['productid'], 'q' => dt_minor_to_decimal($l['qty4'], DT_QTY_SCALE), 'u' => dt_minor_to_decimal($l['costeach'], 2),
+                'sp' => dt_minor_to_decimal($l['priceeach'], 2), 'lt' => dt_minor_to_decimal($l['purchasecost'], 2), 'sa' => $units[$k], 'da' => $l['debit'],
+            ]);
+        }
+
+        /* Products: stock, weighted average cost and latest unit price (ascending id). */
+        ksort($stock);
+        foreach ($stock as $pid => $qty) {
+            if (isset($added[$pid])) {
+                $avg = dt_weighted_cost($remaining[$pid], (string)$products[$pid]['cost'], $added[$pid], $sumCost[$pid]);
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q, `{$s['cost']}` = :c, `{$s['price']}` = :pr WHERE `{$s['id']}` = :id", ['q' => $qty, 'c' => dt_minor_to_decimal($avg, 2), 'pr' => dt_minor_to_decimal($lastPrice[$pid], 2), 'id' => $pid]);
+            } else {
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => $qty, 'id' => $pid]);
+            }
+        }
+
+        if (!$pay['manual']) {
+            dt_sync_payment($pdo, $id, $d['supplierid'], $d['accountid'], $d['paid'], $d['date']);
+        }
+        dt_journal_delete($pdo, 'purchase', $id);
+        dt_journal_post($pdo, 'purchase', $id, $d['date'], 'Purchase #' . $id . ' ' . $supplier, dt_journal_purchase_lines_v2($d['lines'], $d['paid'], (int)$newAccount, $payableId));
+        dt_log_purchase($pdo, 'Update', 'Purchase updated: #' . $id . ' ' . $supplier);
+
+        return ['success' => true, 'message' => 'Purchase #' . $id . ' updated.', 'purchaseid' => $id];
+    });
+}
+
+function dt_act_purchasedelete_v3(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['purchaseid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $p = BF_PURCHASES;
+        $i = BF_PURCHASEITEMS;
+        $s = BF_PRODUCTS;
+
+        $head = dt_q($pdo, "SELECT `{$p['supplierid']}` AS supplierid FROM `{$p['table']}` WHERE `{$p['id']}` = :id FOR UPDATE", ['id' => $id])->fetch();
+        if (!is_array($head)) {
+            throw new DtFail('Purchase not found.', false, 'purchaseid');
+        }
+        $name = dt_q($pdo, 'SELECT name FROM suppliers WHERE supplierid = :id', ['id' => (int)$head['supplierid']])->fetchColumn();
+        $back = [];
+        foreach (dt_q($pdo, "SELECT `{$i['itemtype']}` AS itemtype, `{$i['productid']}` AS productid, `{$i['stockadded']}` AS stockadded FROM `{$i['table']}` WHERE `{$i['purchaseid']}` = :id FOR UPDATE", ['id' => $id])->fetchAll() as $row) {
+            if ((string)$row['itemtype'] !== 'Product') {
+                throw new DtFail('Cannot delete purchase #' . $id . ': it has livestock lines. Delete it in the Livestock page.', true);
+            }
+            $back[(int)$row['productid']] = ($back[(int)$row['productid']] ?? 0) + (int)$row['stockadded'];
+        }
+        if (dt_purchase_payments_v3($pdo, $id)['manual']) {
+            throw new DtFail('Cannot delete purchase #' . $id . ': it has payments entered on the Payments page. Delete those payments first.', true);
+        }
+        ksort($back);
+        foreach ($back as $pid => $q) {
+            $pr = dt_lock_product_v2($pdo, (int)$pid);
+            if ((int)$pr['stock'] - $q < 0) {
+                throw new DtFail('Cannot delete: ' . number_format($q - (int)$pr['stock']) . ' units of ' . $pr['name'] . ' were already sold.', true);
+            }
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = `{$s['stock']}` - :q WHERE `{$s['id']}` = :id", ['q' => $q, 'id' => (int)$pid]);
+        }
+        dt_sync_payment($pdo, $id, 0, 0, 0, '');
+        dt_journal_delete($pdo, 'purchase', $id);
+        dt_q($pdo, "DELETE FROM `{$i['table']}` WHERE `{$i['purchaseid']}` = :id", ['id' => $id]);
+        dt_q($pdo, "DELETE FROM `{$p['table']}` WHERE `{$p['id']}` = :id", ['id' => $id]);
+        dt_log_purchase($pdo, 'Delete', 'Purchase deleted: #' . $id . ' ' . ($name === false ? '' : (string)$name));
+
+        return ['success' => true, 'message' => 'Purchase #' . $id . ' deleted.'];
+    });
+}
+
+/* ================================================================
+ * v3 (EDIT 5): SALE EDIT and QUICK ADD (supplier, product)
+ * ============================================================== */
+function dt_manual_receipts_v3(PDO $pdo, int $id): bool
+{
+    try {
+        return (int)dt_q($pdo, 'SELECT COUNT(*) FROM receipts WHERE invoiceid = :id AND (note IS NULL OR note <> :m)', ['id' => $id, 'm' => BF_RECEIPT_NOTE])->fetchColumn() > 0;
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+
+        return false;
+    }
+}
+
+/** Blocks when the invoice has returns, refunds, Receipts-page receipts or livestock lines. */
+function dt_assert_sale_editable_v3(PDO $pdo, int $id): void
+{
+    if ((int)dt_q($pdo, 'SELECT (SELECT COUNT(*) FROM salereturns WHERE invoiceid = :a) + (SELECT COUNT(*) FROM salerefunds WHERE invoiceid = :b)', ['a' => $id, 'b' => $id])->fetchColumn() > 0) {
+        throw new DtFail('Cannot edit invoice #' . $id . ': it has returns or refunds.', true);
+    }
+    if (dt_manual_receipts_v3($pdo, $id)) {
+        throw new DtFail('Cannot edit invoice #' . $id . ': it has receipts entered on the Receipts page.', true);
+    }
+    if ((int)dt_q($pdo, "SELECT COUNT(*) FROM invoiceitems WHERE invoiceid = :id AND itemtype <> 'Product'", ['id' => $id])->fetchColumn() > 0) {
+        throw new DtFail('Cannot edit invoice #' . $id . ': it has livestock lines. Edit it in the Livestock page.', true);
+    }
+}
+
+function dt_act_saleeditlookups_v3(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $row = dt_q($pdo, dt_sale_sql('WHERE i.invoiceid = :id'), ['id' => $id])->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Invoice not found.');
+    }
+    dt_assert_sale_editable_v3($pdo, $id);
+    $inv   = dt_sale_row($row);
+    $lines = [];
+    $held  = [];
+    foreach (dt_q($pdo, "SELECT productid, quantity, priceeach, COALESCE(inventoryaccountid, 0) AS inv FROM invoiceitems WHERE invoiceid = :id ORDER BY invoiceitemid ASC", ['id' => $id])->fetchAll() as $r) {
+        $pid        = (int)$r['productid'];
+        $held[$pid] = ($held[$pid] ?? 0) + (int)$r['quantity'];
+        $lines[]    = ['productid' => $pid, 'quantity' => (int)$r['quantity'], 'priceeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['priceeach'])), 'inventoryaccountid' => (int)$r['inv']];
+    }
+    $data = dt_act_salelookups_v2($pdo)['data'];
+    foreach ($data['products'] as $k => $a) {
+        $data['products'][$k]['quantity'] = (int)$a['quantity'] + ($held[(int)$a['productid']] ?? 0);
+    }
+    $h = dt_q($pdo, 'SELECT COALESCE(receivedinaccountid, 0) AS a, COALESCE(revenueaccountid, 0) AS r, COALESCE(receivableaccountid, 0) AS v, COALESCE(cogsaccountid, 0) AS c FROM invoices WHERE invoiceid = :id', ['id' => $id])->fetch();
+    $w = dt_parse_walkin_note_v3($inv['customername'], $inv['note']);
+
+    return ['success' => true, 'data' => $data + [
+        'invoice' => $inv, 'lines' => $lines, 'receivedinaccountid' => (int)($h['a'] ?? 0), 'revenueaccountid' => (int)($h['r'] ?? 0),
+        'receivableaccountid' => (int)($h['v'] ?? 0), 'cogsaccountid' => (int)($h['c'] ?? 0),
+        'walkin' => $w['is'], 'walkinname' => $w['name'], 'usernote' => $w['note'],
+    ]];
+}
+
+function dt_act_saleupdate_v3(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $d  = dt_read_sale_input_v2();
+
+    return dt_transaction(static function (PDO $pdo) use ($id, $d): array {
+        $v  = BF_INVOICES;
+        $it = BF_INVOICEITEMS;
+        $s  = BF_PRODUCTS;
+
+        $invoice = dt_lock_invoice($pdo, $id, 'invoiceid');
+        dt_assert_sale_editable_v3($pdo, $id);
+        $oldAccount = (int)dt_q($pdo, "SELECT COALESCE(`{$v['account']}`, 0) FROM `{$v['table']}` WHERE `{$v['id']}` = :id", ['id' => $id])->fetchColumn();
+        $oldPaid    = dt_sum_to_minor((string)$invoice['paidamount']);
+
+        $back   = [];
+        $costOf = [];
+        foreach (dt_q($pdo, "SELECT `{$it['productid']}` AS productid, `{$it['quantity']}` AS quantity, `{$it['costeach']}` AS costeach FROM `{$it['table']}` WHERE `{$it['invoiceid']}` = :id FOR UPDATE", ['id' => $id])->fetchAll() as $row) {
+            $pid          = (int)$row['productid'];
+            $back[$pid]   = ($back[$pid] ?? 0) + (int)$row['quantity'];
+            $costOf[$pid] ??= (string)$row['costeach'];
+        }
+
+        if ($d['walkin']) {
+            $d['customerid'] = dt_walkin_customer_id($pdo);
+        }
+        $customer = dt_q($pdo, 'SELECT name FROM customers WHERE customerid = :id', ['id' => $d['customerid']])->fetchColumn();
+        if ($customer === false) {
+            throw new DtFail('The selected customer does not exist.', false, 'customerid');
+        }
+        $customer = (string)$customer;
+        if ($d['paid'] > 0) {
+            $type = dt_q($pdo, 'SELECT accounttype FROM accounts WHERE accountid = :id', ['id' => $d['accountid']])->fetchColumn();
+            if ($type === false) {
+                throw new DtFail('The selected account does not exist.', false, 'receivedinaccountid');
+            }
+            if ((string)$type !== 'Assets') {
+                throw new DtFail('The receiving account must be an Assets account.', false, 'receivedinaccountid');
+            }
+        }
+
+        $first = [];
+        foreach ($d['lines'] as $k => $l) {
+            $first[$l['productid']] ??= $k + 1;
+        }
+        $products = dt_lock_product_set_v2($pdo, array_merge(array_keys($first), array_keys($back)), $first);
+        dt_lock_accounts($pdo, [$oldAccount, $d['accountid']]);
+
+        /* Stock: what the invoice holds goes back, then the new lines are checked against it. */
+        $stock = [];
+        foreach ($products as $pid => $pr) {
+            $stock[$pid] = (int)$pr['stock'] + ($back[$pid] ?? 0);
+        }
+        $taken = [];
+        foreach ($d['lines'] as $k => $l) {
+            $pid  = $l['productid'];
+            $left = $stock[$pid] - ($taken[$pid] ?? 0);
+            if ($l['qty'] > $left) {
+                throw new DtFail('Line ' . ($k + 1) . ': only ' . number_format(max(0, $left)) . ' of ' . $products[$pid]['name'] . ' available.', false, 'lines:' . ($k + 1) . ':quantity');
+            }
+            $taken[$pid] = ($taken[$pid] ?? 0) + $l['qty'];
+        }
+
+        /* Accounts. A product already on the invoice keeps its old cost each. */
+        $unitCost  = static fn (int $pid): string => $costOf[$pid] ?? (string)$products[$pid]['cost'];
+        $lineCosts = [];
+        foreach ($d['lines'] as $k => $l) {
+            $lineCosts[$k] = $l['qty'] * dt_decimal_to_minor($unitCost($l['productid']), 2);
+        }
+        $acc = [
+            'revenue'    => dt_pick_account($pdo, $d['revenue'], 'revenue', $d['total'] > 0, 'Sales Revenue (credit) account', 'revenueaccountid'),
+            'receivable' => dt_pick_account($pdo, $d['receivable'], 'receivable', ($d['total'] - $d['paid']) > 0, 'Accounts Receivable (debit) account', 'receivableaccountid'),
+            'cogs'       => dt_pick_account($pdo, $d['cogs'], 'cogs', array_sum($lineCosts) > 0, 'Cost of Goods Sold (debit) account', 'cogsaccountid'),
+            'lines'      => [],
+        ];
+        foreach ($d['lines'] as $k => $l) {
+            $acc['lines'][$k] = dt_pick_account($pdo, $l['inventory'], 'inventory', $lineCosts[$k] > 0, 'Line ' . ($k + 1) . ': inventory (credit) account', 'lines:' . ($k + 1) . ':inventory');
+        }
+
+        dt_q(
+            $pdo,
+            "UPDATE `{$v['table']}` SET `{$v['customerid']}` = :cus, `{$v['date']}` = :dt, `{$v['reference']}` = :ref, `{$v['total']}` = :tot, `{$v['paid']}` = :pd,
+                    `{$v['account']}` = :acc, `revenueaccountid` = :rev, `receivableaccountid` = :rec, `cogsaccountid` = :cg, `{$v['note']}` = :nt WHERE `{$v['id']}` = :id",
+            [
+                'cus' => $d['customerid'], 'dt' => $d['date'], 'ref' => $d['reference'], 'tot' => dt_minor_to_decimal($d['total'], 2), 'pd' => dt_minor_to_decimal($d['paid'], 2),
+                'acc' => $d['paid'] > 0 ? $d['accountid'] : null, 'rev' => $acc['revenue'] > 0 ? $acc['revenue'] : null, 'rec' => $acc['receivable'] > 0 ? $acc['receivable'] : null,
+                'cg' => $acc['cogs'] > 0 ? $acc['cogs'] : null, 'nt' => $d['note'], 'id' => $id,
+            ]
+        );
+        dt_q($pdo, "DELETE FROM `{$it['table']}` WHERE `{$it['invoiceid']}` = :id", ['id' => $id]);
+        $ins = $pdo->prepare(
+            "INSERT INTO `{$it['table']}` (`{$it['invoiceid']}`, `{$it['itemtype']}`, `{$it['livestockid']}`, `{$it['productid']}`, `{$it['quantity']}`, `{$it['priceeach']}`, `{$it['costeach']}`, `{$it['linetotal']}`, `inventoryaccountid`)
+             VALUES (:p, 'Product', NULL, :pr, :q, :u, :uc, :lt, :ia)"
+        );
+        foreach ($d['lines'] as $k => $l) {
+            $ins->execute([
+                'p' => $id, 'pr' => $l['productid'], 'q' => $l['qty'], 'u' => dt_minor_to_decimal($l['price'], 2), 'uc' => $unitCost($l['productid']),
+                'lt' => dt_minor_to_decimal($l['total'], 2), 'ia' => $acc['lines'][$k] > 0 ? $acc['lines'][$k] : null,
+            ]);
+        }
+
+        ksort($stock);
+        foreach ($stock as $pid => $qty) {
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => max(0, $qty - ($taken[$pid] ?? 0)), 'id' => $pid]);
+        }
+
+        dt_sync_receipt($pdo, $id, $d['customerid'], $d['accountid'], $d['paid'], $d['date']);
+
+        /* Balance rule: money taken out of the old receiving account must not make it negative. */
+        if ($oldAccount > 0 && $oldPaid > 0) {
+            $balance = dt_account_balances_v2($pdo, $oldAccount)[$oldAccount] ?? 0;
+            if ($balance < 0) {
+                $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $oldAccount])->fetch();
+                $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $oldAccount;
+                throw new DtFail('Insufficient balance in ' . $label . ': the money of this invoice was already spent (balance would be ' . dt_format_minor($balance) . ').', false, 'paidamount');
+            }
+        }
+
+        dt_journal_delete($pdo, 'sale', $id);
+        dt_journal_post($pdo, 'sale', $id, $d['date'], 'Sale #' . $id . ' ' . $customer, dt_journal_sale_lines($d['total'], $d['paid'], $d['accountid'], dt_invoice_cost_by_inventory($pdo, $id), $acc));
+        dt_log_purchase($pdo, 'Update', 'Sale updated: #' . $id . ' ' . $customer);
+
+        return ['success' => true, 'message' => 'Invoice #' . $id . ' updated.', 'invoiceid' => $id];
+    });
+}
+
+/** Quick add of a supplier from the Purchase modal ("None" is reserved, duplicate names allowed). */
+function dt_act_suppliersave_v3(PDO $pdo): array
+{
+    $name    = trim((string)($_POST['name'] ?? ''));
+    $contact = trim((string)($_POST['contact'] ?? ''));
+    $address = trim((string)($_POST['address'] ?? ''));
+    if ($name === '') {
+        throw new DtFail('Supplier name is required.', false, 'name');
+    }
+    if (mb_strlen($name) > DT_MAX_NAME) {
+        throw new DtFail('Supplier name is too long (maximum ' . DT_MAX_NAME . ' characters).', false, 'name');
+    }
+    if (strcasecmp($name, BF_NO_SUPPLIER_NAME) === 0) {
+        throw new DtFail('The name "' . BF_NO_SUPPLIER_NAME . '" is reserved. Choose another name.', false, 'name');
+    }
+    if (mb_strlen($contact) > DT_MAX_CONTACT) {
+        throw new DtFail('Contact is too long (maximum ' . DT_MAX_CONTACT . ' characters).', false, 'contact');
+    }
+    if (mb_strlen($address) > DT_MAX_ADDRESS) {
+        throw new DtFail('Address is too long (maximum ' . DT_MAX_ADDRESS . ' characters).', false, 'address');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($name, $contact, $address): array {
+        dt_q($pdo, 'INSERT INTO suppliers (name, contact, address) VALUES (:n, :c, :a)', ['n' => $name, 'c' => $contact === '' ? null : $contact, 'a' => $address === '' ? null : $address]);
+        $sid = (int)$pdo->lastInsertId();
+        dt_log_purchase($pdo, 'Add', 'Supplier added: ' . $name);
+
+        return ['success' => true, 'message' => 'Supplier added successfully.', 'row' => ['supplierid' => $sid, 'name' => $name]];
+    });
+}
+
+/** Quick add of a product from the Purchase modal: stock, cost and price start at 0 (the purchase sets them). */
+function dt_act_productquicksave_v3(PDO $pdo): array
+{
+    $name = trim((string)($_POST['name'] ?? ''));
+    $pu   = trim((string)($_POST['purchaseunit'] ?? ''));
+    $su   = trim((string)($_POST['salesunit'] ?? ''));
+    if ($name === '') {
+        throw new DtFail('Product name is required.', false, 'name');
+    }
+    if (mb_strlen($name) > DT_MAX_NAME) {
+        throw new DtFail('Product name is too long (maximum ' . DT_MAX_NAME . ' characters).', false, 'name');
+    }
+    if ($pu === '' || mb_strlen($pu) > DT_MAX_UNIT) {
+        throw new DtFail('Purchase unit is required (maximum ' . DT_MAX_UNIT . ' characters).', false, 'purchaseunit');
+    }
+    if ($su === '' || mb_strlen($su) > DT_MAX_UNIT) {
+        throw new DtFail('Sales unit is required (maximum ' . DT_MAX_UNIT . ' characters).', false, 'salesunit');
+    }
+    $ratio = dt_minor_to_decimal(dt_parse_decimal(trim((string)($_POST['unitratio'] ?? '')), DT_FACTOR_INT_DIGITS, DT_FACTOR_SCALE, true, 'Unit ratio must be greater than 0, with up to 4 decimals.', 'unitratio'), DT_FACTOR_SCALE);
+
+    return dt_transaction(static function (PDO $pdo) use ($name, $pu, $su, $ratio): array {
+        $s = BF_PRODUCTS;
+        dt_assert_unique_name_v2($pdo, $name, 0);
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$s['table']}` (`{$s['name']}`, `{$s['purchase']}`, `{$s['sales']}`, `{$s['ratio']}`, `{$s['stock']}`, `{$s['cost']}`, `{$s['price']}`, `{$s['expire']}`) VALUES (:n, :pu, :su, :r, 0, 0.00, 0.00, NULL)",
+            ['n' => $name, 'pu' => $pu, 'su' => $su, 'r' => $ratio]
+        );
+        $pid = (int)$pdo->lastInsertId();
+        dt_log_product($pdo, 'Add', 'Product added: ' . $name);
+
+        return ['success' => true, 'message' => 'Product added successfully.', 'row' => [
+            'productid' => $pid, 'name' => $name, 'purchaseunit' => $pu, 'salesunit' => $su, 'unitratio' => dt_trim_qty($ratio),
+            'quantity' => 0, 'unitcost' => '0.00', 'unitprice' => '0.00',
+        ]];
+    });
+}
+
+/* ================================================================
+ * v3 (EDIT 6): MODALS (quotation, quotations list, quotation view, purchases list, purchase view, delete)
+ * ============================================================== */
+function dt_modal_quotation_v3(): void
+{
+    ?>
+  <div class="modal fade" id="quotationModal" tabindex="-1" role="dialog" aria-labelledby="quotationModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="quotationForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="quotationModalTitle">Make Quotation</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-grid sale-head">
+            <div class="form-group">
+              <label for="quCustomer">Customer <span class="req">*</span></label>
+              <select class="form-control" id="quCustomer" required><option value="">Select customer</option></select>
+              <div class="invalid-feedback">Customer is required.</div>
+              <div class="mt-2" id="quWalkinWrap" hidden>
+                <label for="quWalkinName">Walk-in name (optional)</label>
+                <input type="text" class="form-control" id="quWalkinName" maxlength="<?= DT_MAX_WALKIN ?>">
+                <div class="invalid-feedback">Walk-in name is too long.</div>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="quDate">Quotation Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="quDate" required>
+              <div class="invalid-feedback">Quotation date must be a valid date.</div>
+            </div>
+            <div class="form-group">
+              <label for="quValid">Valid Until</label>
+              <input type="date" class="form-control" id="quValid">
+              <div class="invalid-feedback">Valid until must be a valid date, not before the quotation date.</div>
+            </div>
+            <div class="form-group">
+              <label for="quRef">Reference</label>
+              <input type="text" class="form-control" id="quRef" maxlength="<?= DT_MAX_REFERENCE ?>">
+              <div class="invalid-feedback">Reference is too long.</div>
+            </div>
+            <div class="form-group">
+              <label for="quStatus">Status <span class="req">*</span></label>
+              <select class="form-control" id="quStatus" required>
+<?php foreach (DT_QUOTATION_STATUSES as $st): ?>
+                <option value="<?= dt_e($st) ?>"><?= dt_e($st) ?></option>
+<?php endforeach; ?>
+              </select>
+              <div class="invalid-feedback">Select a valid status.</div>
+            </div>
+            <div class="form-group">
+              <label for="quNote">Note</label>
+              <input type="text" class="form-control" id="quNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback">Note is too long.</div>
+            </div>
+          </div>
+          <div class="lines-head">
+            <h6 class="lines-title" id="quLinesHeading">Lines</h6>
+            <button type="button" class="btn btn-primary btn-sm" id="btnAddQuoteLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add line</button>
+          </div>
+          <div class="table-scroll lines-scroll">
+            <table class="table table-bordered lines-table" aria-labelledby="quLinesHeading">
+              <thead><tr><th>Product</th><th style="width:140px">Quantity</th><th style="width:150px">Unit Price ($)</th><th style="width:150px" class="text-right">Line Total</th><th style="width:56px" class="text-center"><span class="sr-only">Remove</span></th></tr></thead>
+              <tbody id="quLinesBody"></tbody>
+            </table>
+          </div>
+          <div class="invalid-feedback d-block" id="quLinesFb" role="alert" hidden>Add at least one line.</div>
+        </div>
+        <div class="modal-footer">
+          <div class="totals-box" aria-live="polite"><div>Grand total: <strong id="quGrandTotal">$0.00</strong></div></div>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveQuotation"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal fade" id="quotationsModal" tabindex="-1" role="dialog" aria-labelledby="quotationsModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="quotationsModalTitle">Quotations</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <table id="quotationsTable" class="table table-hover table-bordered">
+            <thead><tr><th>#</th><th>Date</th><th>Customer</th><th>Reference</th><th>Valid until</th><th>Total</th><th>Status</th><th class="text-center">Action</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="quotationViewModal" tabindex="-1" role="dialog" aria-labelledby="quotationViewTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="quotationViewTitle">Quotation</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="invoice-sheet">
+            <div class="inv-head">
+              <div class="inv-brand"><img id="qvLogo" alt="" hidden><div class="inv-farm" id="qvFarm"></div></div>
+              <div class="inv-title"><h2>QUOTATION #<span id="qvNo"></span></h2><div>Date: <strong id="qvDate"></strong></div></div>
+            </div>
+            <div class="inv-meta">
+              <div><span class="lbl">Customer</span><br><strong id="qvCustomer"></strong></div>
+              <div><span class="lbl">Reference</span><br><span id="qvRef"></span></div>
+              <div><span class="lbl">Contact</span><br><span id="qvContact"></span></div>
+              <div><span class="lbl">Address</span><br><span id="qvAddress"></span></div>
+              <div><span class="lbl">Valid until</span><br><strong id="qvValid"></strong></div>
+              <div><span class="lbl">Status</span><br><span class="badge" id="qvStatus"></span></div>
+              <div><span class="lbl">Note</span><br><span id="qvNote"></span></div>
+            </div>
+            <div class="table-scroll">
+              <table class="table table-bordered" aria-label="Quotation lines">
+                <thead><tr><th>#</th><th>Product</th><th class="text-right">Quantity</th><th class="text-right">Unit Price</th><th class="text-right">Line total</th></tr></thead>
+                <tbody id="qvLines"></tbody>
+              </table>
+            </div>
+            <div class="inv-totals"><div class="inv-row grand"><span>Total</span><strong id="qvTotal"></strong></div></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnQvPrint"><i class="fas fa-print mr-1" aria-hidden="true"></i> Print</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnQvEdit"><i class="fas fa-edit mr-1" aria-hidden="true"></i> Edit</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btnQvDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="purchasesModal" tabindex="-1" role="dialog" aria-labelledby="purchasesModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="purchasesModalTitle">Purchases</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <table id="purchasesTable" class="table table-hover table-bordered">
+            <thead><tr><th>#</th><th>Date</th><th>Supplier</th><th>Reference</th><th>Total</th><th>Paid</th><th>Balance due</th><th>Status</th><th class="text-center">Action</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="purchaseViewModal" tabindex="-1" role="dialog" aria-labelledby="purchaseViewTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="purchaseViewTitle">Purchase</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="invoice-sheet">
+            <div class="inv-head">
+              <div class="inv-brand"><img id="pvLogo" alt="" hidden><div class="inv-farm" id="pvFarm"></div></div>
+              <div class="inv-title"><h2>PURCHASE #<span id="pvNo"></span></h2><div>Date: <strong id="pvDate"></strong></div></div>
+            </div>
+            <div class="inv-meta">
+              <div><span class="lbl">Supplier</span><br><strong id="pvSupplier"></strong></div>
+              <div><span class="lbl">Reference</span><br><span id="pvRef"></span></div>
+              <div><span class="lbl">Paid from account</span><br><span id="pvAccount"></span></div>
+              <div><span class="lbl">Note</span><br><span id="pvNote"></span></div>
+            </div>
+            <div class="table-scroll">
+              <table class="table table-bordered" aria-label="Purchase lines">
+                <thead><tr><th>#</th><th>Product</th><th class="text-right">Quantity</th><th class="text-right">Stock added</th><th class="text-right">Cost Each</th><th class="text-right">Purchase Cost</th></tr></thead>
+                <tbody id="pvLines"></tbody>
+              </table>
+            </div>
+            <div class="inv-totals">
+              <div class="inv-row"><span>Purchase Cost</span><span id="pvTotal"></span></div>
+              <div class="inv-row"><span>Paid</span><span id="pvPaid"></span></div>
+              <div class="inv-row grand"><span>Balance due</span><span><strong id="pvBalance"></strong> <span class="badge" id="pvStatus"></span></span></div>
+            </div>
+          </div>
+          <p class="helper-line no-print mt-2" id="pvHelp"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnPvPrint"><i class="fas fa-print mr-1" aria-hidden="true"></i> Print</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnPvEdit"><i class="fas fa-edit mr-1" aria-hidden="true"></i> Edit</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btnPvDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="docDeleteModal" tabindex="-1" role="dialog" aria-labelledby="docDeleteTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="docDeleteTitle">Confirm Delete</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body"><p id="ddText"></p><p class="helper-line mt-2" id="ddHelp"></p></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger btn-sm" id="btnConfirmDocDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
+/** Old dispatcher (old handlers), never called. */
+function dt_handle_post_old(): never
 {
     if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
         dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
@@ -1543,6 +4610,9 @@ body.enlarged .brand-text { display: none; }
 .btn-success { background: var(--brand-accent-dark); border-color: var(--brand-accent-dark); color: #ffffff; }
 .btn-success:hover, .btn-success:focus { background: #0a5a28; border-color: #0a5a28; color: #ffffff; box-shadow: none; }
 .btn-success:disabled { background: var(--brand-accent-dark); border-color: var(--brand-accent-dark); color: #ffffff; opacity: .6; }
+.btn-info { background: var(--info); border-color: var(--info); color: #ffffff; }
+.btn-info:hover, .btn-info:focus { background: #174a78; border-color: #174a78; color: #ffffff; box-shadow: none; }
+.btn-info:disabled { background: var(--info); border-color: var(--info); color: #ffffff; opacity: .6; }
 .btn-danger { background: var(--danger); border-color: var(--danger); color: #ffffff; }
 .btn-danger:hover, .btn-danger:focus { background: var(--brand-primary-dark); border-color: var(--brand-primary-dark); color: #ffffff; box-shadow: none; }
 .btn-danger:disabled { background: var(--danger); border-color: var(--danger); color: #ffffff; opacity: .6; }
@@ -1586,14 +4656,15 @@ label .req { color: var(--danger); }
 
 /* ===== DataTable ===== */
 #productsTable { width: 100% !important; font-size: 14px; }
-#productsTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; padding-left: 4px; padding-right: 20px; }
+#productsTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: middle; font-weight: 600; padding-left: 5px; padding-right: 16px; }
 #productsTable thead th.sorting_disabled { padding-right: 4px; }
-#productsTable th.pin-expire, #productsTable td.pin-expire { position: sticky; right: 120px; z-index: 2; background: #ffffff; box-shadow: inset 1px 0 0 var(--line); }
-#productsTable th.pin-action, #productsTable td.pin-action { position: sticky; right: 0; z-index: 2; width: 120px; min-width: 120px; background: #ffffff; box-shadow: inset 1px 0 0 var(--line); white-space: nowrap; }
+#productsTable th.pin-expire, #productsTable td.pin-expire { position: static; }
+#productsTable th.pin-action, #productsTable td.pin-action { position: static; white-space: nowrap; width: 80px; }
 #productsTable thead th.pin-expire, #productsTable thead th.pin-action { background: var(--surface); z-index: 3; }
 #productsTable tbody tr:hover td.pin-expire, #productsTable tbody tr:hover td.pin-action { background: #f1f9f4; }
-#productsTable td { vertical-align: middle; white-space: nowrap; padding-left: 4px; padding-right: 4px; }
+#productsTable td { vertical-align: middle; white-space: nowrap; padding-left: 5px; padding-right: 5px; }
 .table-bordered, .table-bordered td, .table-bordered th { border-color: var(--line); }
+#productsTable_wrapper .table-scroll { overflow-x: visible; }
 .table-hover tbody tr:hover { background: rgba(22, 160, 74, 0.06); }
 .dataTables_wrapper { font-size: 14px; }
 .dataTables_wrapper .row { margin-left: 0; margin-right: 0; }
@@ -1610,7 +4681,50 @@ label .req { color: var(--danger); }
 .page-item.active .page-link { background: var(--brand-primary); border-color: var(--brand-primary); color: #ffffff; }
 .page-item.disabled .page-link { color: var(--muted); }
 .page-link:hover { color: var(--brand-accent-dark); background: var(--surface); }
-table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { opacity: .3; }
+table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { opacity: .3; right: 3px; font-size: 10px; }
+
+/* ===== Lines tables, sale, invoice, manage ===== */
+.modal-xl { max-width: min(1140px, 96vw); }
+.lines-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 6px 0 8px; }
+.lines-title { font-size: 15px; font-weight: 600; color: var(--brand-primary); }
+.lines-table { min-width: 900px; margin-bottom: 0; font-size: 14px; }
+.lines-table thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; padding: 6px 8px; }
+.lines-table td { vertical-align: top; padding: 6px 8px; }
+.lines-table .form-control { height: 34px; padding: 4px 8px; font-size: 14px; }
+.lines-table .num-cell { text-align: right; white-space: nowrap; padding-top: 12px; }
+.lines-scroll { max-height: 42vh; overflow: auto; border: 1px solid var(--line); }
+.lines-scroll .lines-table thead th { position: sticky; top: 0; z-index: 2; box-shadow: 0 1px 0 var(--line); }
+.sale-head { grid-template-columns: 1fr 1fr 1fr; }
+@media (max-width: 767px) { .sale-head { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 575px) { .sale-head { grid-template-columns: 1fr; } }
+.cust-pos { border: 1px solid var(--line); background: var(--surface); padding: 6px 10px; }
+.badge.st-soon { background: var(--warning); }
+#salesTable { width: 100% !important; font-size: 14px; }
+#salesTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); font-weight: 600; }
+#salesTable td { vertical-align: middle; padding: .5rem .4rem; }
+#salesTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#salesTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; }
+.invoice-sheet { background: #ffffff; color: var(--text); }
+.inv-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; border-bottom: 3px solid var(--brand-primary); padding-bottom: 12px; margin-bottom: 14px; }
+.inv-brand { display: flex; align-items: center; gap: 12px; }
+.inv-brand img { height: 56px; width: auto; max-width: 160px; object-fit: contain; }
+.inv-farm { font-size: 18px; font-weight: 600; color: var(--brand-primary); }
+.inv-title { text-align: right; }
+.inv-title h2 { font-size: 22px; font-weight: 600; color: var(--brand-primary); }
+.inv-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 24px; margin-bottom: 14px; font-size: 14px; }
+.inv-meta .lbl { color: var(--muted); font-size: 13px; }
+.inv-totals { margin-left: auto; width: 100%; max-width: 380px; font-size: 14px; }
+.inv-row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.inv-row.grand { font-weight: 600; color: var(--brand-primary); border-bottom: 2px solid var(--brand-primary); }
+.inv-history { list-style: none; margin: 6px 0 0; padding: 0; font-size: 13.5px; }
+.inv-history li { padding: 5px 0; border-bottom: 1px solid var(--line); }
+@media print {
+    body.invoice-open > *:not(#invoiceModal) { display: none !important; }
+    body.invoice-open #invoiceModal { position: static !important; display: block !important; overflow: visible !important; }
+    body.invoice-open #invoiceModal .modal-dialog { max-width: none !important; margin: 0 !important; }
+    body.invoice-open #invoiceModal .modal-header, body.invoice-open #invoiceModal .modal-footer, body.invoice-open #invoiceModal .no-print { display: none !important; }
+}
+@media (max-width: 575px) { .inv-meta { grid-template-columns: 1fr; } .inv-title { text-align: left; } }
 
 /* ===== Toastr ===== */
 #toast-container > div { border-radius: 0; opacity: .97; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); font-family: inherit; font-size: 14px; }
@@ -1652,6 +4766,30 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 @media (max-width: 575px) { .user-name, .chev { display: none; } .form-grid { grid-template-columns: 1fr; } }
 @media (max-width: 419px) { .topbar-left { display: none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+/* ===== v3: quick add, quotations, purchases ===== */
+.btn-quick-add { background: #ffffff; border: 1px solid var(--line); color: var(--brand-accent-dark); }
+.btn-quick-add:hover { background: var(--surface); border-color: var(--brand-accent); color: var(--brand-accent-dark); }
+.quick-panel { border-left: 3px solid var(--brand-accent); background: var(--surface); padding: 12px 14px; margin: 8px 0; }
+.quick-title { font-size: 14px; font-weight: 600; color: var(--brand-primary); margin-bottom: 8px; }
+.quick-grid { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 0 12px; }
+.quick-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.badge.st-sent { background: var(--info); }
+.line-warn { margin-top: 4px; font-size: 13px; font-weight: 500; color: var(--warning); }
+#quotationsTable, #purchasesTable { width: 100% !important; font-size: 14px; }
+#quotationsTable thead th, #purchasesTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); font-weight: 600; }
+#quotationsTable td, #purchasesTable td { vertical-align: middle; padding: .5rem .4rem; }
+#quotationsTable td:last-child, #purchasesTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#quotationsTable td:last-child .act-btn, #purchasesTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; }
+@media (max-width: 767px) { .quick-grid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 575px) { .quick-grid { grid-template-columns: 1fr; } }
+@media print {
+    body.qview-open > *:not(#quotationViewModal), body.pview-open > *:not(#purchaseViewModal) { display: none !important; }
+    body.qview-open #quotationViewModal, body.pview-open #purchaseViewModal { position: static !important; display: block !important; overflow: visible !important; }
+    body.qview-open #quotationViewModal .modal-dialog, body.pview-open #purchaseViewModal .modal-dialog { max-width: none !important; margin: 0 !important; }
+    body.qview-open #quotationViewModal .modal-header, body.qview-open #quotationViewModal .modal-footer, body.qview-open #quotationViewModal .no-print,
+    body.pview-open #purchaseViewModal .modal-header, body.pview-open #purchaseViewModal .modal-footer, body.pview-open #purchaseViewModal .no-print { display: none !important; }
+}
 CSS;
 }
 
@@ -1808,6 +4946,50 @@ function dt_view_list(): void
                   <h2 class="header-title">Product List</h2>
                   <div class="card-actions">
                     <button type="button" class="btn btn-success btn-sm" id="btnPurchase"><i class="fas fa-shopping-cart mr-1" aria-hidden="true"></i> Purchase Product</button>
+                    <button type="button" class="btn btn-success btn-sm" id="btnPurchases"><i class="fas fa-list mr-1" aria-hidden="true"></i> Purchases</button>
+                    <button type="button" class="btn btn-info btn-sm" id="btnSale"><i class="fas fa-cash-register mr-1" aria-hidden="true"></i> Add New Sale</button>
+                    <button type="button" class="btn btn-info btn-sm" id="btnSales"><i class="fas fa-file-invoice-dollar mr-1" aria-hidden="true"></i> Sales</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnQuotation"><i class="fas fa-file-alt mr-1" aria-hidden="true"></i> Make Quotation</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnQuotations"><i class="fas fa-list-alt mr-1" aria-hidden="true"></i> Quotations</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Product</button>
+                  </div>
+                </div>
+                <table id="productsTable" class="table table-hover table-bordered">
+                  <thead>
+                    <tr>
+                      <th>#</th>
+                      <th>Product Name</th>
+                      <th>Unit Cost</th>
+                      <th>Unit Price</th>
+                      <th>Quantity</th>
+                      <th>Purchase Unit</th>
+                      <th>Sales Unit</th>
+                      <th>Unit Ratio</th>
+                      <th class="pin-expire">Expire Date</th>
+                      <th class="text-center pin-action">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+<?php
+}
+
+/** Old list view (wholesale / retail columns), never called. */
+function dt_view_list_old(): void
+{
+    ?>
+        <div class="row">
+          <div class="col-12 mb-4">
+            <div class="card">
+              <div class="card-body">
+                <div class="card-head">
+                  <h2 class="header-title">Product List</h2>
+                  <div class="card-actions">
+                    <button type="button" class="btn btn-success btn-sm" id="btnPurchase"><i class="fas fa-shopping-cart mr-1" aria-hidden="true"></i> Purchase Product</button>
                     <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Product</button>
                   </div>
                 </div>
@@ -1843,6 +5025,96 @@ function dt_view_list(): void
  * @return void
  */
 function dt_modal_product(): void
+{
+    ?>
+  <div class="modal fade" id="productModal" tabindex="-1" role="dialog" aria-labelledby="productModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="productForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="productModalTitle">Add Product</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="pId" value="0">
+          <datalist id="unitList">
+            <?php foreach (DT_UNIT_SUGGESTIONS as $unit): ?><option value="<?= dt_e($unit) ?>"></option><?php endforeach; ?>
+          </datalist>
+          <div class="form-grid">
+            <div class="form-group">
+              <label for="pName">Product Name <span class="req">*</span></label>
+              <input type="text" class="form-control" id="pName" maxlength="<?= DT_MAX_NAME ?>" required>
+              <div class="invalid-feedback">Product name is required.</div>
+            </div>
+            <div class="form-group">
+              <label for="pPurchase">Purchase Unit <span class="req">*</span></label>
+              <input type="text" class="form-control" id="pPurchase" list="unitList" maxlength="<?= DT_MAX_UNIT ?>" value="Carton" required>
+              <div class="invalid-feedback">Purchase unit is required.</div>
+            </div>
+            <div class="form-group">
+              <label for="pSales">Sales Unit <span class="req">*</span></label>
+              <input type="text" class="form-control" id="pSales" list="unitList" maxlength="<?= DT_MAX_UNIT ?>" value="Piece" required>
+              <div class="invalid-feedback">Sales unit is required.</div>
+            </div>
+            <div class="form-group">
+              <label for="pRatio">Unit Ratio <span class="req">*</span></label>
+              <input type="number" class="form-control" id="pRatio" min="0.0001" max="999999.9999" step="0.0001" inputmode="decimal" value="1" required>
+              <div class="invalid-feedback">Unit ratio must be greater than 0, with up to 4 decimals (maximum 999,999.9999).</div>
+              <div class="helper-line" id="pRatioHelp"></div>
+            </div>
+            <div class="form-group">
+              <label for="pStock">Quantity (sales units)</label>
+              <input type="number" class="form-control" id="pStock" min="0" max="<?= DT_MAX_STOCK ?>" step="1" inputmode="numeric" value="0">
+              <div class="invalid-feedback">Enter a whole number from 0 to <?= number_format(DT_MAX_STOCK) ?>.</div>
+            </div>
+            <div class="form-group">
+              <label for="pUnitCost">Unit Cost ($)</label>
+              <input type="number" class="form-control" id="pUnitCost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0">
+              <div class="invalid-feedback">Unit cost must be 0 or more, with up to 2 decimals (maximum 9,999,999.99).</div>
+            </div>
+            <div class="form-group">
+              <label for="pUnitPrice">Unit Price ($)</label>
+              <input type="number" class="form-control" id="pUnitPrice" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0">
+              <div class="invalid-feedback">Unit price must be 0 or more, with up to 2 decimals (maximum 9,999,999.99).</div>
+            </div>
+            <div class="form-group">
+              <label for="pExpire">Expire Date</label>
+              <input type="date" class="form-control" id="pExpire">
+              <div class="invalid-feedback">Expire date must be a valid date.</div>
+            </div>
+          </div>
+          <div id="pOpeningWrap" hidden>
+            <div class="alert alert-info py-2 mb-3" id="pOpeningInfo" role="status" aria-live="polite"></div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label for="pOpeningDate">Opening Date <span class="req">*</span></label>
+                <input type="date" class="form-control" id="pOpeningDate">
+                <div class="invalid-feedback">Opening date must be a valid date.</div>
+              </div>
+              <div class="form-group">
+                <label for="pInvAccount">Inventory Account (Debit) <span class="req">*</span></label>
+                <select class="form-control" id="pInvAccount"><option value="">Select account</option></select>
+                <div class="invalid-feedback">Select the Inventory (debit) account.</div>
+              </div>
+              <div class="form-group mb-0">
+                <label for="pEquityAccount">Opening Balance / Revenue (Credit) <span class="req">*</span></label>
+                <select class="form-control" id="pEquityAccount"><option value="">Select account</option></select>
+                <div class="invalid-feedback">Select the Opening Balance / Revenue (credit) account.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveProduct"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** Old product modal (wholesale / retail), never called. */
+function dt_modal_product_old(): void
 {
     ?>
   <div class="modal fade" id="productModal" tabindex="-1" role="dialog" aria-labelledby="productModalTitle" aria-hidden="true">
@@ -1924,6 +5196,417 @@ function dt_modal_product(): void
  * @return void
  */
 function dt_modal_purchase(): void
+{
+    ?>
+  <div class="modal fade" id="purchaseModal" tabindex="-1" role="dialog" aria-labelledby="purchaseModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="purchaseForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="purchaseModalTitle">Purchase Product</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-grid sale-head">
+            <div class="form-group">
+              <label for="puSupplier">Supplier <span class="req">*</span></label>
+              <select class="form-control" id="puSupplier" required><option value="">Select supplier</option></select>
+              <div class="invalid-feedback">Supplier is required.</div>
+              <div class="helper-line" id="puSupplierHelp"></div>
+              <button type="button" class="btn btn-quick-add btn-sm mt-1" id="btnQspAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New supplier</button>
+              <div class="quick-panel" id="qspPanel" hidden>
+                <div class="quick-title">New supplier</div>
+                <div class="form-group"><label for="qspName">Supplier name <span class="req">*</span></label>
+                  <input type="text" class="form-control" id="qspName" maxlength="<?= DT_MAX_NAME ?>"><div class="invalid-feedback">Supplier name is required.</div></div>
+                <div class="form-group"><label for="qspContact">Contact</label>
+                  <input type="text" class="form-control" id="qspContact" maxlength="<?= DT_MAX_CONTACT ?>"><div class="invalid-feedback">Contact is too long.</div></div>
+                <div class="form-group"><label for="qspAddress">Address</label>
+                  <input type="text" class="form-control" id="qspAddress" maxlength="<?= DT_MAX_ADDRESS ?>"><div class="invalid-feedback">Address is too long.</div></div>
+                <div class="quick-actions">
+                  <button type="button" class="btn btn-success btn-sm btn-quick-save" id="btnQspSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnQspCancel">Cancel</button>
+                </div>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="puDate">Purchase Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="puDate" required>
+              <div class="invalid-feedback">Purchase date must be a valid date.</div>
+            </div>
+            <div class="form-group">
+              <label for="puRef">Reference</label>
+              <input type="text" class="form-control" id="puRef" maxlength="<?= DT_MAX_REFERENCE ?>">
+              <div class="invalid-feedback">Reference is too long.</div>
+            </div>
+            <div class="form-group">
+              <label for="puPaid">Paid Amount ($)</label>
+              <input type="number" class="form-control" id="puPaid" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0">
+              <div class="invalid-feedback">Paid amount must be 0 or more, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group">
+              <label for="puAccount">Paid From Account <span class="req" id="puAccountReq" hidden>*</span></label>
+              <select class="form-control" id="puAccount"><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the account the payment came from.</div>
+              <div class="helper-line" id="puAccountHelp" aria-live="polite"></div>
+            </div>
+            <div class="form-group">
+              <label for="puPayable">Credit Account: Payable (unpaid part)</label>
+              <select class="form-control" id="puPayable"><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the Accounts Payable (credit) account for the unpaid part.</div>
+            </div>
+            <div class="form-group" style="grid-column: 1 / -1;">
+              <label for="puNote">Note</label>
+              <input type="text" class="form-control" id="puNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback">Note is too long.</div>
+            </div>
+          </div>
+          <div class="lines-head">
+            <h6 class="lines-title" id="puLinesHeading">Lines</h6>
+            <button type="button" class="btn btn-quick-add btn-sm mr-1" id="btnQpdAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New product</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btnAddPurchaseLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add line</button>
+          </div>
+          <div class="table-scroll lines-scroll">
+            <table class="table table-bordered lines-table" aria-labelledby="puLinesHeading">
+              <thead>
+                <tr><th>Product / Inventory Account (Debit)</th><th style="width:150px">Quantity</th><th style="width:150px">Purchase Cost ($)</th><th style="width:130px">Cost Each ($)</th><th style="width:140px">Unit Price ($)</th><th style="width:56px" class="text-center"><span class="sr-only">Remove</span></th></tr>
+              </thead>
+              <tbody id="puLinesBody"></tbody>
+            </table>
+          </div>
+          <div class="invalid-feedback d-block" id="puLinesFb" role="alert" hidden>Add at least one line.</div>
+          <div class="quick-panel" id="qpdPanel" hidden>
+            <div class="quick-title">New product (quantity, cost and price start at 0, this purchase sets them)</div>
+            <div class="quick-grid">
+              <div class="form-group"><label for="qpdName">Product name <span class="req">*</span></label>
+                <input type="text" class="form-control" id="qpdName" maxlength="<?= DT_MAX_NAME ?>"><div class="invalid-feedback">Product name is required.</div></div>
+              <div class="form-group"><label for="qpdPurchase">Purchase unit <span class="req">*</span></label>
+                <input type="text" class="form-control" id="qpdPurchase" list="unitList" maxlength="<?= DT_MAX_UNIT ?>" value="Carton"><div class="invalid-feedback">Purchase unit is required.</div></div>
+              <div class="form-group"><label for="qpdSales">Sales unit <span class="req">*</span></label>
+                <input type="text" class="form-control" id="qpdSales" list="unitList" maxlength="<?= DT_MAX_UNIT ?>" value="Piece"><div class="invalid-feedback">Sales unit is required.</div></div>
+              <div class="form-group"><label for="qpdRatio">Unit ratio <span class="req">*</span></label>
+                <input type="number" class="form-control" id="qpdRatio" min="0.0001" max="999999.9999" step="0.0001" inputmode="decimal" value="1"><div class="invalid-feedback">Unit ratio must be greater than 0, with up to 4 decimals.</div></div>
+            </div>
+            <div class="quick-actions">
+              <button type="button" class="btn btn-success btn-sm btn-quick-save" id="btnQpdSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnQpdCancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <div class="totals-box" aria-live="polite">
+            <div>Purchase Cost: <strong id="puFootCost">$0.00</strong></div>
+            <div>Paid: <strong id="puFootPaid">$0.00</strong></div>
+            <div>Balance due: <strong id="puFootBalance">$0.00</strong></div>
+          </div>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSavePurchase"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** Add New Sale modal: customer or walk-in, product lines, journal accounts. */
+function dt_modal_sale(): void
+{
+    ?>
+  <div class="modal fade" id="saleModal" tabindex="-1" role="dialog" aria-labelledby="saleModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="saleForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="saleModalTitle">Add New Sale</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-grid sale-head">
+            <div class="form-group">
+              <label for="saCustomer">Customer <span class="req">*</span></label>
+              <select class="form-control" id="saCustomer" required><option value="">Select customer</option></select>
+              <div class="invalid-feedback">Customer is required.</div>
+              <div class="mt-2" id="saWalkinWrap" hidden>
+                <label for="saWalkinName">Walk-in name (optional)</label>
+                <input type="text" class="form-control" id="saWalkinName" maxlength="<?= DT_MAX_WALKIN ?>">
+                <div class="invalid-feedback">Walk-in name is too long.</div>
+                <div class="helper-line">A walk-in sale must be paid in full.</div>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="saDate">Sale Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="saDate" required>
+              <div class="invalid-feedback">Sale date must be a valid date.</div>
+            </div>
+            <div class="form-group">
+              <label for="saRef">Reference</label>
+              <input type="text" class="form-control" id="saRef" maxlength="<?= DT_MAX_REFERENCE ?>">
+              <div class="invalid-feedback">Reference is too long.</div>
+            </div>
+            <div class="form-group">
+              <label for="saRevenue">Credit Account: Sales Revenue <span class="req">*</span></label>
+              <select class="form-control" id="saRevenue"><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the Sales Revenue (credit) account.</div>
+            </div>
+            <div class="form-group">
+              <label for="saReceivable">Debit Account: Receivable (unpaid part)</label>
+              <select class="form-control" id="saReceivable"><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the Accounts Receivable (debit) account.</div>
+            </div>
+            <div class="form-group">
+              <label for="saCogs">Debit Account: Cost of Goods Sold</label>
+              <select class="form-control" id="saCogs"><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the Cost of Goods Sold (debit) account.</div>
+            </div>
+            <div class="form-group">
+              <label for="saPaid">Paid Amount ($)</label>
+              <input type="number" class="form-control" id="saPaid" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0">
+              <div class="invalid-feedback">Paid amount must be 0 or more, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group">
+              <label for="saAccount">Receipt To Account <span class="req" id="saAccountReq" hidden>*</span></label>
+              <select class="form-control" id="saAccount"><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the account the money was received into.</div>
+            </div>
+            <div class="form-group">
+              <label for="saNote">Note</label>
+              <input type="text" class="form-control" id="saNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback">Note is too long.</div>
+            </div>
+          </div>
+          <div class="lines-head">
+            <h6 class="lines-title" id="saLinesHeading">Lines</h6>
+            <button type="button" class="btn btn-primary btn-sm" id="btnAddSaleLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add line</button>
+          </div>
+          <div class="table-scroll lines-scroll">
+            <table class="table table-bordered lines-table" aria-labelledby="saLinesHeading">
+              <thead>
+                <tr><th>Product / Inventory Account (Credit)</th><th style="width:140px">Quantity</th><th style="width:150px">Unit Price ($)</th><th style="width:150px" class="text-right">Line Total</th><th style="width:56px" class="text-center"><span class="sr-only">Remove</span></th></tr>
+              </thead>
+              <tbody id="saLinesBody"></tbody>
+            </table>
+          </div>
+          <div class="invalid-feedback d-block" id="saLinesFb" role="alert" hidden>Add at least one line.</div>
+        </div>
+        <div class="modal-footer">
+          <div class="totals-box" aria-live="polite">
+            <div>Total: <strong id="saFootTotal">$0.00</strong></div>
+            <div>Paid: <strong id="saFootPaid">$0.00</strong></div>
+            <div>Balance due: <strong id="saFootBalance">$0.00</strong></div>
+          </div>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveSale"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** Sales list modal. */
+function dt_modal_sales(): void
+{
+    ?>
+  <div class="modal fade" id="salesModal" tabindex="-1" role="dialog" aria-labelledby="salesModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="salesModalTitle">Sales</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <table id="salesTable" class="table table-hover table-bordered">
+            <thead><tr><th>#</th><th>Date</th><th>Customer</th><th>Reference</th><th>Total</th><th>Returned</th><th>Refunded</th><th>Paid</th><th>Balance</th><th class="text-center">Action</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button></div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
+/** Invoice modal: printable invoice, history of returns and refunds, Make Return, Make Refund, Delete. */
+function dt_modal_invoice(): void
+{
+    ?>
+  <div class="modal fade" id="invoiceModal" tabindex="-1" role="dialog" aria-labelledby="invoiceModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="invoiceModalTitle">Invoice</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="invoice-sheet" id="invoiceSheet">
+            <div class="inv-head">
+              <div class="inv-brand"><img id="invLogo" alt="" hidden><div class="inv-farm" id="invFarm"></div></div>
+              <div class="inv-title"><h2>INVOICE #<span id="invNo"></span></h2><div>Date: <strong id="invDate"></strong></div></div>
+            </div>
+            <div class="inv-meta">
+              <div><span class="lbl">Customer</span><br><strong id="invCustomer"></strong></div>
+              <div><span class="lbl">Reference</span><br><span id="invRef"></span></div>
+              <div><span class="lbl">Contact</span><br><span id="invContact"></span></div>
+              <div><span class="lbl">Address</span><br><span id="invAddress"></span></div>
+              <div><span class="lbl">Note</span><br><span id="invNote"></span></div>
+            </div>
+            <div class="table-scroll">
+              <table class="table table-bordered" aria-label="Invoice lines">
+                <thead><tr><th>#</th><th>Product</th><th class="text-right">Quantity</th><th class="text-right">Unit Price</th><th class="text-right">Line total</th></tr></thead>
+                <tbody id="invLines"></tbody>
+              </table>
+            </div>
+            <div class="inv-totals" aria-live="polite">
+              <div class="inv-row"><span>Total</span><span id="invTotal"></span></div>
+              <div class="inv-row"><span>Returned</span><span id="invReturned"></span></div>
+              <div class="inv-row"><span>Net total</span><strong id="invNet"></strong></div>
+              <div class="inv-row"><span>Paid</span><span id="invPaid"></span></div>
+              <div class="inv-row"><span>Refunded</span><span id="invRefunded"></span></div>
+              <div class="inv-row grand"><span id="invBalLabel">Balance due</span><span><strong id="invBalance"></strong> <span class="badge" id="invStatus"></span></span></div>
+            </div>
+            <h6 class="lines-title mt-3">Returns and refunds</h6>
+            <ul class="inv-history" id="invHistory"></ul>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnInvPrint"><i class="fas fa-print mr-1" aria-hidden="true"></i> Print</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnInvEdit"><i class="fas fa-edit mr-1" aria-hidden="true"></i> Edit</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnInvReturn"><i class="fas fa-undo mr-1" aria-hidden="true"></i> Make Return</button>
+          <button type="button" class="btn btn-success btn-sm" id="btnInvRefund"><i class="fas fa-hand-holding-usd mr-1" aria-hidden="true"></i> Make Refund</button>
+          <button type="button" class="btn btn-danger btn-sm" id="btnInvDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete Invoice</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
+/** Make return modal. */
+function dt_modal_return(): void
+{
+    ?>
+  <div class="modal fade" id="returnModal" tabindex="-1" role="dialog" aria-labelledby="returnModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="returnForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="returnModalTitle">Make Return</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <p class="helper-line mb-3" id="reInfo" aria-live="polite"></p>
+          <div class="form-grid">
+            <div class="form-group">
+              <label for="reDate">Return Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="reDate" required>
+              <div class="invalid-feedback">Return date must be a valid date, not before the invoice date.</div>
+            </div>
+            <div class="form-group">
+              <label for="reNote">Note</label>
+              <input type="text" class="form-control" id="reNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback">Note is too long.</div>
+            </div>
+          </div>
+          <div class="table-scroll">
+            <table class="table table-bordered lines-table" style="min-width:760px">
+              <thead><tr><th>Product</th><th class="text-right">Sold</th><th class="text-right">Already returned</th><th class="text-right">Returnable</th><th style="width:150px">Return quantity</th><th class="text-right">Unit Price</th><th class="text-right">Line total</th></tr></thead>
+              <tbody id="reLinesBody"></tbody>
+            </table>
+          </div>
+          <div class="invalid-feedback d-block" id="reLinesFb" role="alert" hidden>Enter a quantity to return on at least one line.</div>
+        </div>
+        <div class="modal-footer">
+          <div class="totals-box" aria-live="polite">
+            <div>Return total: <strong id="reFootReturn">$0.00</strong></div>
+            <div>New net total: <strong id="reFootNet">$0.00</strong></div>
+          </div>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveReturn"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** Make refund modal. */
+function dt_modal_refund(): void
+{
+    ?>
+  <div class="modal fade" id="refundModal" tabindex="-1" role="dialog" aria-labelledby="refundModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="refundForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="refundModalTitle">Make Refund</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <p class="helper-line mb-3" id="rfInfo" aria-live="polite"></p>
+          <div class="form-grid">
+            <div class="form-group">
+              <label for="rfDate">Refund Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="rfDate" required>
+              <div class="invalid-feedback">Refund date must be a valid date, not before the invoice date.</div>
+            </div>
+            <div class="form-group">
+              <label for="rfReturn">Return</label>
+              <select class="form-control" id="rfReturn"><option value="0">No return</option></select>
+              <div class="invalid-feedback">The selected return does not belong to this invoice.</div>
+            </div>
+            <div class="form-group">
+              <label for="rfAmount">Amount ($) <span class="req">*</span></label>
+              <input type="number" class="form-control" id="rfAmount" min="0.01" max="999999999.99" step="0.01" inputmode="decimal" required>
+              <div class="invalid-feedback">Amount must be greater than 0, with up to 2 decimals.</div>
+              <div class="helper-line" id="rfAmountHelp" aria-live="polite"></div>
+            </div>
+            <div class="form-group">
+              <label for="rfAccount">Paid From Account <span class="req">*</span></label>
+              <select class="form-control" id="rfAccount" required><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the account the refund is paid from.</div>
+              <div class="helper-line" id="rfAccountHelp" aria-live="polite"></div>
+            </div>
+            <div class="form-group" style="grid-column: 1 / -1;">
+              <label for="rfNote">Note</label>
+              <input type="text" class="form-control" id="rfNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback">Note is too long.</div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveRefund"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** Delete invoice confirmation modal. */
+function dt_modal_invoicedelete(): void
+{
+    ?>
+  <div class="modal fade" id="invDeleteModal" tabindex="-1" role="dialog" aria-labelledby="invDeleteModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="invDeleteModalTitle">Delete Invoice</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <p>Delete invoice <b id="idInvNo"></b> of <b id="idInvCustomer"></b>? This cannot be undone.</p>
+          <p class="helper-line mt-2">The products go back into stock. Its returns, refunds, receipt and journal entries are removed.</p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger btn-sm" id="btnConfirmInvDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
+/** Old purchase modal (one line, unitprice), never called. */
+function dt_modal_purchase_old(): void
 {
     ?>
   <div class="modal fade" id="purchaseModal" tabindex="-1" role="dialog" aria-labelledby="purchaseModalTitle" aria-hidden="true">
@@ -2044,10 +5727,16 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * LOGIN REQUIRED (same as dashboard.php): signed-in user with the Products permission (menu 4, submenu 1).
+ * dt_require_login()      -> anonymous = redirect to login.php (POST = JSON 401)
+ * dt_require_permission() -> no Products permission = 403 page
+ * Both run before anything is read from the database or printed.
  * ============================================================== */
 
 dt_security_headers();
+
+dt_require_login();
+dt_require_permission(4, 1);
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -2064,72 +5753,102 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 
 $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
-$userName   = 'Administrator';
-$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$userName   = trim((string)($_SESSION['name'] ?? ''));
+$userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
+$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
+
+/**
+ * Sidebar: same entries, links and permission ids as pages/dashboard.php (menu id + submenu id of every link).
+ * Row: key, label, icon, menu id, page, submenu links (label, page, submenu id).
+ * The sidebar only shows what the signed-in user may open (the first administrator sees everything).
+ * ALL pages live flat in pages/, so every link is just a file name.
+ *
+ * Reports > Trial Balance (trialbalance.php, 8-22) must also be added to DT_ROUTES of db.php and to the catalog of pages/users.php.
+ */
+$bfMenu = [
+    ['dashboard', 'Dashboard', 'home', 1, 'dashboard.php', []],
+    ['livestock', 'Livestock', 'livestock', 3, 'livestock.php', []],
+    ['products', 'Products', 'products', 4, 'products.php', []],
+    ['people', 'People', 'people', 6, 'customers.php', [
+        ['Customers', 'customers.php', 1],
+        ['Suppliers', 'suppliers.php', 2],
+        ['Shareholders', 'shareholders.php', 3],
+        ['Employees', 'employees.php', 4],
+        ['Lenders', 'lenders.php', 5],
+    ]],
+    ['accounting', 'Accounting', 'accounting', 7, 'chartofaccounts.php', [
+        ['Chart of Accounts', 'chartofaccounts.php', 1],
+        ['Receipts', 'receipts.php', 2],
+        ['Customer Deposit', 'customerdeposit.php', 9],
+        ['Payments', 'payments.php', 3],
+        ['Expenses', 'expenses.php', 4],
+        ['Account Transfer', 'accounttransfer.php', 5],
+        ["Owner's Equity", 'equity.php', 6],
+        ['Payrolls', 'payrolls.php', 7],
+        ['Assets', 'assets.php', 8],
+        ['General Journal', 'generaljournal.php', 10],
+    ]],
+    ['reports', 'Reports', 'reports', 8, 'salesreport.php', [
+        ['Sales Report', 'salesreport.php', 1],
+        ['Purchase Report', 'purchasesreport.php', 2],
+        ['Livestock', 'livestockreport.php', 3],
+        ['Customers', 'customersreport.php', 4],
+        ['Suppliers', 'suppliersreport.php', 5],
+        ['Employees', 'employeesreport.php', 6],
+        ['Shareholders', 'shareholdersreport.php', 7],
+        ['Users', 'usersreport.php', 8],
+        ['Chart of Accounts', 'chartofaccountsreport.php', 9],
+        ['Receipts', 'receiptsreport.php', 10],
+        ['Deposit Report', 'depositreport.php', 21],
+        ['Payments', 'paymentsreport.php', 11],
+        ['Cash Report', 'cashreport.php', 12],
+        ['Expenses', 'expensesreport.php', 13],
+        ['Account Transfer', 'accounttransferreport.php', 14],
+        ['Payrolls', 'payrollsreport.php', 15],
+        ['Assets', 'assetsreport.php', 16],
+        ['Trial Balance', 'trialbalance.php', 22],
+        ['Income Statement', 'incomestatement.php', 17],
+        ['Equity Statement', 'equitystatement.php', 18],
+        ['Balance Sheet', 'balancesheet.php', 19],
+        ['Cash Flow', 'cashflow.php', 20],
+    ]],
+    ['settings', 'Settings', 'settings', 9, 'settings.php', []],
+];
+$navigation = [];
+foreach ($bfMenu as [$bfKey, $bfLabel, $bfIcon, $bfMenuId, $bfPage, $bfSubs]) {
+    if ($bfSubs === []) {
+        if (dt_has_permission($bfMenuId, 1)) {
+            $navigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, []];
+        }
+        continue;
+    }
+    $bfAllowed = [];
+    foreach ($bfSubs as [$bfSubLabel, $bfSubPage, $bfSubId]) {
+        if (dt_has_permission($bfMenuId, $bfSubId)) {
+            $bfAllowed[] = [$bfSubLabel, $bfSubPage];
+        }
+    }
+    if ($bfAllowed !== []) {
+        $navigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, $bfAllowed];
+    }
+}
+
+/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu, only what the user may open) */
+$userMenu = [];
+if (dt_has_permission(10, 1)) {
+    $userMenu[] = ['Users', 'users.php', 'users'];
+}
+if (dt_has_permission(10, 2)) {
+    $userMenu[] = ['Activities', 'activities.php', 'activities'];
+}
+
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-
-/**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/customers.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
- *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
- */
-$navigation = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -2145,9 +5864,16 @@ dt_view_list();
 dt_render_close();
 dt_modal_product();
 dt_modal_purchase();
+dt_modal_sale();
+dt_modal_sales();
+dt_modal_invoice();
+dt_modal_return();
+dt_modal_refund();
+dt_modal_invoicedelete();
 dt_modal_delete();
+dt_modal_quotation_v3();
 
-$cfg       = ['csrf' => $csrf, 'self' => 'products.php', 'maxStock' => DT_MAX_STOCK];
+$cfg       = ['csrf' => $csrf, 'self' => 'products.php', 'maxStock' => DT_MAX_STOCK, 'maxLines' => DT_MAX_LINES, 'farm' => $agencyName, 'logo' => $logoUrl];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
 
@@ -2295,7 +6021,394 @@ $n         = dt_n();
     }
 </script>
 
-<!-- ===================== Page JavaScript ===================== -->
+<!-- ===================== Page JavaScript v2, part A: helpers, products, purchase ===================== -->
+<script nonce="<?= $n ?>">
+    /* ---------- Helpers (BigInt money, no floats) ---------- */
+    var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    var RE_QTY4 = /^\d{1,6}(\.\d{1,4})?$/, RE_INT = /^\d{1,7}$/, RE_PRICE = /^\d{1,7}(\.\d{1,2})?$/, RE_PAID = /^\d{1,9}(\.\d{1,2})?$/;
+    var MAX_TOTAL = 99999999999n;
+
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+    function ymd(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+    function realDate(s) { return /^\d{4}-\d{2}-\d{2}$/.test(s) && ymd(new Date(s + 'T00:00:00')) === s; }
+    function fmtInt(n) { return Number(n).toLocaleString('en-US'); }
+    function fmtDate(s) { return s.substr(8, 2) + ' ' + MONTHS[parseInt(s.substr(5, 2), 10) - 1] + ' ' + s.substr(0, 4); }
+    function toMinor(s, scale) { var p = String(s).split('.'); return BigInt(p[0]) * (10n ** BigInt(scale)) + BigInt((p[1] || '').padEnd(scale, '0')); }
+    function toMinorSigned(s) { s = String(s == null ? '0' : s); var neg = s.charAt(0) === '-'; var m = toMinor(neg ? s.substring(1) : s, 2); return neg ? -m : m; }
+    function minorMoney(m) {
+      var neg = m < 0n, a = neg ? -m : m;
+      return (neg ? '-' : '') + '$' + (a / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + (a % 100n).toString().padStart(2, '0');
+    }
+    function moneyS(s) { return minorMoney(toMinorSigned(s)); }
+    function validMoney(v) { return RE_PRICE.test(v); }
+
+    /* Field marking: the feedback div is the sibling after the control */
+    function mk($el, msg) {
+      var $fb = $el.siblings('.invalid-feedback').first();
+      if ($fb.length && msg) { if ($fb.data('d') === undefined) { $fb.data('d', $fb.text()); } $fb.text(msg); }
+      $el.addClass('is-invalid').trigger('focus');
+    }
+    function clr(root) {
+      $(root).find('.is-invalid').removeClass('is-invalid');
+      $(root).find('.invalid-feedback').each(function () { var d = $(this).data('d'); if (d !== undefined) { $(this).text(d); } });
+    }
+    // Server error: header field map, or "lines:N:field" (cell class f-field), or "lines"
+    function srvErr(map, body, fb, field, msg) {
+      if (map[field]) { mk($(map[field]), msg); return; }
+      var m = /^lines:(\d+):(\w+)$/.exec(field || '');
+      if (m) { $(body + ' tr.line-row').eq(parseInt(m[1], 10) - 1).find('.f-' + m[2]).addClass('is-invalid').trigger('focus'); }
+      if (m || field === 'lines') { $(fb).text(msg).prop('hidden', false); }
+    }
+
+    /* Journal accounts */
+    var JA = { lists: { assets: [], liability: [], revenue: [], expense: [], inventory: [], receivable: [], payable: [], cogs: [], equity: [] }, defaults: {} };
+    function jaTake(src) { if (src && src.jaccounts) { JA = src.jaccounts; } }
+    function jaOpts(key, ph) {
+      var h = '<option value="">' + esc(ph) + '</option>';
+      $.each(JA.lists[key] || [], function (i, r) { h += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+      return h;
+    }
+    function jaSet(sel, wanted, fallback) {
+      var $s = $(sel), v = String(Number(wanted) > 0 ? wanted : (Number(fallback) > 0 ? fallback : ''));
+      $s.val(v); if ($s.val() === null) { $s.val(''); }
+    }
+    function jaFill(sel, key, ph, wanted, fallback) { $(sel).html(jaOpts(key, ph)); jaSet(sel, wanted, fallback); }
+
+    /* One modal at a time (Bootstrap 4 cannot stack) */
+    function showOnly(sel) {
+      var $cur = $('.modal.show').not(sel);
+      if (!$cur.length) { $(sel).modal('show'); return; }
+      $cur.one('hidden.bs.modal', function () { $(sel).modal('show'); });
+      $cur.modal('hide');
+    }
+
+    /* ---------- Products table ---------- */
+    var exportCols = { columns: [0, 1, 2, 3, 4, 5, 6, 7, 8] };
+    var table = $('#productsTable').DataTable({
+      ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'list'; d.csrf_token = CSRF; }, dataSrc: 'data',
+              error: function (xhr) { if (window.console) { console.warn('products list failed (HTTP ' + (xhr && xhr.status) + ')'); } } },
+      columns: [
+        { data: 'productid' },
+        { data: 'productname', render: function (d) { return esc(d); } },
+        { data: 'unitcost', className: 'text-right', render: function (d, t) { return t === 'display' || t === 'filter' ? moneyS(d) : Number(toMinorSigned(d)); } },
+        { data: 'unitprice', className: 'text-right', render: function (d, t) { return t === 'display' || t === 'filter' ? moneyS(d) : Number(toMinorSigned(d)); } },
+        { data: 'quantity', className: 'text-right', render: function (d, t) { return t === 'display' ? fmtInt(d) : d; } },
+        { data: 'purchaseunit', render: function (d) { return esc(d); } },
+        { data: 'salesunit', render: function (d) { return esc(d); } },
+        { data: 'unitratio', className: 'text-right' },
+        { data: 'expiredate', className: 'pin-expire', render: function (d, t) {
+            if (t === 'sort' || t === 'type') { return d === '' ? '9999-99-99' : d; }
+            if (t !== 'display') { return d; }
+            if (d === '') { return '\u2014'; }
+            var now = new Date(), today = ymd(now), limit = ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 30)), text = esc(fmtDate(d));
+            if (d < today) { return text + ' <span class="badge st-expired">Expired</span>'; }
+            if (d <= limit) { return text + ' <span class="badge st-soon">Expires soon</span>'; }
+            return text;
+        } },
+        { data: null, orderable: false, searchable: false, className: 'text-center pin-action', render: function () {
+            return '' +
+                   '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit product"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+                   '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete product"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+        } }
+      ],
+      order: [[1, 'asc']], pageLength: 10, lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+      dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>><'table-scroll'tr><'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+      buttons: [
+        { extend: 'copyHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy', exportOptions: exportCols },
+        { extend: 'csvHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV', exportOptions: exportCols },
+        { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Products', exportOptions: exportCols },
+        { extend: 'pdfHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF', title: 'Products', exportOptions: exportCols },
+        { extend: 'print', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print', title: 'Products', exportOptions: exportCols }
+      ],
+      language: { search: 'Search:', searchPlaceholder: 'Search product...', emptyTable: 'No products found' }
+    });
+    function rowData(el) { return table.row($(el).closest('tr')).data(); }
+
+    /* ---------- Add / Edit product (with opening stock accounts) ---------- */
+    var pdEditing = false, pdHadOpening = false, pdOpenQty = 0, pdOpenCost = '0.00', pdBusy = false;
+    var PD_MAP = { productname: '#pName', purchaseunit: '#pPurchase', salesunit: '#pSales', unitratio: '#pRatio', quantity: '#pStock', unitcost: '#pUnitCost',
+                   unitprice: '#pUnitPrice', expiredate: '#pExpire', openingdate: '#pOpeningDate', inventoryaccountid: '#pInvAccount', equityaccountid: '#pEquityAccount' };
+
+    function pdValue() {
+      if (pdEditing && pdHadOpening) { return BigInt(pdOpenQty) * toMinor(pdOpenCost, 2); }
+      var s = $.trim($('#pStock').val()), c = $.trim($('#pUnitCost').val());
+      return (/^\d+$/.test(s) && RE_PRICE.test(c)) ? BigInt(s) * toMinor(c, 2) : 0n;
+    }
+    function pdRefresh() {
+      var v = pdValue(), none = pdEditing && !pdHadOpening;
+      $('#pOpeningWrap').prop('hidden', none);
+      $('#pOpeningInfo').prop('hidden', !pdEditing && v <= 0n);
+      $('#pOpeningInfo').text(pdEditing
+        ? 'Opening entry: ' + minorMoney(v) + '. Changing the quantity does not change it. You can change the date and the accounts.'
+        : (v > 0n ? 'Opening value (unit cost x quantity): ' + minorMoney(v) + '. Posted as Debit Inventory and Credit Opening Balance / Revenue on the opening date.' : ''));
+      var r = $.trim($('#pRatio').val()) || '?';
+      $('#pRatioHelp').text('1 ' + ($.trim($('#pPurchase').val()) || 'purchase unit') + ' = ' + r + ' ' + ($.trim($('#pSales').val()) || 'sales unit'));
+    }
+    $('#pStock, #pUnitCost, #pRatio, #pPurchase, #pSales').on('input', pdRefresh);
+    $('#productForm').on('input change', 'input, select', function () { $(this).removeClass('is-invalid'); });
+
+    function openProductModal(d) {
+      if (pdBusy) { return; }
+      pdBusy = true;
+      api({ action: 'productlookups' }).done(function (lk) {
+        if (!lk.success) { toastr.error(lk.message); return; }
+        jaTake(lk.data);
+        var op = d ? api({ action: 'openingget', productid: d.productid }) : $.Deferred().resolve({ success: true, data: { has: false, inv: 0, eq: 0 } }).promise();
+        op.done(function (res) {
+          if (!res.success) { return; }
+          $('#productForm')[0].reset(); clr('#productForm');
+          pdEditing = !!d; pdHadOpening = !!res.data.has; pdOpenQty = Number(res.data.qty || 0); pdOpenCost = String(res.data.cost || '0.00');
+          $('#pId').val(d ? d.productid : 0);
+          $('#pName').val(d ? d.productname : '');
+          $('#pPurchase').val(d ? d.purchaseunit : 'Carton');
+          $('#pSales').val(d ? d.salesunit : 'Piece');
+          $('#pRatio').val(d ? d.unitratio : '1');
+          $('#pStock').val(d ? d.quantity : 0);
+          $('#pUnitCost').val(d ? d.unitcost : '0.00');
+          $('#pUnitPrice').val(d ? d.unitprice : '0.00');
+          $('#pExpire').val(d ? d.expiredate : '');
+          $('#pOpeningDate').val(res.data.date || ymd(new Date()));
+          jaFill('#pInvAccount', 'inventory', 'Select account', res.data.inv, d ? 0 : JA.defaults.inventory);
+          jaFill('#pEquityAccount', 'equity', 'Select account', res.data.eq, d ? 0 : JA.defaults.equity);
+          $('#productModalTitle').text(d ? 'Edit Product' : 'Add Product');
+          pdRefresh();
+          $('#productModal').modal('show');
+        }).always(function () { pdBusy = false; });
+      }).fail(function () { pdBusy = false; });
+    }
+    $('#btnAdd').on('click', function () { openProductModal(null); });
+    $('#productsTable tbody').on('click', '.btn-edit', function () { openProductModal(rowData(this)); });
+    $('#productModal').on('shown.bs.modal', function () { $('#pName').trigger('focus'); });
+
+    $('#productForm').on('submit', function (e) {
+      e.preventDefault(); clr('#productForm');
+      var v = { name: $.trim($('#pName').val()), pu: $.trim($('#pPurchase').val()), su: $.trim($('#pSales').val()), ratio: $.trim($('#pRatio').val()),
+                stock: $.trim($('#pStock').val()) || '0', cost: $.trim($('#pUnitCost').val()) || '0', price: $.trim($('#pUnitPrice').val()) || '0' };
+      if (v.name === '') { mk($('#pName')); return; }
+      if (v.pu === '') { mk($('#pPurchase')); return; }
+      if (v.su === '') { mk($('#pSales')); return; }
+      if (!RE_QTY4.test(v.ratio) || !/[1-9]/.test(v.ratio)) { mk($('#pRatio')); return; }
+      if (!/^\d+$/.test(v.stock) || Number(v.stock) > CFG.maxStock) { mk($('#pStock')); return; }
+      if (!validMoney(v.cost)) { mk($('#pUnitCost')); return; }
+      if (!validMoney(v.price)) { mk($('#pUnitPrice')); return; }
+      var inv = '', eq = '';
+      if (pdValue() > 0n) {
+        inv = $('#pInvAccount').val() || ''; eq = $('#pEquityAccount').val() || '';
+        var need = !(pdEditing && !pdHadOpening) || inv !== '' || eq !== '';
+        if (need && !realDate($.trim($('#pOpeningDate').val()))) { mk($('#pOpeningDate')); return; }
+        if (need && inv === '') { mk($('#pInvAccount')); return; }
+        if (need && eq === '') { mk($('#pEquityAccount')); return; }
+      }
+      var $btn = $('#btnSaveProduct').prop('disabled', true);
+      api({ action: 'save', productid: $('#pId').val(), productname: v.name, purchaseunit: v.pu, salesunit: v.su, unitratio: v.ratio, quantity: v.stock,
+            unitcost: v.cost, unitprice: v.price, expiredate: $.trim($('#pExpire').val()), inventoryaccountid: inv || 0, equityaccountid: eq || 0,
+            openingdate: $.trim($('#pOpeningDate').val()) }).done(function (res) {
+        if (res.success) { toastr.success(res.message); $('#productModal').modal('hide'); table.ajax.reload(null, false); return; }
+        if (PD_MAP[res.field]) { mk($(PD_MAP[res.field]), res.message); }
+        toastr.error(res.message);
+      }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ---------- Delete product ---------- */
+    var deleteId = 0;
+    $('#productsTable tbody').on('click', '.btn-del', function () { var d = rowData(this); deleteId = d.productid; $('#delName').text(d.productname); $('#deleteModal').modal('show'); });
+    $('#btnConfirmDelete').on('click', function () {
+      var $btn = $(this).prop('disabled', true);
+      api({ action: 'delete', productid: deleteId }).done(function (res) {
+        $('#deleteModal').modal('hide');
+        if (res.success) { toastr.success(res.message); table.ajax.reload(null, false); } else if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); }
+      }).fail(function () { $('#deleteModal').modal('hide'); }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ================================================================
+     * Purchase Product: many lines, Cost Each from the server, journal accounts
+     * ============================================================== */
+    var PL = { suppliers: [], products: [], accounts: [] }, PPROD = {}, PACC = {};
+    var puSaving = false, puOpening = false, puSeq = 0, puCalcSeq = 0, puCalcTimer = null, puCalcOk = false, puCalcMsg = '', puBlocked = false;
+    var PU_MAP = { supplierid: '#puSupplier', purchasedate: '#puDate', reference: '#puRef', paidamount: '#puPaid', paidfromaccountid: '#puAccount', payableaccountid: '#puPayable', note: '#puNote' };
+
+    function puIndex() {
+      PPROD = {}; PACC = {};
+      $.each(PL.products || [], function (i, r) { PPROD[String(r.productid)] = r; });
+      $.each(PL.accounts || [], function (i, r) { PACC[String(r.accountid)] = { balance: toMinorSigned(r.balance), label: r.code + ' ' + r.accountname }; });
+    }
+    function puProdOptions() {
+      var h = '<option value="">Select product</option>';
+      $.each(PL.products || [], function (i, r) { h += '<option value="' + Number(r.productid) + '">' + esc(r.name) + '</option>'; });
+      return h;
+    }
+    function puLineHtml(seq) {
+      return '<tr class="line-row" data-seq="' + seq + '">' +
+        '<td><select class="form-control f-product pl-product" aria-label="Product"></select><div class="helper-line pl-help" aria-live="polite"></div>' +
+          '<select class="form-control f-debit pl-debit mt-1" aria-label="Inventory account (debit)"></select></td>' +
+        '<td><input type="number" class="form-control f-quantity pl-qty" min="0.0001" max="999999.9999" step="0.0001" inputmode="decimal" aria-label="Quantity in purchase units"><div class="helper-line pl-unit"></div></td>' +
+        '<td><input type="number" class="form-control f-purchasecost pl-cost" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0" aria-label="Purchase cost"></td>' +
+        '<td><input type="text" class="form-control pl-costeach" value="" readonly aria-readonly="true" aria-label="Cost each"></td>' +
+        '<td><input type="number" class="form-control f-priceeach pl-price" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0" aria-label="Unit price"></td>' +
+        '<td class="text-center"><button type="button" class="btn btn-danger act-btn btn-pl-remove" title="Remove line"><i class="fas fa-times" aria-hidden="true"></i></button></td></tr>';
+    }
+    function puVals($tr) { return { item: $tr.find('.pl-product').val() || '', debit: $tr.find('.pl-debit').val() || '', qty: $.trim($tr.find('.pl-qty').val()), cost: $.trim($tr.find('.pl-cost').val()), price: $.trim($tr.find('.pl-price').val()) }; }
+    function puAddedOf(p, qty) { return (p && RE_QTY4.test(qty) && /[1-9]/.test(qty)) ? (toMinor(qty, 4) * toMinor(p.unitratio, 4) + 50000000n) / 100000000n : null; }
+
+    function puAddLine(pid, qty, cost, price) {
+      if ($('#puLinesBody tr.line-row').length >= CFG.maxLines) { toastr.warning('A purchase can have at most ' + CFG.maxLines + ' lines.'); return null; }
+      var $tr = $(puLineHtml(++puSeq)).appendTo('#puLinesBody');
+      $tr.find('.pl-product').html(puProdOptions());
+      $tr.find('.pl-debit').html(jaOpts('inventory', 'Select inventory account'));
+      jaSet($tr.find('.pl-debit'), 0, JA.defaults.inventory);
+      if (pid && PPROD[String(pid)]) { $tr.find('.pl-product').val(String(pid)); $tr.find('.pl-price').val(PPROD[String(pid)].unitprice); }
+      if (qty !== undefined) { $tr.find('.pl-qty').val(qty); }
+      if (cost !== undefined) { $tr.find('.pl-cost').val(cost); }
+      if (price !== undefined) { $tr.find('.pl-price').val(price); $tr.data('touched', true); }
+      puRecalc();
+      return $tr;
+    }
+
+    function puBalanceMessage(paid) {
+      var acc = String($('#puAccount').val() || ''), a = PACC[acc];
+      if (paid <= 0n || !a || paid <= a.balance) { return ''; }
+      return 'Insufficient balance in ' + a.label + ': available ' + minorMoney(a.balance) + ', required ' + minorMoney(paid) + '.';
+    }
+    function puSaveState() { $('#btnSavePurchase').prop('disabled', puSaving || !puCalcOk || puBlocked); }
+
+    function puCalcRequest(idx, payload, complete, paidRaw) {
+      var seq = ++puCalcSeq;
+      $.ajax({ url: URL_SELF, type: 'POST', dataType: 'json', data: { action: 'purchasecalc', csrf_token: CSRF, lines: JSON.stringify(payload), complete: complete ? 1 : 0, paidamount: paidRaw } })
+        .done(function (res) {
+          if (seq !== puCalcSeq) { return; }
+          var $rows = $('#puLinesBody tr.line-row');
+          if (res.success) {
+            puCalcOk = complete; puCalcMsg = '';
+            $.each(idx, function (j, r) { $rows.eq(r).find('.pl-costeach').val(moneyS(res.data.lines[j])); });
+            if (complete) { $('#puFootCost').text(moneyS(res.data.purchasecost)); $('#puFootPaid').text(moneyS(res.data.paid)); $('#puFootBalance').text(moneyS(res.data.balance)); }
+          } else { puCalcOk = false; puCalcMsg = res.message || ''; }
+          puSaveState();
+        })
+        .fail(function () { if (seq === puCalcSeq) { puCalcOk = false; puCalcMsg = 'Cost each could not be calculated. Please try again.'; puSaveState(); } });
+    }
+    function puRecalc() {
+      var paidRaw = $.trim($('#puPaid').val()) || '0', idx = [], payload = [], complete = true, sums = {};
+      $('#puLinesBody tr.line-row').each(function (i) {
+        var $tr = $(this), v = puVals($tr), p = PPROD[String(v.item)], added = puAddedOf(p, v.qty);
+        $tr.find('.pl-unit').text(p ? '1 ' + p.purchaseunit + ' = ' + p.unitratio + ' ' + p.salesunit : '');
+        if (p && added !== null) { sums[v.item] = (sums[v.item] || 0n) + added; }
+        $tr.data('added', added);
+        if (RE_QTY4.test(v.qty) && /[1-9]/.test(v.qty) && RE_PAID.test(v.cost)) { idx.push(i); payload.push({ quantity: v.qty, purchasecost: v.cost }); } else { complete = false; }
+      });
+      $('#puLinesBody tr.line-row').each(function () {
+        var $tr = $(this), v = puVals($tr), p = PPROD[String(v.item)], a = $tr.data('added');
+        $tr.find('.pl-help').text(p ? 'On hand: ' + fmtInt(p.quantity) + ' ' + p.salesunit + (a != null ? '. Adds ' + fmtInt(a) + ' ' + p.salesunit + '. After: ' + fmtInt(BigInt(p.quantity) + sums[v.item]) : '') : '');
+      });
+      var a = PACC[String($('#puAccount').val() || '')];
+      $('#puAccountHelp').text(a ? 'Available balance: ' + minorMoney(a.balance) : '');
+      var paidTyped = RE_PAID.test(paidRaw) && /[1-9]/.test(paidRaw);
+      $('#puAccountReq').prop('hidden', !paidTyped);
+      puBlocked = RE_PAID.test(paidRaw) && puBalanceMessage(toMinor(paidRaw, 2)) !== '';
+      if (puBlocked) { $('#puPaid').addClass('is-invalid').siblings('.invalid-feedback').first().text(puBalanceMessage(toMinor(paidRaw, 2))); }
+      else { $('#puPaid').removeClass('is-invalid'); }
+      puCalcOk = false; $('#puLinesBody .pl-costeach').val(''); clearTimeout(puCalcTimer); puCalcSeq++;
+      if (!payload.length) { $('#puFootCost, #puFootPaid, #puFootBalance').text('-'); puSaveState(); return; }
+      puSaveState();
+      puCalcTimer = setTimeout(function () { puCalcRequest(idx, payload, complete, paidRaw); }, 250);
+    }
+
+    $('#btnAddPurchaseLine').on('click', function () { $('#puLinesFb').prop('hidden', true); var $tr = puAddLine(0); if ($tr) { $tr.find('.pl-product').trigger('focus'); } });
+    $('#puLinesBody').on('change', '.pl-product', function () {
+      var $tr = $(this).closest('tr'), p = PPROD[String($(this).val() || '')];
+      $(this).removeClass('is-invalid');
+      if (p && !$tr.data('touched')) { $tr.find('.pl-price').val(p.unitprice); }
+      puRecalc();
+    });
+    $('#puLinesBody').on('input', '.pl-price', function () { $(this).closest('tr').data('touched', true); });
+    $('#puLinesBody').on('input change', '.pl-qty, .pl-cost, .pl-price, .pl-debit', function () { $(this).removeClass('is-invalid'); $('#puLinesFb').prop('hidden', true); puRecalc(); });
+    $('#puLinesBody').on('click', '.btn-pl-remove', function () { $(this).closest('tr').remove(); if (!$('#puLinesBody tr.line-row').length) { puAddLine(0); } puRecalc(); });
+    $('#puPaid').on('input', function () { $(this).removeClass('is-invalid'); puRecalc(); });
+    $('#puAccount').on('change', function () { $(this).removeClass('is-invalid'); puRecalc(); });
+    $('#puSupplier').on('change', function () { $(this).removeClass('is-invalid'); $('#puSupplierHelp').text($(this).val() === 'none' ? 'A purchase without a supplier must be paid in full.' : ''); });
+    $('#puDate, #puRef, #puNote, #puPayable').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#purchaseModal').on('shown.bs.modal', function () { $('#puSupplier').trigger('focus'); });
+
+    function puFill() {
+      var s = '<option value="">Select supplier</option><option value="none">None (no supplier)</option>';
+      $.each(PL.suppliers || [], function (i, r) { s += '<option value="' + Number(r.supplierid) + '">' + esc(r.name) + '</option>'; });
+      $('#puSupplier').html(s);
+      var a = '<option value="">Select account</option>';
+      $.each(PL.accounts || [], function (i, r) { a += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+      $('#puAccount').html(a);
+      puIndex(); jaTake(PL);
+      jaFill('#puPayable', 'payable', 'Select account', 0, JA.defaults.payable);
+    }
+    function showPurchaseModal(productId) {
+      $('#purchaseForm')[0].reset(); clr('#purchaseForm'); $('#puLinesBody').empty(); $('#puLinesFb').prop('hidden', true);
+      puFill(); puSaving = false; puCalcOk = false;
+      $('#puDate').val(ymd(new Date())); $('#puPaid').val('0'); $('#puSupplierHelp').text('');
+      puAddLine(productId);
+      $('#purchaseModal').modal('show');
+    }
+    function openPurchaseModal(productId) {
+      if (puOpening) { return; }
+      puOpening = true;
+      api({ action: 'purchaselookups' }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        PL = res.data; showPurchaseModal(productId);
+      }).always(function () { puOpening = false; });
+    }
+    $('#btnPurchase').on('click', function () { openPurchaseModal(0); });
+    $('#productsTable tbody').on('click', '.btn-buy', function () { openPurchaseModal(rowData(this).productid); });
+
+    function puValidate() {
+      clr('#purchaseForm'); $('#puLinesFb').prop('hidden', true);
+      var sup = String($('#puSupplier').val() || '');
+      if (!sup) { mk($('#puSupplier')); return false; }
+      if (!realDate($.trim($('#puDate').val()))) { mk($('#puDate')); return false; }
+      var $rows = $('#puLinesBody tr.line-row');
+      if (!$rows.length) { $('#puLinesFb').text('Add at least one line.').prop('hidden', false); return false; }
+      var total = 0n, ok = true, sums = {};
+      $rows.each(function () {
+        var $tr = $(this), v = puVals($tr), p = PPROD[String(v.item)], bad = function (cls, msg) { $tr.find(cls).addClass('is-invalid').trigger('focus'); $('#puLinesFb').text(msg).prop('hidden', false); ok = false; return false; };
+        if (!p) { return bad('.pl-product', 'Select a product on every line.'); }
+        if (!v.debit) { return bad('.pl-debit', 'Select the inventory (debit) account on every line.'); }
+        if (!RE_QTY4.test(v.qty) || !/[1-9]/.test(v.qty)) { return bad('.pl-qty', 'Quantity must be greater than 0, with up to 4 decimals.'); }
+        var added = puAddedOf(p, v.qty);
+        if (added < 1n) { return bad('.pl-qty', 'The quantity is too small: it adds less than 1 sales unit.'); }
+        sums[v.item] = (sums[v.item] || 0n) + added;
+        if (BigInt(p.quantity) + sums[v.item] > BigInt(CFG.maxStock)) { return bad('.pl-qty', 'Cannot purchase: ' + p.name + ' stock would exceed ' + fmtInt(CFG.maxStock) + '.'); }
+        if (!RE_PAID.test(v.cost)) { return bad('.pl-cost', 'Purchase cost must be 0 or more, with up to 2 decimals.'); }
+        if (!RE_PRICE.test(v.price)) { return bad('.pl-price', 'Unit price must be 0 or more, with up to 2 decimals.'); }
+        total += toMinor(v.cost, 2);
+      });
+      if (!ok) { return false; }
+      if (total > MAX_TOTAL) { $('#puLinesFb').text('The purchase total is too large.').prop('hidden', false); return false; }
+      if (!puCalcOk) { $('#puLinesFb').text(puCalcMsg || 'Cost Each is still being calculated. Please wait.').prop('hidden', false); return false; }
+      var paidRaw = $.trim($('#puPaid').val()) || '0';
+      if (!RE_PAID.test(paidRaw)) { mk($('#puPaid')); return false; }
+      var paid = toMinor(paidRaw, 2);
+      if (paid > total) { mk($('#puPaid'), 'Paid amount cannot be more than the purchase cost.'); return false; }
+      if (sup === 'none' && paid !== total) { mk($('#puPaid'), 'A purchase without a supplier must be paid in full.'); return false; }
+      if (paid < total && !$('#puPayable').val()) { mk($('#puPayable')); return false; }
+      if (paid > 0n && !$('#puAccount').val()) { mk($('#puAccount')); return false; }
+      var bm = puBalanceMessage(paid);
+      if (bm) { mk($('#puPaid'), bm); return false; }
+      return true;
+    }
+
+    $('#purchaseForm').on('submit', function (e) {
+      e.preventDefault();
+      if (puSaving || !puValidate()) { return; }
+      var lines = [];
+      $('#puLinesBody tr.line-row').each(function () { var v = puVals($(this)); lines.push({ productid: v.item, quantity: v.qty, purchasecost: v.cost, priceeach: v.price, debitaccountid: v.debit }); });
+      puSaving = true; $('#btnSavePurchase').prop('disabled', true);
+      api({ action: 'purchasesave', supplierid: $('#puSupplier').val(), purchasedate: $.trim($('#puDate').val()), reference: $.trim($('#puRef').val()),
+            paidamount: $.trim($('#puPaid').val()) || '0', paidfromaccountid: $('#puAccount').val() || 0, payableaccountid: $('#puPayable').val() || 0,
+            note: $.trim($('#puNote').val()), lines: JSON.stringify(lines) }).done(function (res) {
+        if (res.success) { toastr.success(res.message); $('#purchaseModal').modal('hide'); table.ajax.reload(null, false); return; }
+        srvErr(PU_MAP, '#puLinesBody', '#puLinesFb', res.field, res.message);
+        toastr.error(res.message);
+      }).always(function () { puSaving = false; puRecalc(); });
+    });
+</script>
+<!-- Old page JavaScript below is inert (type="text/plain"). Delete it when you want. -->
+<script type="text/plain" nonce="<?= $n ?>">
 <script nonce="<?= $n ?>">
     /* ---------- Formatting helpers ---------- */
     var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -2837,5 +6950,861 @@ $n         = dt_n();
       });
     });
 </script>
+<!-- ===================== Page JavaScript v2, part B: sale, sales list, invoice, return, refund, delete ===================== -->
+<script nonce="<?= $n ?>">
+    var WALKIN = <?= json_encode(BF_WALKIN_NAME, $jsonFlags) ?>;
+
+    /* ================================================================
+     * Add New Sale: many product lines, journal accounts (BigInt, no floats)
+     * ============================================================== */
+    var SL = { customers: [], products: [], accounts: [] }, SPROD = {};
+    var saSaving = false, saOpening = false, saSeq = 0, saBlocked = false;
+    var SA_MAP = { customerid: '#saCustomer', walkinname: '#saWalkinName', saledate: '#saDate', reference: '#saRef', revenueaccountid: '#saRevenue', receivableaccountid: '#saReceivable',
+                   cogsaccountid: '#saCogs', paidamount: '#saPaid', receivedinaccountid: '#saAccount', note: '#saNote' };
+
+    function saProdOptions() {
+      var h = '<option value="">Select product</option>';
+      $.each(SL.products || [], function (i, r) { h += '<option value="' + Number(r.productid) + '">' + esc(r.name) + '</option>'; });
+      return h;
+    }
+    function saLineHtml(seq) {
+      return '<tr class="line-row" data-seq="' + seq + '">' +
+        '<td><select class="form-control f-product sl-product" aria-label="Product"></select><div class="helper-line sl-help" aria-live="polite"></div>' +
+          '<select class="form-control f-inventory sl-inv mt-1" aria-label="Inventory account (credit)"></select></td>' +
+        '<td><input type="number" class="form-control f-quantity sl-qty" min="1" max="9999999" step="1" inputmode="numeric" aria-label="Quantity in sales units"></td>' +
+        '<td><input type="number" class="form-control f-priceeach sl-price" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0" aria-label="Unit price"></td>' +
+        '<td class="num-cell"><output class="sl-total">$0.00</output></td>' +
+        '<td class="text-center"><button type="button" class="btn btn-danger act-btn btn-sl-remove" title="Remove line"><i class="fas fa-times" aria-hidden="true"></i></button></td></tr>';
+    }
+    function saVals($tr) { return { item: $tr.find('.sl-product').val() || '', inv: $tr.find('.sl-inv').val() || '', qty: $.trim($tr.find('.sl-qty').val()), price: $.trim($tr.find('.sl-price').val()) }; }
+    function saQtyOk(v) { return RE_INT.test(v.qty) && /[1-9]/.test(v.qty); }
+    function saLineTotal(v) { return (saQtyOk(v) && RE_PRICE.test(v.price)) ? BigInt(v.qty) * toMinor(v.price, 2) : null; }
+
+    function saRecalc() {
+      var total = 0n, cost = 0n, taken = {};
+      saBlocked = false;
+      $('#saLinesBody tr.line-row').each(function () {
+        var $tr = $(this), v = saVals($tr), p = SPROD[String(v.item)], t = saLineTotal(v);
+        $tr.find('.sl-total').text(t === null ? '$0.00' : minorMoney(t));
+        if (t !== null) { total += t; }
+        if (p) {
+          $tr.find('.sl-help').text('Available: ' + fmtInt(p.quantity) + ' ' + p.salesunit);
+          if (saQtyOk(v)) {
+            var left = BigInt(p.quantity) - (taken[v.item] || 0n);
+            if (BigInt(v.qty) > left) { saBlocked = true; $tr.find('.sl-qty').addClass('is-invalid'); $tr.find('.sl-help').text('Only ' + fmtInt(left < 0n ? 0n : left) + ' of ' + p.name + ' available.'); }
+            taken[v.item] = (taken[v.item] || 0n) + BigInt(v.qty);
+            cost += BigInt(v.qty) * toMinor(p.unitcost, 2);
+          }
+        } else { $tr.find('.sl-help').text(''); }
+      });
+      var paidRaw = $.trim($('#saPaid').val()) || '0', paid = RE_PAID.test(paidRaw) ? toMinor(paidRaw, 2) : 0n, bal = total - paid;
+      $('#saFootTotal').text(minorMoney(total)); $('#saFootPaid').text(minorMoney(paid)); $('#saFootBalance').text(minorMoney(bal < 0n ? 0n : bal));
+      $('#saAccountReq').prop('hidden', paid <= 0n);
+      $('#btnSaveSale').prop('disabled', saBlocked || saSaving);
+      return { total: total, cost: cost, paid: paid };
+    }
+
+    function saAddLine(pid) {
+      if ($('#saLinesBody tr.line-row').length >= CFG.maxLines) { toastr.warning('A sale can have at most ' + CFG.maxLines + ' lines.'); return null; }
+      var $tr = $(saLineHtml(++saSeq)).appendTo('#saLinesBody');
+      $tr.find('.sl-product').html(saProdOptions());
+      $tr.find('.sl-inv').html(jaOpts('inventory', 'Select inventory account'));
+      jaSet($tr.find('.sl-inv'), 0, JA.defaults.inventory);
+      if (pid && SPROD[String(pid)]) { $tr.find('.sl-product').val(String(pid)); $tr.find('.sl-price').val(SPROD[String(pid)].unitprice); }
+      saRecalc();
+      return $tr;
+    }
+    $('#btnAddSaleLine').on('click', function () { $('#saLinesFb').prop('hidden', true); var $tr = saAddLine(0); if ($tr) { $tr.find('.sl-product').trigger('focus'); } });
+    $('#saLinesBody').on('change', '.sl-product', function () {
+      var $tr = $(this).closest('tr'), p = SPROD[String($(this).val() || '')];
+      $(this).removeClass('is-invalid'); $tr.find('.sl-qty').removeClass('is-invalid');
+      if (p && !$tr.data('touched')) { $tr.find('.sl-price').val(p.unitprice); }
+      saRecalc();
+    });
+    $('#saLinesBody').on('input', '.sl-price', function () { $(this).closest('tr').data('touched', true); });
+    $('#saLinesBody').on('input change', '.sl-qty, .sl-price, .sl-inv', function () { $(this).removeClass('is-invalid'); $('#saLinesFb').prop('hidden', true); saRecalc(); });
+    $('#saLinesBody').on('click', '.btn-sl-remove', function () { $(this).closest('tr').remove(); if (!$('#saLinesBody tr.line-row').length) { saAddLine(0); } saRecalc(); });
+    $('#saPaid').on('input', function () { $(this).removeClass('is-invalid'); saRecalc(); });
+    $('#saCustomer').on('change', function () { $(this).removeClass('is-invalid'); var w = $(this).val() === 'walkin'; $('#saWalkinWrap').prop('hidden', !w); if (!w) { $('#saWalkinName').val(''); } });
+    $('#saDate, #saRef, #saNote, #saWalkinName, #saRevenue, #saReceivable, #saCogs, #saAccount').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#saleModal').on('shown.bs.modal', function () { $('#saCustomer').trigger('focus'); });
+
+    function showSaleModal(productId) {
+      $('#saleForm')[0].reset(); clr('#saleForm'); $('#saLinesBody').empty(); $('#saLinesFb').prop('hidden', true);
+      var c = '<option value="">Select customer</option><option value="walkin">Walk-in</option>';
+      $.each(SL.customers || [], function (i, r) { c += '<option value="' + Number(r.customerid) + '">' + esc(r.name) + '</option>'; });
+      $('#saCustomer').html(c); $('#saWalkinWrap').prop('hidden', true);
+      var a = '<option value="">Select account</option>';
+      $.each(SL.accounts || [], function (i, r) { a += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+      $('#saAccount').html(a);
+      SPROD = {}; $.each(SL.products || [], function (i, r) { SPROD[String(r.productid)] = r; });
+      jaTake(SL);
+      jaFill('#saRevenue', 'revenue', 'Select account', 0, JA.defaults.revenue);
+      jaFill('#saReceivable', 'receivable', 'Select account', 0, JA.defaults.receivable);
+      jaFill('#saCogs', 'cogs', 'Select account', 0, JA.defaults.cogs);
+      saSaving = false; $('#saDate').val(ymd(new Date())); $('#saPaid').val('0');
+      saAddLine(productId);
+      $('#saleModal').modal('show');
+    }
+    function openSaleModal(productId) {
+      if (saOpening) { return; }
+      saOpening = true;
+      api({ action: 'salelookups' }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        SL = res.data; showSaleModal(productId);
+      }).always(function () { saOpening = false; });
+    }
+    $('#btnSale').on('click', function () { openSaleModal(0); });
+    $('#productsTable tbody').on('click', '.btn-sell', function () { openSaleModal(rowData(this).productid); });
+
+    function saValidate() {
+      clr('#saleForm'); $('#saLinesFb').prop('hidden', true);
+      if (!$('#saCustomer').val()) { mk($('#saCustomer')); return false; }
+      if (!realDate($.trim($('#saDate').val()))) { mk($('#saDate')); return false; }
+      var $rows = $('#saLinesBody tr.line-row'), ok = true;
+      if (!$rows.length) { $('#saLinesFb').text('Add at least one line.').prop('hidden', false); return false; }
+      var taken = {};
+      $rows.each(function () {
+        var $tr = $(this), v = saVals($tr), p = SPROD[String(v.item)], bad = function (cls, msg) { $tr.find(cls).addClass('is-invalid').trigger('focus'); $('#saLinesFb').text(msg).prop('hidden', false); ok = false; return false; };
+        if (!p) { return bad('.sl-product', 'Select a product on every line.'); }
+        if (!saQtyOk(v)) { return bad('.sl-qty', 'Quantity must be a whole number greater than 0.'); }
+        taken[v.item] = (taken[v.item] || 0n) + BigInt(v.qty);
+        if (taken[v.item] > BigInt(p.quantity)) { return bad('.sl-qty', 'Only ' + fmtInt(p.quantity) + ' of ' + p.name + ' available.'); }
+        if (!RE_PRICE.test(v.price)) { return bad('.sl-price', 'Unit price must be 0 or more, with up to 2 decimals.'); }
+        if (BigInt(v.qty) * toMinor(p.unitcost, 2) > 0n && !v.inv) { return bad('.sl-inv', 'Select the inventory (credit) account on this line.'); }
+      });
+      if (!ok) { return false; }
+      var t = saRecalc();
+      if (t.total > MAX_TOTAL) { $('#saLinesFb').text('The sale total is too large.').prop('hidden', false); return false; }
+      if (t.total > 0n && !$('#saRevenue').val()) { mk($('#saRevenue')); return false; }
+      if (t.paid > t.total) { mk($('#saPaid'), 'Paid amount cannot be more than the total.'); return false; }
+      if ($('#saCustomer').val() === 'walkin' && t.paid !== t.total) { mk($('#saPaid'), 'A walk-in sale must be paid in full.'); return false; }
+      if (t.paid < t.total && !$('#saReceivable').val()) { mk($('#saReceivable')); return false; }
+      if (t.cost > 0n && !$('#saCogs').val()) { mk($('#saCogs')); return false; }
+      if (t.paid > 0n && !$('#saAccount').val()) { mk($('#saAccount')); return false; }
+      return true;
+    }
+
+    $('#saleForm').on('submit', function (e) {
+      e.preventDefault();
+      if (saSaving || !saValidate()) { return; }
+      var lines = [], invs = [];
+      $('#saLinesBody tr.line-row').each(function () { var v = saVals($(this)); lines.push({ productid: v.item, quantity: v.qty, priceeach: v.price }); invs.push(Number(v.inv || 0)); });
+      saSaving = true; $('#btnSaveSale').prop('disabled', true);
+      var ok = false;
+      api({ action: 'salesave', customerid: $('#saCustomer').val(), walkinname: $('#saCustomer').val() === 'walkin' ? $.trim($('#saWalkinName').val()) : '',
+            saledate: $.trim($('#saDate').val()), reference: $.trim($('#saRef').val()), paidamount: $.trim($('#saPaid').val()) || '0',
+            receivedinaccountid: $('#saAccount').val() || 0, revenueaccountid: $('#saRevenue').val() || 0, receivableaccountid: $('#saReceivable').val() || 0,
+            cogsaccountid: $('#saCogs').val() || 0, note: $.trim($('#saNote').val()), lines: JSON.stringify(lines), inventoryaccounts: JSON.stringify(invs) }).done(function (res) {
+        if (res.success) { ok = true; toastr.success(res.message); table.ajax.reload(null, false); if (salesDT) { salesDT.ajax.reload(null, false); } openInvoice(res.invoiceid); return; }
+        srvErr(SA_MAP, '#saLinesBody', '#saLinesFb', res.field, res.message);
+        toastr.error(res.message);
+      }).always(function () { if (!ok) { saSaving = false; saRecalc(); } });
+    });
+
+    /* ---------- Sales list ---------- */
+    var salesDT = null;
+    function moneyCol(key) { return { data: key, className: 'text-right text-nowrap', render: function (d, t) { return (t === 'sort' || t === 'type') ? Number(d) : moneyS(d); } }; }
+    function salesActions(r) {
+      var n = Number(r.invoiceid), noRet = Number(r.returnable) <= 0, noRef = toMinorSigned(r.refundable) <= 0n;
+      return '<button type="button" class="btn btn-info act-btn btn-sv-view" data-id="' + n + '" title="View / print invoice" aria-label="View invoice #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-primary act-btn btn-sv-return" data-id="' + n + '"' + (noRet ? ' disabled' : '') + ' title="Make return" aria-label="Make return for invoice #' + n + '"><i class="fas fa-undo" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-success act-btn btn-sv-refund" data-id="' + n + '"' + (noRef ? ' disabled' : '') + ' title="Make refund" aria-label="Make refund for invoice #' + n + '"><i class="fas fa-hand-holding-usd" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-sv-del" data-id="' + n + '" title="Delete invoice" aria-label="Delete invoice #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initSalesTable() {
+      salesDT = $('#salesTable').DataTable({
+        ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'saleslist'; d.csrf_token = CSRF; }, cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The sales list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); } },
+        columns: [
+          { data: 'invoiceid' }, { data: 'invoicedate', className: 'text-nowrap' },
+          { data: 'customername', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          { data: 'reference', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          moneyCol('total'), moneyCol('returned'), moneyCol('refunded'), moneyCol('paid'),
+          { data: 'balance', className: 'text-right text-nowrap', render: function (d, t, r) {
+              var credit = toMinorSigned(r.credit) > 0n, text = credit ? 'Credit ' + moneyS(r.credit) : moneyS(d);
+              if (t === 'sort' || t === 'type') { return credit ? -Number(r.credit) : Number(d); }
+              if (t !== 'display') { return text + ' (' + r.status + ')'; }
+              return '<span class="badge ' + (r.status === 'Paid' ? 'st-active' : (r.status === 'Partial' ? 'st-soon' : 'st-expired')) + '">' + esc(r.status) + '</span> ' + esc(text);
+          } },
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, t, r) { return salesActions(r); } }
+        ],
+        order: [[0, 'desc']], pageLength: 10, lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-find'f>><'table-scroll'tr><'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        language: { search: 'Search:', searchPlaceholder: 'Search sales...', emptyTable: 'No sales found' }
+      });
+    }
+    $('#btnSales').on('click', function () { $('#salesModal').modal('show'); });
+    $('#salesModal').on('shown.bs.modal', function () { if (!salesDT) { initSalesTable(); return; } salesDT.ajax.reload(null, false); salesDT.columns.adjust(); });
+    $('#salesTable tbody').on('click', '.btn-sv-view', function () { openInvoice(Number($(this).attr('data-id'))); });
+    $('#salesTable tbody').on('click', '.btn-sv-return', function () { openReturn(Number($(this).attr('data-id'))); });
+    $('#salesTable tbody').on('click', '.btn-sv-refund', function () { openRefund(Number($(this).attr('data-id'))); });
+    $('#salesTable tbody').on('click', '.btn-sv-del', function () { var d = salesDT.row($(this).closest('tr')).data(); askInvoiceDelete(Number(d.invoiceid), d.customername); });
+
+    function afterChange() { table.ajax.reload(null, false); if (salesDT) { salesDT.ajax.reload(null, false); } }
+
+    /* ---------- Invoice ---------- */
+    var INV = { id: 0, data: null }, invLoading = false;
+    function openInvoice(id) {
+      if (invLoading) { return; }
+      invLoading = true;
+      api({ action: 'saleget', invoiceid: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var data = res.data, inv = data.invoice;
+        INV = { id: inv.invoiceid, data: data };
+        $('#invoiceModalTitle').text('Invoice #' + inv.invoiceid);
+        $('#invFarm').text(CFG.farm);
+        if (CFG.logo) { $('#invLogo').attr('src', CFG.logo).prop('hidden', false); }
+        $('#invNo').text(inv.invoiceid); $('#invDate').text(inv.invoicedate); $('#invCustomer').text(inv.customername);
+        $('#invRef').text(inv.reference || '-'); $('#invContact').text(inv.primarycontact || '-'); $('#invAddress').text(inv.address || '-'); $('#invNote').text(inv.note || '-');
+        var h = '';
+        $.each(data.lines, function (i, l) { h += '<tr><td>' + (i + 1) + '</td><td>' + esc(l.name) + '</td><td class="text-right">' + fmtInt(l.quantity) + ' ' + esc(l.unit) + '</td><td class="text-right">' + esc(moneyS(l.priceeach)) + '</td><td class="text-right">' + esc(moneyS(l.linetotal)) + '</td></tr>'; });
+        $('#invLines').html(h);
+        var credit = toMinorSigned(inv.credit) > 0n;
+        $('#invTotal').text(moneyS(inv.total)); $('#invReturned').text(moneyS(inv.returned)); $('#invNet').text(moneyS(inv.net));
+        $('#invPaid').text(moneyS(inv.paid)); $('#invRefunded').text(moneyS(inv.refunded));
+        $('#invBalLabel').text(credit ? 'Credit' : 'Balance due'); $('#invBalance').text(moneyS(credit ? inv.credit : inv.balance));
+        $('#invStatus').text(inv.status).removeClass('st-active st-soon st-expired').addClass(inv.status === 'Paid' ? 'st-active' : (inv.status === 'Partial' ? 'st-soon' : 'st-expired'));
+        var hs = '';
+        $.each(data.returns, function (i, r) { hs += '<li><strong>Return #' + Number(r.returnid) + '</strong> on ' + esc(r.returndate) + ' (value ' + esc(moneyS(r.totalamount)) + ')' + (r.note ? ' - ' + esc(r.note) : '') + '</li>'; });
+        $.each(data.refunds, function (i, r) { hs += '<li><strong>Refund #' + Number(r.refundid) + '</strong> on ' + esc(r.refunddate) + ': ' + esc(moneyS(r.amount)) + (r.account ? ' from ' + esc(r.account) : '') + (r.note ? ' - ' + esc(r.note) : '') + '</li>'; });
+        $('#invHistory').html(hs || '<li>No returns or refunds.</li>');
+        $('#btnInvReturn').prop('disabled', Number(inv.returnable) <= 0);
+        $('#btnInvRefund').prop('disabled', toMinorSigned(inv.refundable) <= 0n);
+        showOnly('#invoiceModal');
+      }).always(function () { invLoading = false; });
+    }
+    $('#btnInvPrint').on('click', function () {
+      var done = function () { $('body').removeClass('invoice-open'); window.removeEventListener('afterprint', done); };
+      window.addEventListener('afterprint', done); $('body').addClass('invoice-open'); window.print();
+    });
+    $('#invoiceModal').on('hidden.bs.modal', function () { $('body').removeClass('invoice-open'); });
+    $('#btnInvReturn').on('click', function () { openReturn(INV.id); });
+    $('#btnInvRefund').on('click', function () { openRefund(INV.id); });
+    $('#btnInvDelete').on('click', function () { askInvoiceDelete(INV.id, INV.data ? INV.data.invoice.customername : ''); });
+
+    /* ---------- Make Return ---------- */
+    var RINV = null, reSaving = false, reOpening = false, RE_MAP = { returndate: '#reDate', note: '#reNote' };
+    function reRecalc() {
+      var total = 0n;
+      $('#reLinesBody tr.line-row').each(function () {
+        var $tr = $(this), q = $.trim($tr.find('.re-qty').val()), t = RE_INT.test(q) ? BigInt(q) * toMinor($tr.attr('data-price'), 2) : 0n;
+        $tr.find('.re-total').text(minorMoney(t)); total += t;
+      });
+      $('#reFootReturn').text(minorMoney(total)); $('#reFootNet').text(minorMoney(toMinorSigned(RINV.net) - total));
+    }
+    $('#reLinesBody').on('input', '.re-qty', function () { $(this).removeClass('is-invalid'); $('#reLinesFb').prop('hidden', true); reRecalc(); });
+    $('#reDate, #reNote').on('input change', function () { $(this).removeClass('is-invalid'); });
+    function openReturn(invoiceId) {
+      if (reOpening) { return; }
+      reOpening = true;
+      api({ action: 'saleget', invoiceid: invoiceId }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var d = res.data;
+        if (Number(d.invoice.returnable) <= 0) { toastr.warning('Nothing can be returned: every unit of this invoice was already returned.'); return; }
+        RINV = d.invoice; reSaving = false;
+        $('#returnForm')[0].reset(); clr('#returnForm'); $('#reLinesFb').prop('hidden', true);
+        $('#reInfo').text('Invoice #' + RINV.invoiceid + ' of ' + RINV.customername + ' (' + RINV.invoicedate + '). Net total ' + moneyS(RINV.net) + '.');
+        var today = ymd(new Date());
+        $('#reDate').attr('min', RINV.invoicedate).val(today < RINV.invoicedate ? RINV.invoicedate : today);
+        var h = '';
+        $.each(d.lines, function (i, l) {
+          h += '<tr class="line-row" data-itemid="' + Number(l.invoiceitemid) + '" data-price="' + esc(l.priceeach) + '" data-max="' + Number(l.returnable) + '"><td>' + esc(l.name) + '</td>' +
+            '<td class="num-cell">' + fmtInt(l.quantity) + '</td><td class="num-cell">' + fmtInt(l.returnedqty) + '</td><td class="num-cell">' + fmtInt(l.returnable) + '</td>' +
+            '<td><input type="number" class="form-control re-qty" min="0" max="' + Number(l.returnable) + '" step="1" inputmode="numeric" value="0"' + (Number(l.returnable) <= 0 ? ' disabled' : '') + ' aria-label="Return quantity"></td>' +
+            '<td class="num-cell">' + esc(moneyS(l.priceeach)) + '</td><td class="num-cell"><output class="re-total">$0.00</output></td></tr>';
+        });
+        $('#reLinesBody').html(h); $('#btnSaveReturn').prop('disabled', false); reRecalc();
+        showOnly('#returnModal');
+      }).always(function () { reOpening = false; });
+    }
+    $('#returnModal').on('shown.bs.modal', function () { $('#reLinesBody .re-qty:enabled').first().trigger('focus'); });
+    $('#returnForm').on('submit', function (e) {
+      e.preventDefault();
+      if (reSaving) { return; }
+      clr('#returnForm'); $('#reLinesFb').prop('hidden', true);
+      var date = $.trim($('#reDate').val());
+      if (!realDate(date) || date < RINV.invoicedate) { mk($('#reDate')); return; }
+      var lines = [], any = false, ok = true;
+      $('#reLinesBody tr.line-row').each(function () {
+        var $tr = $(this), q = $.trim($tr.find('.re-qty').val()), max = Number($tr.attr('data-max'));
+        if (!RE_INT.test(q) || Number(q) > max) { $tr.find('.re-qty').addClass('is-invalid').trigger('focus'); $('#reLinesFb').text('Quantity must be a whole number from 0 to ' + max + '.').prop('hidden', false); ok = false; return false; }
+        if (Number(q) > 0) { any = true; }
+        lines.push({ invoiceitemid: $tr.attr('data-itemid'), quantity: q });
+      });
+      if (!ok) { return; }
+      if (!any) { $('#reLinesFb').text('Enter a quantity to return on at least one line.').prop('hidden', false); return; }
+      var done = false;
+      reSaving = true; $('#btnSaveReturn').prop('disabled', true);
+      api({ action: 'returnsave', invoiceid: RINV.invoiceid, returndate: date, note: $.trim($('#reNote').val()), lines: JSON.stringify(lines) }).done(function (res) {
+        if (res.success) { done = true; toastr.success(res.message); afterChange(); openInvoice(RINV.invoiceid); return; }
+        srvErr(RE_MAP, '#reLinesBody', '#reLinesFb', res.field, res.message);
+        toastr.error(res.message);
+      }).always(function () { if (!done) { reSaving = false; $('#btnSaveReturn').prop('disabled', false); } });
+    });
+
+    /* ---------- Make Refund ---------- */
+    var RFD = { invoice: null, returns: [], accounts: [] }, RFACC = {}, rfSaving = false, rfOpening = false, RF_MAP = { refunddate: '#rfDate', returnid: '#rfReturn', amount: '#rfAmount', accountid: '#rfAccount', note: '#rfNote' };
+    function rfMessage(amount) {
+      if (amount <= 0n) { return ''; }
+      var refundable = toMinorSigned(RFD.invoice.refundable);
+      if (amount > refundable) { return 'Refund cannot be more than ' + minorMoney(refundable) + ' (paid minus refunds already made).'; }
+      var a = RFACC[String($('#rfAccount').val() || '')];
+      if (a && amount > a.balance) { return 'Insufficient balance in ' + a.label + ': available ' + minorMoney(a.balance) + ', required ' + minorMoney(amount) + '.'; }
+      return '';
+    }
+    function rfRecalc() {
+      var raw = $.trim($('#rfAmount').val()), amount = RE_PAID.test(raw) ? toMinor(raw, 2) : 0n, refundable = toMinorSigned(RFD.invoice.refundable);
+      $('#rfAmountHelp').text('Left to refund: ' + minorMoney(refundable) + ' (paid minus refunds already made).');
+      var a = RFACC[String($('#rfAccount').val() || '')];
+      $('#rfAccountHelp').text(a ? 'Available balance: ' + minorMoney(a.balance) : '');
+      var msg = rfMessage(amount);
+      if (msg) { $('#rfAmount').addClass('is-invalid').siblings('.invalid-feedback').first().text(msg); } else { $('#rfAmount').removeClass('is-invalid'); }
+      $('#btnSaveRefund').prop('disabled', msg !== '' || rfSaving);
+    }
+    $('#rfDate, #rfNote, #rfReturn').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#rfAmount').on('input', rfRecalc);
+    $('#rfAccount').on('change', function () { $(this).removeClass('is-invalid'); rfRecalc(); });
+    $('#refundModal').on('shown.bs.modal', function () { $('#rfAmount').trigger('focus'); });
+    function openRefund(invoiceId) {
+      if (rfOpening) { return; }
+      rfOpening = true;
+      api({ action: 'refundlookups', invoiceid: invoiceId }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        RFD = res.data;
+        if (toMinorSigned(RFD.invoice.refundable) <= 0n) { toastr.warning('Nothing can be refunded on this invoice.'); return; }
+        rfSaving = false; RFACC = {};
+        $.each(RFD.accounts, function (i, r) { RFACC[String(r.accountid)] = { balance: toMinorSigned(r.balance), label: r.code + ' ' + r.accountname }; });
+        $('#refundForm')[0].reset(); clr('#refundForm');
+        $('#rfInfo').text('Invoice #' + RFD.invoice.invoiceid + ' of ' + RFD.invoice.customername + ' (' + RFD.invoice.invoicedate + '). Paid ' + moneyS(RFD.invoice.paid) + ', refunded ' + moneyS(RFD.invoice.refunded) + '.');
+        var today = ymd(new Date());
+        $('#rfDate').attr('min', RFD.invoice.invoicedate).val(today < RFD.invoice.invoicedate ? RFD.invoice.invoicedate : today);
+        var r = '<option value="0">No return</option>';
+        $.each(RFD.returns, function (i, x) { r += '<option value="' + Number(x.returnid) + '">' + esc('Return #' + x.returnid + ' (' + x.returndate + ', ' + moneyS(x.totalamount) + ')') + '</option>'; });
+        $('#rfReturn').html(r);
+        var a = '<option value="">Select account</option>';
+        $.each(RFD.accounts, function (i, x) { a += '<option value="' + Number(x.accountid) + '">' + esc(x.code + ' ' + x.accountname) + '</option>'; });
+        $('#rfAccount').html(a);
+        rfRecalc(); showOnly('#refundModal');
+      }).always(function () { rfOpening = false; });
+    }
+    $('#refundForm').on('submit', function (e) {
+      e.preventDefault();
+      if (rfSaving) { return; }
+      clr('#refundForm');
+      var date = $.trim($('#rfDate').val());
+      if (!realDate(date) || date < RFD.invoice.invoicedate) { mk($('#rfDate')); return; }
+      var raw = $.trim($('#rfAmount').val());
+      if (!RE_PAID.test(raw) || toMinor(raw, 2) <= 0n) { mk($('#rfAmount')); return; }
+      if (!$('#rfAccount').val()) { mk($('#rfAccount')); return; }
+      var msg = rfMessage(toMinor(raw, 2));
+      if (msg) { mk($('#rfAmount'), msg); return; }
+      var done = false;
+      rfSaving = true; $('#btnSaveRefund').prop('disabled', true);
+      api({ action: 'refundsave', invoiceid: RFD.invoice.invoiceid, refunddate: date, returnid: $('#rfReturn').val() || 0, amount: raw, accountid: $('#rfAccount').val() || 0, note: $.trim($('#rfNote').val()) }).done(function (res) {
+        if (res.success) { done = true; toastr.success(res.message); afterChange(); openInvoice(RFD.invoice.invoiceid); return; }
+        srvErr(RF_MAP, '', '', res.field, res.message);
+        toastr.error(res.message);
+      }).always(function () { if (!done) { rfSaving = false; rfRecalc(); } });
+    });
+
+    /* ---------- Delete invoice ---------- */
+    var delInv = { id: 0, busy: false };
+    function askInvoiceDelete(id, name) { delInv = { id: id, busy: false }; $('#idInvNo').text('#' + id); $('#idInvCustomer').text(name || ''); showOnly('#invDeleteModal'); }
+    $('#btnConfirmInvDelete').on('click', function () {
+      if (delInv.busy || !delInv.id) { return; }
+      delInv.busy = true;
+      var $btn = $(this).prop('disabled', true);
+      api({ action: 'invoicedelete', invoiceid: delInv.id }).done(function (res) {
+        if (res.success) { toastr.success(res.message); afterChange(); } else if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); }
+        $('#invDeleteModal').modal('hide');
+      }).fail(function () { $('#invDeleteModal').modal('hide'); }).always(function () { delInv.busy = false; $btn.prop('disabled', false); });
+    });
+</script>
+<!-- ===================== Part C: Quotations, Purchases list, Sale edit, Quick add ===================== -->
+<script nonce="<?= $n ?>">
+    /* ---------- Shared ---------- */
+    var purchasesDT = null, quotationsDT = null;
+    function stCls(s) { return s === 'Paid' ? 'st-active' : (s === 'Partial' ? 'st-soon' : 'st-expired'); }
+    function quStCls(s) { return s === 'Accepted' ? 'st-active' : (s === 'Sent' ? 'st-sent' : (s === 'Rejected' ? 'st-expired' : (s === 'Expired' ? 'st-soon' : 'st-inactive'))); }
+    function byNm(a, b) { var x = String(a.name).toLowerCase(), y = String(b.name).toLowerCase(); return x < y ? -1 : (x > y ? 1 : 0); }
+    function brand(px) {
+      $('#' + px + 'Farm').text(CFG.farm);
+      if (CFG.logo) { $('#' + px + 'Logo').attr('src', CFG.logo).prop('hidden', false); } else { $('#' + px + 'Logo').prop('hidden', true); }
+    }
+    function printDoc(cls) {
+      var done = function () { $('body').removeClass(cls); window.removeEventListener('afterprint', done); };
+      window.addEventListener('afterprint', done); $('body').addClass(cls); window.print();
+    }
+    // Replaces the old afterChange: also reloads the new lists
+    function afterChange() {
+      table.ajax.reload(null, false);
+      if (salesDT) { salesDT.ajax.reload(null, false); }
+      if (purchasesDT) { purchasesDT.ajax.reload(null, false); }
+      if (quotationsDT) { quotationsDT.ajax.reload(null, false); }
+    }
+    // Enter inside a quick panel saves the panel, never the form behind it
+    $(document).on('keydown', '.quick-panel input', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); $(this).closest('.quick-panel').find('.btn-quick-save').trigger('click'); }
+    });
+
+    /* ---------- Generic delete confirmation (purchase or quotation) ---------- */
+    var dd = { kind: '', id: 0, back: '', busy: false };
+    function askDocDelete(kind, id, label, back) {
+      dd = { kind: kind, id: id, back: back || '', busy: false };
+      $('#ddText').text('Delete ' + label + '? This cannot be undone.');
+      $('#ddHelp').text(kind === 'purchase' ? 'The stock it added comes out of stock. Its automatic payment and journal entry are removed.' : 'A quotation never changes stock.');
+      showOnly('#docDeleteModal');
+    }
+    $('#docDeleteModal').on('hidden.bs.modal', function () { var b = dd.back; dd.back = ''; if (b) { $(b).modal('show'); } });
+    $('#btnConfirmDocDelete').on('click', function () {
+      if (dd.busy || !dd.id) { return; }
+      dd.busy = true;
+      var $b = $(this).prop('disabled', true);
+      var req = dd.kind === 'purchase' ? { action: 'purchasedelete', purchaseid: dd.id } : { action: 'quotationdelete', quotationid: dd.id };
+      api(req).done(function (res) {
+        if (res.success) { toastr.success(res.message); afterChange(); } else if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); }
+        $('#docDeleteModal').modal('hide');
+      }).fail(function () { $('#docDeleteModal').modal('hide'); }).always(function () { dd.busy = false; $b.prop('disabled', false); });
+    });
+
+    /* ================================================================
+     * QUOTATIONS (make, list, view, edit, delete)
+     * ============================================================== */
+    var QL = { customers: [], products: [] }, QPROD = {}, quSaving = false, quOpening = false, quEditId = 0, QV = { id: 0, data: null };
+    var QU_MAP = { customerid: '#quCustomer', walkinname: '#quWalkinName', quotationdate: '#quDate', validuntil: '#quValid', reference: '#quRef', status: '#quStatus', note: '#quNote' };
+
+    function quProdOptions() {
+      var h = '<option value="">Select product</option>';
+      $.each(QL.products || [], function (i, r) { h += '<option value="' + Number(r.productid) + '">' + esc(r.name) + '</option>'; });
+      return h;
+    }
+    function quLineHtml() {
+      return '<tr class="line-row">' +
+        '<td><select class="form-control f-product qu-product" aria-label="Product"></select><div class="helper-line qu-help" aria-live="polite"></div><div class="line-warn qu-warn" aria-live="polite"></div></td>' +
+        '<td><input type="number" class="form-control f-quantity qu-qty" min="1" max="9999999" step="1" inputmode="numeric" aria-label="Quantity"></td>' +
+        '<td><input type="number" class="form-control f-priceeach qu-price" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0" aria-label="Unit price"></td>' +
+        '<td class="num-cell"><output class="qu-total">$0.00</output></td>' +
+        '<td class="text-center"><button type="button" class="btn btn-danger act-btn btn-qu-remove" title="Remove line"><i class="fas fa-times" aria-hidden="true"></i></button></td></tr>';
+    }
+    function quVals($tr) { return { item: $tr.find('.qu-product').val() || '', qty: $.trim($tr.find('.qu-qty').val()), price: $.trim($tr.find('.qu-price').val()) }; }
+    function quLineTotal(v) { return (RE_INT.test(v.qty) && /[1-9]/.test(v.qty) && RE_PRICE.test(v.price)) ? BigInt(v.qty) * toMinor(v.price, 2) : null; }
+    function quRecalc() {
+      var total = 0n;
+      $('#quLinesBody tr.line-row').each(function () {
+        var $tr = $(this), v = quVals($tr), p = QPROD[String(v.item)], t = quLineTotal(v);
+        $tr.find('.qu-total').text(t === null ? '$0.00' : minorMoney(t));
+        if (t !== null) { total += t; }
+        $tr.find('.qu-help').text(p ? 'On hand: ' + fmtInt(p.quantity) + ' ' + p.salesunit : '');
+        $tr.find('.qu-warn').text(p && RE_INT.test(v.qty) && Number(v.qty) > Number(p.quantity) ? 'More than the stock on hand (a quotation does not change stock).' : '');
+      });
+      $('#quGrandTotal').text(minorMoney(total));
+    }
+    function quAddLine(pid, qty, price) {
+      if ($('#quLinesBody tr.line-row').length >= CFG.maxLines) { toastr.warning('A quotation can have at most ' + CFG.maxLines + ' lines.'); return null; }
+      var $tr = $(quLineHtml()).appendTo('#quLinesBody');
+      $tr.find('.qu-product').html(quProdOptions());
+      if (pid && QPROD[String(pid)]) { $tr.find('.qu-product').val(String(pid)); $tr.find('.qu-price').val(QPROD[String(pid)].unitprice); }
+      if (qty !== undefined) { $tr.find('.qu-qty').val(qty); }
+      if (price !== undefined) { $tr.find('.qu-price').val(price); $tr.data('touched', true); }
+      quRecalc();
+      return $tr;
+    }
+    function quReset() {
+      $('#quotationForm')[0].reset(); clr('#quotationForm'); $('#quLinesBody').empty(); $('#quLinesFb').prop('hidden', true);
+      var c = '<option value="">Select customer</option><option value="walkin">Walk-in</option>';
+      $.each(QL.customers || [], function (i, r) { c += '<option value="' + Number(r.customerid) + '">' + esc(r.name) + '</option>'; });
+      $('#quCustomer').html(c);
+      QPROD = {}; $.each(QL.products || [], function (i, r) { QPROD[String(r.productid)] = r; });
+      $('#quWalkinWrap').prop('hidden', true);
+      quSaving = false; $('#btnSaveQuotation').prop('disabled', false);
+    }
+    function openQuotationModal() {
+      if (quOpening) { return; }
+      quOpening = true;
+      api({ action: 'quotationlookups' }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        QL = res.data; quReset(); quEditId = 0;
+        $('#quotationModalTitle').text('Make Quotation');
+        $('#quDate').val(ymd(new Date())); $('#quStatus').val('Draft');
+        quAddLine(0);
+        showOnly('#quotationModal');
+      }).always(function () { quOpening = false; });
+    }
+    function openQuotationEdit(id) {
+      if (quOpening) { return; }
+      quOpening = true;
+      api({ action: 'quotationeditlookups', quotationid: id }).done(function (res) {
+        if (!res.success) { if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); } return; }
+        var d = res.data, q = d.quotation;
+        QL = { customers: d.customers, products: d.products }; quReset(); quEditId = id;
+        $('#quotationModalTitle').text('Edit Quotation #' + q.quotationid);
+        $('#quCustomer').val(q.walkin ? 'walkin' : String(q.customerid)).trigger('change');
+        $('#quWalkinName').val(q.walkinname);
+        $('#quDate').val(q.quotationdate); $('#quValid').val(q.validuntil); $('#quRef').val(q.reference); $('#quStatus').val(q.status); $('#quNote').val(q.usernote);
+        $.each(d.lines, function (i, l) { quAddLine(l.productid, l.quantity, l.priceeach); });
+        if (!d.lines.length) { quAddLine(0); }
+        showOnly('#quotationModal');
+      }).always(function () { quOpening = false; });
+    }
+    $('#btnQuotation').on('click', openQuotationModal);
+    $('#btnAddQuoteLine').on('click', function () { $('#quLinesFb').prop('hidden', true); var $tr = quAddLine(0); if ($tr) { $tr.find('.qu-product').trigger('focus'); } });
+    $('#quCustomer').on('change', function () { $(this).removeClass('is-invalid'); var w = $(this).val() === 'walkin'; $('#quWalkinWrap').prop('hidden', !w); if (!w) { $('#quWalkinName').val(''); } });
+    $('#quLinesBody').on('change', '.qu-product', function () {
+      var $tr = $(this).closest('tr'), p = QPROD[String($(this).val() || '')];
+      $(this).removeClass('is-invalid');
+      if (p && !$tr.data('touched')) { $tr.find('.qu-price').val(p.unitprice); }
+      quRecalc();
+    });
+    $('#quLinesBody').on('input', '.qu-price', function () { $(this).closest('tr').data('touched', true); });
+    $('#quLinesBody').on('input change', '.qu-qty, .qu-price', function () { $(this).removeClass('is-invalid'); $('#quLinesFb').prop('hidden', true); quRecalc(); });
+    $('#quLinesBody').on('click', '.btn-qu-remove', function () { $(this).closest('tr').remove(); if (!$('#quLinesBody tr.line-row').length) { quAddLine(0); } quRecalc(); });
+    $('#quDate, #quValid, #quRef, #quStatus, #quNote, #quWalkinName').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#quotationModal').on('shown.bs.modal', function () { $('#quCustomer').trigger('focus'); });
+
+    function quValidate() {
+      clr('#quotationForm'); $('#quLinesFb').prop('hidden', true);
+      if (!$('#quCustomer').val()) { mk($('#quCustomer')); return false; }
+      var date = $.trim($('#quDate').val()), valid = $.trim($('#quValid').val());
+      if (!realDate(date)) { mk($('#quDate')); return false; }
+      if (valid !== '' && (!realDate(valid) || valid < date)) { mk($('#quValid')); return false; }
+      var $rows = $('#quLinesBody tr.line-row'), total = 0n, ok = true;
+      if (!$rows.length) { $('#quLinesFb').text('Add at least one line.').prop('hidden', false); return false; }
+      $rows.each(function () {
+        var $tr = $(this), v = quVals($tr), bad = function (cls, msg) { $tr.find(cls).addClass('is-invalid').trigger('focus'); $('#quLinesFb').text(msg).prop('hidden', false); ok = false; return false; };
+        if (!QPROD[String(v.item)]) { return bad('.qu-product', 'Select a product on every line.'); }
+        if (!RE_INT.test(v.qty) || !/[1-9]/.test(v.qty)) { return bad('.qu-qty', 'Quantity must be a whole number greater than 0.'); }
+        if (!RE_PRICE.test(v.price)) { return bad('.qu-price', 'Unit price must be 0 or more, with up to 2 decimals.'); }
+        total += BigInt(v.qty) * toMinor(v.price, 2);
+      });
+      if (!ok) { return false; }
+      if (total > MAX_TOTAL) { $('#quLinesFb').text('The quotation total is too large.').prop('hidden', false); return false; }
+      return true;
+    }
+    $('#quotationForm').on('submit', function (e) {
+      e.preventDefault();
+      if (quSaving || !quValidate()) { return; }
+      var lines = [];
+      $('#quLinesBody tr.line-row').each(function () { var v = quVals($(this)); lines.push({ productid: v.item, quantity: v.qty, priceeach: v.price }); });
+      var data = { action: quEditId ? 'quotationupdate' : 'quotationsave', customerid: $('#quCustomer').val(),
+        walkinname: $('#quCustomer').val() === 'walkin' ? $.trim($('#quWalkinName').val()) : '', quotationdate: $.trim($('#quDate').val()),
+        validuntil: $.trim($('#quValid').val()), reference: $.trim($('#quRef').val()), status: $('#quStatus').val(), note: $.trim($('#quNote').val()), lines: JSON.stringify(lines) };
+      if (quEditId) { data.quotationid = quEditId; }
+      var ok = false;
+      quSaving = true; $('#btnSaveQuotation').prop('disabled', true);
+      api(data).done(function (res) {
+        if (res.success) { ok = true; toastr.success(res.message); afterChange(); openQuotationView(res.quotationid); return; }
+        srvErr(QU_MAP, '#quLinesBody', '#quLinesFb', res.field, res.message);
+        toastr.error(res.message);
+      }).always(function () { quSaving = false; if (!ok) { $('#btnSaveQuotation').prop('disabled', false); } });
+    });
+
+    /* ----- Quotations list ----- */
+    function quotationsActions(r) {
+      var n = Number(r.quotationid);
+      return '<button type="button" class="btn btn-info act-btn btn-qt-view" data-id="' + n + '" title="View / Print" aria-label="View quotation #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-secondary act-btn btn-qt-edit" data-id="' + n + '" title="Edit" aria-label="Edit quotation #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-qt-del" data-id="' + n + '" title="Delete" aria-label="Delete quotation #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initQuotationsTable() {
+      quotationsDT = $('#quotationsTable').DataTable({
+        ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'quotationslist'; d.csrf_token = CSRF; }, cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The quotations list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); } },
+        columns: [
+          { data: 'quotationid' }, { data: 'quotationdate', className: 'text-nowrap' },
+          { data: 'customername', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          { data: 'reference', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          { data: 'validuntil', className: 'text-nowrap', render: function (d, t) { return d ? d : (t === 'sort' ? '' : '-'); } },
+          moneyCol('total'),
+          { data: 'displaystatus', render: function (d, t) { return t === 'display' ? '<span class="badge ' + quStCls(d) + '">' + esc(d) + '</span>' : d; } },
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, t, r) { return quotationsActions(r); } }
+        ],
+        order: [[0, 'desc']], pageLength: 10, lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-find'f>><'table-scroll'tr><'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        language: { search: 'Search:', searchPlaceholder: 'Search quotations...', emptyTable: 'No quotations found' }
+      });
+    }
+    $('#btnQuotations').on('click', function () { showOnly('#quotationsModal'); });
+    $('#quotationsModal').on('shown.bs.modal', function () { if (!quotationsDT) { initQuotationsTable(); return; } quotationsDT.ajax.reload(null, false); quotationsDT.columns.adjust(); });
+    $('#quotationsTable tbody').on('click', '.btn-qt-view', function () { openQuotationView(Number($(this).attr('data-id'))); });
+    $('#quotationsTable tbody').on('click', '.btn-qt-edit', function () { openQuotationEdit(Number($(this).attr('data-id'))); });
+    $('#quotationsTable tbody').on('click', '.btn-qt-del', function () {
+      var d = quotationsDT.row($(this).closest('tr')).data();
+      askDocDelete('quotation', Number(d.quotationid), 'quotation #' + d.quotationid + ' of ' + d.customername, '#quotationsModal');
+    });
+
+    /* ----- Quotation view ----- */
+    function openQuotationView(id) {
+      api({ action: 'quotationget', quotationid: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var q = res.data.quotation;
+        QV = { id: q.quotationid, data: res.data };
+        $('#quotationViewTitle').text('Quotation #' + q.quotationid);
+        brand('qv');
+        $('#qvNo').text(q.quotationid); $('#qvDate').text(q.quotationdate); $('#qvCustomer').text(q.customername); $('#qvRef').text(q.reference || '-');
+        $('#qvContact').text(q.primarycontact || '-'); $('#qvAddress').text(q.address || '-'); $('#qvValid').text(q.validuntil || '-'); $('#qvNote').text(q.usernote || '-');
+        $('#qvStatus').text(q.displaystatus).removeClass('st-active st-sent st-expired st-soon st-inactive').addClass(quStCls(q.displaystatus));
+        var h = '';
+        $.each(res.data.lines, function (i, l) { h += '<tr><td>' + (i + 1) + '</td><td>' + esc(l.name) + '</td><td class="text-right">' + fmtInt(l.quantity) + ' ' + esc(l.unit) + '</td><td class="text-right">' + esc(moneyS(l.priceeach)) + '</td><td class="text-right">' + esc(moneyS(l.linetotal)) + '</td></tr>'; });
+        $('#qvLines').html(h); $('#qvTotal').text(moneyS(q.total));
+        showOnly('#quotationViewModal');
+      });
+    }
+    $('#btnQvPrint').on('click', function () { printDoc('qview-open'); });
+    $('#quotationViewModal').on('hidden.bs.modal', function () { $('body').removeClass('qview-open'); });
+    $('#btnQvEdit').on('click', function () { openQuotationEdit(QV.id); });
+    $('#btnQvDelete').on('click', function () { askDocDelete('quotation', QV.id, 'quotation #' + QV.id, ''); });
+
+    /* ================================================================
+     * PURCHASES (list, view, edit, delete) on top of the existing purchase modal
+     * ============================================================== */
+    var puEditId = 0, puManual = false, PV = { id: 0, data: null };
+
+    // Manual payments keep their amount: no balance check then
+    var _puBalOrig = puBalanceMessage;
+    puBalanceMessage = function (paid) { return puManual ? '' : _puBalOrig(paid); };
+    // New purchase: leave edit mode
+    var _showPurOrig = showPurchaseModal;
+    showPurchaseModal = function (pid) {
+      puEditId = 0; puManual = false;
+      $('#purchaseModalTitle').text('Purchase Product');
+      $('#puPaid, #puAccount').prop('disabled', false);
+      _showPurOrig(pid);
+    };
+
+    function openPurchaseEdit(id) {
+      if (puOpening) { return; }
+      puOpening = true;
+      api({ action: 'purchaseeditlookups', purchaseid: id }).done(function (res) {
+        if (!res.success) { if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); } return; }
+        var d = res.data, p = d.purchase;
+        PL = { suppliers: d.suppliers, products: d.products, accounts: d.accounts, jaccounts: d.jaccounts };
+        $('#purchaseForm')[0].reset(); clr('#purchaseForm'); $('#puLinesBody').empty(); $('#puLinesFb').prop('hidden', true);
+        puFill(); puSaving = false; puCalcOk = false; puEditId = id; puManual = !!d.manual;
+        $('#purchaseModalTitle').text('Edit Purchase #' + p.purchaseid);
+        $('#puSupplier').val(p.nosupplier ? 'none' : String(p.supplierid)).trigger('change');
+        $('#puDate').val(p.purchasedate); $('#puRef').val(p.reference); $('#puNote').val(p.note);
+        jaSet('#puPayable', d.payableaccountid, JA.defaults.payable);
+        $.each(d.lines, function (i, l) {
+          var $tr = puAddLine(l.productid, l.quantity, l.purchasecost, l.priceeach);
+          if ($tr && Number(l.debitaccountid) > 0) { jaSet($tr.find('.pl-debit'), l.debitaccountid, 0); }
+        });
+        $('#puPaid').val(p.paid);
+        $('#puAccount').val(p.accountid > 0 && PACC[String(p.accountid)] ? String(p.accountid) : '');
+        $('#puPaid, #puAccount').prop('disabled', puManual);
+        puRecalc();
+        if (puManual) { toastr.info('The paid amount and account cannot change here: this purchase has payments entered on the Payments page.'); }
+        showOnly('#purchaseModal');
+      }).always(function () { puOpening = false; });
+    }
+
+    // Replaces the old submit handler: new purchase or edit, then the purchase view opens
+    $('#purchaseForm').off('submit').on('submit', function (e) {
+      e.preventDefault();
+      if (puSaving || !puValidate()) { return; }
+      var lines = [];
+      $('#puLinesBody tr.line-row').each(function () { var v = puVals($(this)); lines.push({ productid: v.item, quantity: v.qty, purchasecost: v.cost, priceeach: v.price, debitaccountid: v.debit }); });
+      var data = { action: puEditId ? 'purchaseupdate' : 'purchasesave', supplierid: $('#puSupplier').val(), purchasedate: $.trim($('#puDate').val()), reference: $.trim($('#puRef').val()),
+        paidamount: $.trim($('#puPaid').val()) || '0', paidfromaccountid: $('#puAccount').val() || 0, payableaccountid: $('#puPayable').val() || 0, note: $.trim($('#puNote').val()), lines: JSON.stringify(lines) };
+      if (puEditId) { data.purchaseid = puEditId; }
+      var ok = false;
+      puSaving = true; $('#btnSavePurchase').prop('disabled', true);
+      api(data).done(function (res) {
+        if (res.success) { ok = true; toastr.success(res.message); afterChange(); openPurchaseView(res.purchaseid); return; }
+        srvErr(PU_MAP, '#puLinesBody', '#puLinesFb', res.field, res.message);
+        toastr.error(res.message);
+      }).always(function () { puSaving = false; if (!ok) { puRecalc(); } });
+    });
+
+    /* ----- Purchases list ----- */
+    function purActions(r) {
+      var n = Number(r.purchaseid), msg = 'Change this purchase in the Livestock page';
+      return '<button type="button" class="btn btn-info act-btn btn-pu-view" data-id="' + n + '" title="View / Print" aria-label="View purchase #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-secondary act-btn btn-pu-edit" data-id="' + n + '"' + (r.editable ? '' : ' disabled') + ' title="' + (r.editable ? 'Edit' : msg) + '" aria-label="Edit purchase #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-pu-del" data-id="' + n + '"' + (r.deletable ? '' : ' disabled') + ' title="' + (r.deletable ? 'Delete' : msg) + '" aria-label="Delete purchase #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initPurchasesTable() {
+      purchasesDT = $('#purchasesTable').DataTable({
+        ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'purchaseslist'; d.csrf_token = CSRF; }, cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The purchases list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); } },
+        columns: [
+          { data: 'purchaseid' }, { data: 'purchasedate', className: 'text-nowrap' },
+          { data: 'suppliername', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          { data: 'reference', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          moneyCol('total'), moneyCol('paid'), moneyCol('balance'),
+          { data: 'status', render: function (d, t) { return t === 'display' ? '<span class="badge ' + stCls(d) + '">' + esc(d) + '</span>' : d; } },
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, t, r) { return purActions(r); } }
+        ],
+        order: [[0, 'desc']], pageLength: 10, lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-find'f>><'table-scroll'tr><'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        language: { search: 'Search:', searchPlaceholder: 'Search purchases...', emptyTable: 'No purchases found' }
+      });
+    }
+    $('#btnPurchases').on('click', function () { showOnly('#purchasesModal'); });
+    $('#purchasesModal').on('shown.bs.modal', function () { if (!purchasesDT) { initPurchasesTable(); return; } purchasesDT.ajax.reload(null, false); purchasesDT.columns.adjust(); });
+    $('#purchasesTable tbody').on('click', '.btn-pu-view', function () { openPurchaseView(Number($(this).attr('data-id'))); });
+    $('#purchasesTable tbody').on('click', '.btn-pu-edit', function () { openPurchaseEdit(Number($(this).attr('data-id'))); });
+    $('#purchasesTable tbody').on('click', '.btn-pu-del', function () {
+      var d = purchasesDT.row($(this).closest('tr')).data();
+      askDocDelete('purchase', Number(d.purchaseid), 'purchase #' + d.purchaseid + ' from ' + d.suppliername, '#purchasesModal');
+    });
+
+    /* ----- Purchase view ----- */
+    function openPurchaseView(id) {
+      api({ action: 'purchaseget', purchaseid: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var p = res.data.purchase;
+        PV = { id: p.purchaseid, data: res.data };
+        $('#purchaseViewTitle').text('Purchase #' + p.purchaseid);
+        brand('pv');
+        $('#pvNo').text(p.purchaseid); $('#pvDate').text(p.purchasedate); $('#pvSupplier').text(p.suppliername); $('#pvRef').text(p.reference || '-');
+        $('#pvAccount').text(p.account || '-'); $('#pvNote').text(p.note || '-');
+        var h = '';
+        $.each(res.data.lines, function (i, l) { h += '<tr><td>' + (i + 1) + '</td><td>' + esc(l.name) + '</td><td class="text-right">' + esc(l.quantity) + '</td><td class="text-right">' + esc(l.added) + '</td><td class="text-right">' + esc(moneyS(l.costeach)) + '</td><td class="text-right">' + esc(moneyS(l.purchasecost)) + '</td></tr>'; });
+        $('#pvLines').html(h);
+        $('#pvTotal').text(moneyS(p.total)); $('#pvPaid').text(moneyS(p.paid)); $('#pvBalance').text(moneyS(p.balance));
+        $('#pvStatus').text(p.status).removeClass('st-active st-soon st-expired').addClass(stCls(p.status));
+        $('#btnPvEdit').prop('disabled', !p.editable); $('#btnPvDelete').prop('disabled', !p.deletable);
+        $('#pvHelp').text(p.editable ? '' : 'This purchase has livestock lines. Change it in the Livestock page.');
+        showOnly('#purchaseViewModal');
+      });
+    }
+    $('#btnPvPrint').on('click', function () { printDoc('pview-open'); });
+    $('#purchaseViewModal').on('hidden.bs.modal', function () { $('body').removeClass('pview-open'); });
+    $('#btnPvEdit').on('click', function () { openPurchaseEdit(PV.id); });
+    $('#btnPvDelete').on('click', function () { askDocDelete('purchase', PV.id, 'purchase #' + PV.id + ' from ' + (PV.data ? PV.data.purchase.suppliername : ''), ''); });
+
+    /* ================================================================
+     * SALE EDIT on top of the existing sale modal
+     * ============================================================== */
+    var saEditId = 0;
+    var _showSaleOrig = showSaleModal;
+    showSaleModal = function (pid) { saEditId = 0; $('#saleModalTitle').text('Add New Sale'); _showSaleOrig(pid); };
+
+    // Replaces the old action buttons: adds Edit
+    function salesActions(r) {
+      var n = Number(r.invoiceid), noRet = Number(r.returnable) <= 0, noRef = toMinorSigned(r.refundable) <= 0n;
+      return '<button type="button" class="btn btn-info act-btn btn-sv-view" data-id="' + n + '" title="View / print invoice" aria-label="View invoice #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-secondary act-btn btn-sv-edit" data-id="' + n + '" title="Edit sale" aria-label="Edit invoice #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-primary act-btn btn-sv-return" data-id="' + n + '"' + (noRet ? ' disabled' : '') + ' title="Make return" aria-label="Make return for invoice #' + n + '"><i class="fas fa-undo" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-success act-btn btn-sv-refund" data-id="' + n + '"' + (noRef ? ' disabled' : '') + ' title="Make refund" aria-label="Make refund for invoice #' + n + '"><i class="fas fa-hand-holding-usd" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-sv-del" data-id="' + n + '" title="Delete invoice" aria-label="Delete invoice #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    $('#salesTable tbody').on('click', '.btn-sv-edit', function () { openSaleEdit(Number($(this).attr('data-id'))); });
+    $('#btnInvEdit').on('click', function () { openSaleEdit(INV.id); });
+
+    function openSaleEdit(invoiceId) {
+      if (saOpening) { return; }
+      saOpening = true;
+      api({ action: 'saleeditlookups', invoiceid: invoiceId }).done(function (res) {
+        if (!res.success) { if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); } return; }
+        var d = res.data, inv = d.invoice;
+        SL = d;
+        $('#saleForm')[0].reset(); clr('#saleForm'); $('#saLinesBody').empty(); $('#saLinesFb').prop('hidden', true);
+        var c = '<option value="">Select customer</option><option value="walkin">Walk-in</option>';
+        $.each(SL.customers || [], function (i, r) { c += '<option value="' + Number(r.customerid) + '">' + esc(r.name) + '</option>'; });
+        $('#saCustomer').html(c);
+        var a = '<option value="">Select account</option>';
+        $.each(SL.accounts || [], function (i, r) { a += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+        $('#saAccount').html(a);
+        SPROD = {}; $.each(SL.products || [], function (i, r) { SPROD[String(r.productid)] = r; });
+        jaTake(SL);
+        jaFill('#saRevenue', 'revenue', 'Select account', d.revenueaccountid, JA.defaults.revenue);
+        jaFill('#saReceivable', 'receivable', 'Select account', d.receivableaccountid, JA.defaults.receivable);
+        jaFill('#saCogs', 'cogs', 'Select account', d.cogsaccountid, JA.defaults.cogs);
+        saSaving = false; saEditId = invoiceId;
+        $('#saleModalTitle').text('Edit Sale #' + inv.invoiceid);
+        $('#saCustomer').val(d.walkin ? 'walkin' : String(inv.customerid)).trigger('change');
+        $('#saWalkinName').val(d.walkinname);
+        $('#saDate').val(inv.invoicedate); $('#saRef').val(inv.reference); $('#saNote').val(d.usernote); $('#saPaid').val(inv.paid);
+        $('#saAccount').val(d.receivedinaccountid > 0 ? String(d.receivedinaccountid) : '');
+        $.each(d.lines, function (i, l) {
+          var $tr = saAddLine(l.productid);
+          if ($tr) { $tr.find('.sl-qty').val(l.quantity); $tr.find('.sl-price').val(l.priceeach); $tr.data('touched', true); jaSet($tr.find('.sl-inv'), l.inventoryaccountid, JA.defaults.inventory); }
+        });
+        saRecalc();
+        showOnly('#saleModal');
+      }).always(function () { saOpening = false; });
+    }
+
+    // Replaces the old sale submit handler: new sale or update, then the invoice opens
+    $('#saleForm').off('submit').on('submit', function (e) {
+      e.preventDefault();
+      if (saSaving || !saValidate()) { return; }
+      var lines = [], invs = [];
+      $('#saLinesBody tr.line-row').each(function () { var v = saVals($(this)); lines.push({ productid: v.item, quantity: v.qty, priceeach: v.price }); invs.push(Number(v.inv || 0)); });
+      var data = { action: saEditId ? 'saleupdate' : 'salesave', customerid: $('#saCustomer').val(), walkinname: $('#saCustomer').val() === 'walkin' ? $.trim($('#saWalkinName').val()) : '',
+        saledate: $.trim($('#saDate').val()), reference: $.trim($('#saRef').val()), paidamount: $.trim($('#saPaid').val()) || '0', receivedinaccountid: $('#saAccount').val() || 0,
+        revenueaccountid: $('#saRevenue').val() || 0, receivableaccountid: $('#saReceivable').val() || 0, cogsaccountid: $('#saCogs').val() || 0,
+        note: $.trim($('#saNote').val()), lines: JSON.stringify(lines), inventoryaccounts: JSON.stringify(invs) };
+      if (saEditId) { data.invoiceid = saEditId; }
+      var ok = false;
+      saSaving = true; $('#btnSaveSale').prop('disabled', true);
+      api(data).done(function (res) {
+        if (res.success) { ok = true; toastr.success(res.message); afterChange(); openInvoice(res.invoiceid); return; }
+        srvErr(SA_MAP, '#saLinesBody', '#saLinesFb', res.field, res.message);
+        toastr.error(res.message);
+      }).always(function () { if (!ok) { saSaving = false; saRecalc(); } });
+    });
+
+    /* ================================================================
+     * QUICK ADD in the Purchase modal: supplier and product
+     * ============================================================== */
+    $('#purchaseModal').on('show.bs.modal', function () {
+      $('#qspPanel, #qpdPanel').prop('hidden', true);
+      $('#qspName, #qspContact, #qspAddress').val(''); $('#qpdName').val(''); $('#qpdPurchase').val('Carton'); $('#qpdSales').val('Piece'); $('#qpdRatio').val('1');
+      clr('#qspPanel'); clr('#qpdPanel');
+    });
+    $('#qspPanel, #qpdPanel').on('input', 'input', function () { $(this).removeClass('is-invalid'); });
+
+    /* ----- Quick supplier ----- */
+    $('#btnQspAdd').on('click', function () { var $p = $('#qspPanel'); $p.prop('hidden', !$p.prop('hidden')); if (!$p.prop('hidden')) { $('#qspName').trigger('focus'); } });
+    $('#btnQspCancel').on('click', function () { $('#qspPanel').prop('hidden', true); });
+    $('#btnQspSave').on('click', function () {
+      clr('#qspPanel');
+      var name = $.trim($('#qspName').val());
+      if (name === '') { mk($('#qspName')); return; }
+      if (name.toLowerCase() === 'none') { mk($('#qspName'), 'The name "None" is reserved. Choose another name.'); return; }
+      var $b = $(this).prop('disabled', true);
+      api({ action: 'suppliersave', name: name, contact: $.trim($('#qspContact').val()), address: $.trim($('#qspAddress').val()) }).done(function (res) {
+        if (!res.success) { mk($(res.field === 'contact' ? '#qspContact' : (res.field === 'address' ? '#qspAddress' : '#qspName')), res.message); toastr.error(res.message); return; }
+        PL.suppliers = (PL.suppliers || []).concat([res.row]).sort(byNm);
+        var s = '<option value="">Select supplier</option><option value="none">None (no supplier)</option>';
+        $.each(PL.suppliers, function (i, r) { s += '<option value="' + Number(r.supplierid) + '">' + esc(r.name) + '</option>'; });
+        $('#puSupplier').html(s).val(String(res.row.supplierid)).trigger('change');
+        $('#qspPanel').prop('hidden', true); $('#qspName, #qspContact, #qspAddress').val('');
+        toastr.success(res.message);
+      }).always(function () { $b.prop('disabled', false); });
+    });
+
+    /* ----- Quick product ----- */
+    $('#btnQpdAdd').on('click', function () {
+      var $p = $('#qpdPanel'); $p.prop('hidden', !$p.prop('hidden'));
+      if (!$p.prop('hidden')) { $p[0].scrollIntoView({ block: 'nearest' }); $('#qpdName').trigger('focus'); }
+    });
+    $('#btnQpdCancel').on('click', function () { $('#qpdPanel').prop('hidden', true); });
+    $('#btnQpdSave').on('click', function () {
+      clr('#qpdPanel');
+      var v = { name: $.trim($('#qpdName').val()), pu: $.trim($('#qpdPurchase').val()), su: $.trim($('#qpdSales').val()), ratio: $.trim($('#qpdRatio').val()) };
+      if (v.name === '') { mk($('#qpdName')); return; }
+      if (v.pu === '') { mk($('#qpdPurchase')); return; }
+      if (v.su === '') { mk($('#qpdSales')); return; }
+      if (!RE_QTY4.test(v.ratio) || !/[1-9]/.test(v.ratio)) { mk($('#qpdRatio')); return; }
+      var FMAP = { name: '#qpdName', productname: '#qpdName', purchaseunit: '#qpdPurchase', salesunit: '#qpdSales', unitratio: '#qpdRatio' };
+      var $b = $(this).prop('disabled', true);
+      api({ action: 'productquicksave', name: v.name, purchaseunit: v.pu, salesunit: v.su, unitratio: v.ratio }).done(function (res) {
+        if (!res.success) { mk($(FMAP[res.field] || '#qpdName'), res.message); toastr.error(res.message); return; }
+        PL.products = (PL.products || []).concat([res.row]).sort(byNm);
+        puIndex();
+        $('#puLinesBody .pl-product').each(function () { var cur = $(this).val() || ''; $(this).html(puProdOptions()); $(this).val(cur); });
+        var $empty = $('#puLinesBody .pl-product').filter(function () { return !$(this).val(); }).first();
+        if ($empty.length) { $empty.val(String(res.row.productid)).trigger('change'); } else { puAddLine(res.row.productid); }
+        $('#qpdPanel').prop('hidden', true); $('#qpdName').val(''); $('#qpdPurchase').val('Carton'); $('#qpdSales').val('Piece'); $('#qpdRatio').val('1');
+        toastr.success(res.message);
+        table.ajax.reload(null, false);
+      }).always(function () { $b.prop('disabled', false); });
+    });
+</script>
+<!-- end of pages/products.php -->
 </body>
 </html>

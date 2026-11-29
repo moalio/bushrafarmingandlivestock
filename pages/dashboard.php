@@ -399,6 +399,7 @@ $logoUrl    = dt_find_logo(DT_LOGO_FILE);
  *   Accounting > Customer Deposit customerdeposit.php  7-9   (had no id in DT_ROUTES)
  *   Reports    > Purchase Report  purchasesreport.php  8-2   (already in DT_ROUTES)
  *   Reports    > Deposit Report   depositreport.php    8-21  (had no id in DT_ROUTES)
+ *   Reports    > Trial Balance    trialbalance.php     8-22  (new: no id in DT_ROUTES yet)
  *
  * @var list<array<string,mixed>> $allNavigation
  */
@@ -443,6 +444,7 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
         ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],

@@ -3,7 +3,7 @@
 -- https://www.phpmyadmin.net/
 --
 -- Host: 127.0.0.1
--- Generation Time: Nov 26, 2026 at 02:21 AM
+-- Generation Time: Nov 29, 2026 at 01:53 PM
 -- Server version: 10.11.19-MariaDB
 -- PHP Version: 8.5.13
 
@@ -33,23 +33,29 @@ CREATE TABLE `accounts` (
   `code` varchar(20) NOT NULL COMMENT 'Account code, for example 1.1; must be unique and sorts the chart of accounts',
   `accountname` varchar(150) NOT NULL COMMENT 'Name of the account; shown in the chart of accounts and in activity messages',
   `accounttype` enum('Assets','Liability','Expense','Equity','Revenue') NOT NULL COMMENT 'Kind of account; decides the tab of the chart of accounts and the reports it feeds',
-  `status` enum('ON','OFF') NOT NULL DEFAULT 'ON' COMMENT 'Account state: ON can be used, OFF is deactivated'
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Chart of accounts of Bushra Farming and Livestock';
+  `status` enum('ON','OFF') NOT NULL DEFAULT 'ON' COMMENT 'Account state: ON can be used, OFF is deactivated',
+  `accountrole` enum('inventory','receivable','payable','sales_revenue','cogs','opening_equity','opening_revenue') DEFAULT NULL COMMENT 'What this account is used for in the journal; NULL = no special role. Only leaf accounts are posted to'
+) ;
 
 --
 -- Dumping data for table `accounts`
 --
 
-INSERT INTO `accounts` (`accountid`, `parentaccountid`, `code`, `accountname`, `accounttype`, `status`) VALUES
-(3, NULL, '1', 'Cash On Hand', 'Assets', 'ON'),
-(4, 3, '1.1', 'Salam Bank', 'Assets', 'ON'),
-(5, NULL, '3.1', 'Utility Expenses', 'Expense', 'ON'),
-(6, 5, '3.1.1', 'Water Expenses', 'Expense', 'ON'),
-(7, NULL, '2000', 'Accounts Payable', 'Liability', 'ON'),
-(8, NULL, '4000', 'Sales Revenue', 'Revenue', 'ON'),
-(9, NULL, '5000', 'Cost of Goods Sold', 'Expense', 'ON'),
-(10, NULL, '1100', 'Accounts Receivable', 'Assets', 'ON'),
-(11, NULL, '1200', 'Livestock', 'Assets', 'ON');
+INSERT INTO `accounts` (`accountid`, `parentaccountid`, `code`, `accountname`, `accounttype`, `status`, `accountrole`) VALUES
+(3, NULL, '1', 'Cash On Hand', 'Assets', 'ON', NULL),
+(4, 3, '1.1', 'Salam Bank', 'Assets', 'ON', NULL),
+(5, NULL, '3.1', 'Utility Expenses', 'Expense', 'ON', NULL),
+(6, 5, '3.1.1', 'Water Expenses', 'Expense', 'ON', NULL),
+(7, NULL, '2000', 'Accounts Payable', 'Liability', 'ON', 'payable'),
+(8, NULL, '4000', 'Sales Revenue', 'Revenue', 'ON', 'sales_revenue'),
+(9, NULL, '5000', 'Cost of Goods Sold', 'Expense', 'ON', 'cogs'),
+(10, NULL, '1100', 'Accounts Receivable', 'Assets', 'ON', 'receivable'),
+(11, NULL, '1200', 'Livestock', 'Assets', 'ON', 'inventory'),
+(12, NULL, '3000', 'Opening Balance Equity', 'Equity', 'ON', 'opening_equity'),
+(13, NULL, '4100', 'Opening Balance Revenue', 'Revenue', 'ON', 'opening_revenue'),
+(14, NULL, '4200', 'Young Animals', 'Revenue', 'ON', NULL),
+(15, 3, '1.2', 'EVC Plus', 'Assets', 'ON', NULL),
+(16, NULL, '1300', 'Products', 'Assets', 'ON', NULL);
 
 -- --------------------------------------------------------
 
@@ -172,7 +178,28 @@ INSERT INTO `activitylogs` (`activityid`, `userid`, `invoicenumber`, `action`, `
 (84, NULL, NULL, 'Add', 'Livestock added: Y3', '2026-11-26 02:32:25'),
 (85, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-26 03:10:43'),
 (86, NULL, NULL, 'Add', 'Livestock added: Z3', '2026-11-26 03:21:24'),
-(87, NULL, NULL, 'Add', 'Livestock added: Z3', '2026-11-26 03:41:55');
+(87, NULL, NULL, 'Add', 'Livestock added: Z3', '2026-11-26 03:41:55'),
+(88, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-26 04:38:44'),
+(89, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-26 05:20:50'),
+(90, 1, NULL, 'Logout', 'User signed out (IP ::1)', '2026-11-26 05:21:08'),
+(91, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-26 05:21:12'),
+(92, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-26 05:21:40'),
+(93, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 09:32:57'),
+(94, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 09:43:52'),
+(95, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 09:51:19'),
+(96, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 09:56:21'),
+(97, 1, NULL, 'Add', 'Lender added: ABDISALAM KHALIF', '2026-11-29 09:59:11'),
+(98, NULL, NULL, 'Login Failed', 'Sign-in failed: unknown account (IP ::1)', '2026-11-29 10:03:37'),
+(99, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 10:03:49'),
+(100, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 10:04:57'),
+(101, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 10:34:40'),
+(102, 1, NULL, 'Login', 'User signed in (IP ::1)', '2026-11-29 11:24:22'),
+(103, NULL, NULL, 'Add', 'Shareholder added: MOHAMED ALI ABDI', '2026-11-29 11:31:56'),
+(104, NULL, NULL, 'Add', 'Account added: 4200 Young Animals', '2026-11-29 11:34:32'),
+(105, NULL, NULL, 'Add', 'Account added: 1.2 EVC Plus', '2026-11-29 11:37:24'),
+(106, 1, NULL, 'Update', 'Employee updated: ABDISALAM KHALIF', '2026-11-29 13:00:43'),
+(107, NULL, NULL, 'Add', 'Account added: 1300 Products', '2026-11-29 15:50:43'),
+(108, NULL, NULL, 'Update', 'Account updated: 1300 Products', '2026-11-29 15:51:35');
 
 -- --------------------------------------------------------
 
@@ -323,15 +350,16 @@ CREATE TABLE `employees` (
   `commissionpercent` decimal(5,2) NOT NULL DEFAULT 0.00 COMMENT 'Commission percentage of the employee (0.00 to 100.00); 0.00 means no commission; can be used together with the salary',
   `grantorname` varchar(150) DEFAULT NULL COMMENT 'Name of the grantor of the employee; empty when none',
   `grantorcontact` varchar(50) DEFAULT NULL COMMENT 'Phone number or contact of the grantor; empty when unknown',
-  `grantorrelationship` varchar(100) DEFAULT NULL COMMENT 'Relationship of the grantor to the employee, for example father, brother, friend; empty when unknown'
+  `grantorrelationship` varchar(100) DEFAULT NULL COMMENT 'Relationship of the grantor to the employee, for example father, brother, friend; empty when unknown',
+  `grantoridentityfile` varchar(255) DEFAULT NULL COMMENT 'Path of the grantor identity document file (PDF or image) saved in uploads/employees/; empty when no file; only used when a grantor name is filled'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Employees of Bushra Farming and Livestock';
 
 --
 -- Dumping data for table `employees`
 --
 
-INSERT INTO `employees` (`employeeid`, `name`, `contact`, `address`, `identityfile`, `salary`, `commissionpercent`, `grantorname`, `grantorcontact`, `grantorrelationship`) VALUES
-(1, 'ABDISALAM KHALIF', '615909020', 'DAYNILE', 'uploads/employees/5c79eee29499675c8e72f370f2ebfda0.png', 200.00, 1.00, 'MOHAMED ALI ABDI', '610701116', 'WALAAL');
+INSERT INTO `employees` (`employeeid`, `name`, `contact`, `address`, `identityfile`, `salary`, `commissionpercent`, `grantorname`, `grantorcontact`, `grantorrelationship`, `grantoridentityfile`) VALUES
+(1, 'ABDISALAM KHALIF', '615909020', 'DAYNILE', 'uploads/employees/5c79eee29499675c8e72f370f2ebfda0.png', 200.00, 1.00, 'MOHAMED ALI ABDI', '610701116', 'WALAAL', 'uploads/employees/f0a9fb042453ff26554aff4a5c6abd39.png');
 
 -- --------------------------------------------------------
 
@@ -505,6 +533,31 @@ CREATE TABLE `journallines` (
 -- --------------------------------------------------------
 
 --
+-- Table structure for table `lenders`
+--
+
+CREATE TABLE `lenders` (
+  `lenderid` int(10) UNSIGNED NOT NULL COMMENT 'Unique lender number; identifies the lender in every other table',
+  `name` varchar(150) NOT NULL COMMENT 'Lender name; not unique because two people can share a name',
+  `contact` varchar(50) NOT NULL COMMENT 'Phone number or contact of the lender; required and must be unique',
+  `address` varchar(255) DEFAULT NULL COMMENT 'Address of the lender; empty when unknown',
+  `identityfile` varchar(255) DEFAULT NULL COMMENT 'Path of the lender identity document file (PDF or image) saved in uploads/lenders/; empty when no file',
+  `grantorname` varchar(150) DEFAULT NULL COMMENT 'Name of the grantor of the lender; empty when none',
+  `grantorcontact` varchar(50) DEFAULT NULL COMMENT 'Phone number or contact of the grantor; empty when unknown',
+  `grantorrelationship` varchar(100) DEFAULT NULL COMMENT 'Relationship of the grantor to the lender, for example father, brother, friend; empty when unknown',
+  `grantoridentityfile` varchar(255) DEFAULT NULL COMMENT 'Path of the grantor identity document file (PDF or image) saved in uploads/lenders/; empty when no file; only used when a grantor name is filled'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Lenders of Bushra Farming and Livestock';
+
+--
+-- Dumping data for table `lenders`
+--
+
+INSERT INTO `lenders` (`lenderid`, `name`, `contact`, `address`, `identityfile`, `grantorname`, `grantorcontact`, `grantorrelationship`, `grantoridentityfile`) VALUES
+(1, 'ABDISALAM KHALIF', '610508800', 'HODAN', 'uploads/lenders/d5c5b84b160cb1581d07829576237d45.pdf', 'MOHAMED ALI ABDI', '610701116', 'BROTHER', 'uploads/lenders/092b897c3360c9e44d2fdddafd5adf2a.pdf');
+
+-- --------------------------------------------------------
+
+--
 -- Table structure for table `livestock`
 --
 
@@ -515,21 +568,24 @@ CREATE TABLE `livestock` (
   `currentstock` int(10) UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Number of animals on hand right now; set by Add and Edit (0 to 9,999,999)',
   `costeach` decimal(9,2) NOT NULL DEFAULT 0.00 COMMENT 'Cost each: cost of one animal (0.00 to 9,999,999.99); set by Add and Edit and by the latest purchase; used for profit reports',
   `priceeach` decimal(9,2) NOT NULL DEFAULT 0.00 COMMENT 'Price each: price of one animal (0.00 to 9,999,999.99); default price when sold; set by Add and Edit and by the latest purchase',
-  `stage` varchar(50) NOT NULL DEFAULT 'Active' COMMENT 'Stage of the livestock item, for example Active or Inactive'
+  `stage` varchar(50) NOT NULL DEFAULT 'Active' COMMENT 'Stage of the livestock item, for example Active or Inactive',
+  `openingdate` date DEFAULT NULL COMMENT 'Date of the opening stock journal entry; NULL = no opening entry',
+  `openingqty` int(10) UNSIGNED DEFAULT NULL COMMENT 'Animals in the opening stock entry (never changed by purchases or sales)',
+  `openingcost` decimal(9,2) DEFAULT NULL COMMENT 'Cost each of the opening stock entry'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Livestock of Bushra Farming and Livestock';
 
 --
 -- Dumping data for table `livestock`
 --
 
-INSERT INTO `livestock` (`livestockid`, `name`, `type`, `currentstock`, `costeach`, `priceeach`, `stage`) VALUES
-(1, 'A9', 'GEEL', 6, 29.00, 90.00, 'DIYAAR U AH IN LA GADO'),
-(2, 'F12', 'WAN', 59, 0.00, 0.00, 'Nafaqayn ah'),
-(3, 'D2', 'Dibi', 34, 17.65, 0.00, 'Dashtay'),
-(4, 'Lo', 'LO', 40, 12.50, 30.00, 'iibin'),
-(5, 'Y3', 'GEEL', 0, 0.00, 0.00, 'Nafaqayn ah'),
-(6, 'Z3', 'GEEL', 0, 0.00, 0.00, 'Nafaqayn ah'),
-(7, 'Z3', 'WAN', 0, 0.00, 0.00, 'Nafaqayn ah');
+INSERT INTO `livestock` (`livestockid`, `name`, `type`, `currentstock`, `costeach`, `priceeach`, `stage`, `openingdate`, `openingqty`, `openingcost`) VALUES
+(1, 'A9', 'GEEL', 6, 29.00, 90.00, 'DIYAAR U AH IN LA GADO', NULL, NULL, NULL),
+(2, 'F12', 'WAN', 59, 0.00, 0.00, 'Nafaqayn ah', NULL, NULL, NULL),
+(3, 'D2', 'Dibi', 34, 17.65, 0.00, 'Dashtay', NULL, NULL, NULL),
+(4, 'Lo', 'LO', 40, 12.50, 30.00, 'iibin', NULL, NULL, NULL),
+(5, 'Y3', 'GEEL', 0, 0.00, 0.00, 'Nafaqayn ah', NULL, NULL, NULL),
+(6, 'Z3', 'GEEL', 0, 0.00, 0.00, 'Nafaqayn ah', NULL, NULL, NULL),
+(7, 'Z3', 'WAN', 0, 0.00, 0.00, 'Nafaqayn ah', NULL, NULL, NULL);
 
 -- --------------------------------------------------------
 
@@ -727,23 +783,25 @@ INSERT INTO `permissions` (`permissionid`, `userid`, `menuid`, `submenuid`) VALU
 
 CREATE TABLE `products` (
   `productid` int(10) UNSIGNED NOT NULL COMMENT 'Unique product number; identifies the product in every other table',
-  `name` varchar(150) NOT NULL COMMENT 'Name of the product; must be unique and is shown in lists and activity messages',
+  `productname` varchar(150) NOT NULL,
   `unitcost` decimal(9,2) NOT NULL DEFAULT 0.00 COMMENT 'Cost of one sales unit of the product (maximum 9,999,999.99)',
+  `unitprice` decimal(9,2) NOT NULL DEFAULT 0.00,
   `purchaseunit` varchar(50) NOT NULL COMMENT 'Unit the product is bought in, for example Carton',
   `salesunit` varchar(50) NOT NULL COMMENT 'Unit the product is sold in, for example Piece; stock is kept in this unit',
-  `conversionfactor` decimal(10,4) NOT NULL DEFAULT 1.0000 COMMENT 'Number of sales units in one purchase unit; must be greater than 0',
-  `wholesaleprice` decimal(9,2) NOT NULL DEFAULT 0.00 COMMENT 'Wholesale price of one sales unit; never above the retail price',
-  `retailprice` decimal(9,2) NOT NULL DEFAULT 0.00 COMMENT 'Retail price of one sales unit; never below the wholesale price',
-  `currentstock` int(10) UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Quantity on hand in sales units; set by Add and Edit (0 to 9,999,999)',
-  `expiredate` date DEFAULT NULL COMMENT 'Date the product expires; empty when the product does not expire'
+  `UnitRatio` decimal(10,4) NOT NULL DEFAULT 1.0000 COMMENT 'Sales units in one purchase unit; greater than 0',
+  `quantity` int(10) UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Quantity on hand in sales units',
+  `expiredate` date DEFAULT NULL COMMENT 'Date the product expires; empty when the product does not expire',
+  `openingdate` date DEFAULT NULL,
+  `openingqty` int(10) UNSIGNED DEFAULT NULL,
+  `openingcost` decimal(9,2) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Products sold by Bushra Farming and Livestock';
 
 --
 -- Dumping data for table `products`
 --
 
-INSERT INTO `products` (`productid`, `name`, `unitcost`, `purchaseunit`, `salesunit`, `conversionfactor`, `wholesaleprice`, `retailprice`, `currentstock`, `expiredate`) VALUES
-(1, 'CALAF', 23.00, 'TAN', 'QIYAAS', 1.0000, 0.00, 0.00, 15, '2026-11-27');
+INSERT INTO `products` (`productid`, `productname`, `unitcost`, `unitprice`, `purchaseunit`, `salesunit`, `UnitRatio`, `quantity`, `expiredate`, `openingdate`, `openingqty`, `openingcost`) VALUES
+(1, 'CALAF', 23.00, 0.00, 'TAN', 'QIYAAS', 1.0000, 15, '2026-11-27', NULL, NULL, NULL);
 
 -- --------------------------------------------------------
 
@@ -889,7 +947,8 @@ DELIMITER ;
 CREATE TABLE `quotationitems` (
   `quotationitemid` int(10) UNSIGNED NOT NULL COMMENT 'Unique quotation line number; identifies the line in every other table',
   `quotationid` int(10) UNSIGNED NOT NULL COMMENT 'Quotation this line belongs to; links to quotations.quotationid, lines are deleted with the quotation',
-  `livestockid` int(10) UNSIGNED NOT NULL COMMENT 'Livestock item quoted; links to livestock.livestockid; a quotation never changes stock',
+  `livestockid` int(10) UNSIGNED DEFAULT NULL,
+  `productid` int(10) UNSIGNED DEFAULT NULL,
   `quantity` int(10) UNSIGNED NOT NULL COMMENT 'Number of animals quoted; whole number greater than 0',
   `priceeach` decimal(9,2) NOT NULL COMMENT 'Price each: quoted price of one animal; 0 or more',
   `linetotal` decimal(11,2) NOT NULL COMMENT 'Quantity times selling price; calculated by the server'
@@ -899,9 +958,9 @@ CREATE TABLE `quotationitems` (
 -- Dumping data for table `quotationitems`
 --
 
-INSERT INTO `quotationitems` (`quotationitemid`, `quotationid`, `livestockid`, `quantity`, `priceeach`, `linetotal`) VALUES
-(3, 2, 3, 3, 20.00, 60.00),
-(6, 3, 2, 2, 90.00, 180.00);
+INSERT INTO `quotationitems` (`quotationitemid`, `quotationid`, `livestockid`, `productid`, `quantity`, `priceeach`, `linetotal`) VALUES
+(3, 2, 3, NULL, 3, 20.00, 60.00),
+(6, 3, 2, NULL, 2, 90.00, 180.00);
 
 -- --------------------------------------------------------
 
@@ -988,7 +1047,8 @@ CREATE TABLE `salereturnitems` (
   `returnitemid` int(10) UNSIGNED NOT NULL COMMENT 'Unique return line number; identifies the line in every other table',
   `returnid` int(10) UNSIGNED NOT NULL COMMENT 'Return this line belongs to; links to salereturns.returnid, lines are deleted with the return',
   `invoiceitemid` int(10) UNSIGNED NOT NULL COMMENT 'Invoice line the animals were sold on; links to invoiceitems.invoiceitemid',
-  `livestockid` int(10) UNSIGNED NOT NULL COMMENT 'Livestock item returned; links to livestock.livestockid',
+  `livestockid` int(10) UNSIGNED DEFAULT NULL,
+  `productid` int(10) UNSIGNED DEFAULT NULL,
   `quantity` int(10) UNSIGNED NOT NULL COMMENT 'Animals returned, greater than 0; exactly what was put back into livestock.currentstock',
   `priceeach` decimal(9,2) NOT NULL COMMENT 'Price each: price of one animal on the original invoice line',
   `linetotal` decimal(11,2) NOT NULL COMMENT 'Quantity times selling price; calculated by the server'
@@ -998,8 +1058,8 @@ CREATE TABLE `salereturnitems` (
 -- Dumping data for table `salereturnitems`
 --
 
-INSERT INTO `salereturnitems` (`returnitemid`, `returnid`, `invoiceitemid`, `livestockid`, `quantity`, `priceeach`, `linetotal`) VALUES
-(1, 1, 2, 1, 1, 4.00, 4.00);
+INSERT INTO `salereturnitems` (`returnitemid`, `returnid`, `invoiceitemid`, `livestockid`, `productid`, `quantity`, `priceeach`, `linetotal`) VALUES
+(1, 1, 2, 1, NULL, 1, 4.00, 4.00);
 
 -- --------------------------------------------------------
 
@@ -1077,7 +1137,8 @@ CREATE TABLE `shareholders` (
 --
 
 INSERT INTO `shareholders` (`shareholderid`, `name`, `contact`, `address`, `agreementfile`, `beneficiaryname`, `beneficiarycontact`, `beneficiaryrelationship`) VALUES
-(1, 'ABDISALAM KHALIF', '615909090', 'DAYNIILE', 'uploads/shareholders/f3ae031dce7ebd178a566db75045892c.pdf', 'MOHAMED ALI ABDI', '615101010', 'WALAAL');
+(1, 'ABDISALAM KHALIF', '615909090', 'DAYNIILE', 'uploads/shareholders/f3ae031dce7ebd178a566db75045892c.pdf', 'MOHAMED ALI ABDI', '615101010', 'WALAAL'),
+(2, 'MOHAMED ALI ABDI', '615909020', 'HODAN', NULL, NULL, NULL, NULL);
 
 -- --------------------------------------------------------
 
@@ -1168,7 +1229,8 @@ CREATE TABLE `vat` (
 ALTER TABLE `accounts`
   ADD PRIMARY KEY (`accountid`),
   ADD UNIQUE KEY `uqaccountscode` (`code`),
-  ADD KEY `idxaccountsparentaccountid` (`parentaccountid`);
+  ADD KEY `idxaccountsparentaccountid` (`parentaccountid`),
+  ADD KEY `idxaccountsrole` (`accountrole`);
 
 --
 -- Indexes for table `accounttransfers`
@@ -1309,6 +1371,14 @@ ALTER TABLE `journallines`
   ADD KEY `idxjournallinesaccount` (`accountid`);
 
 --
+-- Indexes for table `lenders`
+--
+ALTER TABLE `lenders`
+  ADD PRIMARY KEY (`lenderid`),
+  ADD UNIQUE KEY `uqlenderscontact` (`contact`),
+  ADD KEY `idxlendersname` (`name`);
+
+--
 -- Indexes for table `livestock`
 --
 ALTER TABLE `livestock`
@@ -1375,7 +1445,7 @@ ALTER TABLE `permissions`
 --
 ALTER TABLE `products`
   ADD PRIMARY KEY (`productid`),
-  ADD UNIQUE KEY `uqproductsname` (`name`);
+  ADD UNIQUE KEY `uqproductsname` (`productname`);
 
 --
 -- Indexes for table `purchaseitems`
@@ -1403,7 +1473,8 @@ ALTER TABLE `purchases`
 ALTER TABLE `quotationitems`
   ADD PRIMARY KEY (`quotationitemid`),
   ADD KEY `idxquotationitemsquotationid` (`quotationid`),
-  ADD KEY `idxquotationitemslivestockid` (`livestockid`);
+  ADD KEY `idxquotationitemslivestockid` (`livestockid`),
+  ADD KEY `fkquotationitemsproductid` (`productid`);
 
 --
 -- Indexes for table `quotations`
@@ -1439,7 +1510,8 @@ ALTER TABLE `salereturnitems`
   ADD PRIMARY KEY (`returnitemid`),
   ADD KEY `idxsalereturnitemsreturnid` (`returnid`),
   ADD KEY `idxsalereturnitemsinvoiceitemid` (`invoiceitemid`),
-  ADD KEY `idxsalereturnitemslivestockid` (`livestockid`);
+  ADD KEY `idxsalereturnitemslivestockid` (`livestockid`),
+  ADD KEY `fksalereturnitemsproductid` (`productid`);
 
 --
 -- Indexes for table `salereturns`
@@ -1516,7 +1588,7 @@ ALTER TABLE `vat`
 -- AUTO_INCREMENT for table `accounts`
 --
 ALTER TABLE `accounts`
-  MODIFY `accountid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Unique account number; identifies the account in every other table', AUTO_INCREMENT=12;
+  MODIFY `accountid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Unique account number; identifies the account in every other table';
 
 --
 -- AUTO_INCREMENT for table `accounttransfers`
@@ -1528,7 +1600,7 @@ ALTER TABLE `accounttransfers`
 -- AUTO_INCREMENT for table `activitylogs`
 --
 ALTER TABLE `activitylogs`
-  MODIFY `activityid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Unique activity row number', AUTO_INCREMENT=88;
+  MODIFY `activityid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Unique activity row number', AUTO_INCREMENT=109;
 
 --
 -- AUTO_INCREMENT for table `assetadjustments`
@@ -1607,6 +1679,12 @@ ALTER TABLE `journalentries`
 --
 ALTER TABLE `journallines`
   MODIFY `journallineid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `lenders`
+--
+ALTER TABLE `lenders`
+  MODIFY `lenderid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Unique lender number; identifies the lender in every other table', AUTO_INCREMENT=2;
 
 --
 -- AUTO_INCREMENT for table `livestock`
@@ -1726,7 +1804,7 @@ ALTER TABLE `sentsmsrecipients`
 -- AUTO_INCREMENT for table `shareholders`
 --
 ALTER TABLE `shareholders`
-  MODIFY `shareholderid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Unique shareholder number; identifies the shareholder in every other table', AUTO_INCREMENT=2;
+  MODIFY `shareholderid` int(10) UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'Unique shareholder number; identifies the shareholder in every other table', AUTO_INCREMENT=3;
 
 --
 -- AUTO_INCREMENT for table `shareholdershares`
@@ -1892,6 +1970,7 @@ ALTER TABLE `purchases`
 --
 ALTER TABLE `quotationitems`
   ADD CONSTRAINT `fkquotationitemslivestockid` FOREIGN KEY (`livestockid`) REFERENCES `livestock` (`livestockid`) ON UPDATE CASCADE,
+  ADD CONSTRAINT `fkquotationitemsproductid` FOREIGN KEY (`productid`) REFERENCES `products` (`productid`) ON UPDATE CASCADE,
   ADD CONSTRAINT `fkquotationitemsquotationid` FOREIGN KEY (`quotationid`) REFERENCES `quotations` (`quotationid`) ON DELETE CASCADE ON UPDATE CASCADE;
 
 --
@@ -1923,6 +2002,7 @@ ALTER TABLE `salerefunds`
 ALTER TABLE `salereturnitems`
   ADD CONSTRAINT `fksalereturnitemsinvoiceitemid` FOREIGN KEY (`invoiceitemid`) REFERENCES `invoiceitems` (`invoiceitemid`) ON UPDATE CASCADE,
   ADD CONSTRAINT `fksalereturnitemslivestockid` FOREIGN KEY (`livestockid`) REFERENCES `livestock` (`livestockid`) ON UPDATE CASCADE,
+  ADD CONSTRAINT `fksalereturnitemsproductid` FOREIGN KEY (`productid`) REFERENCES `products` (`productid`) ON UPDATE CASCADE,
   ADD CONSTRAINT `fksalereturnitemsreturnid` FOREIGN KEY (`returnid`) REFERENCES `salereturns` (`returnid`) ON DELETE CASCADE ON UPDATE CASCADE;
 
 --

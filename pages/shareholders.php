@@ -8,23 +8,24 @@ declare(strict_types=1);
  * Bushra Farming and Livestock: Shareholders list (sidebar > People > Shareholders).
  *
  * One page, three AJAX actions (POST, JSON): list, save, delete.
- * Same shell as pages/customers.php and pages/livestock.php.
+ * Same shell and same rules as pages/dashboard.php.
  * Duplicate shareholder names are allowed (two people can share a name).
  * Each shareholder may have one beneficiary (three columns) and one notary agreement file
  * (PDF, JPG, JPEG or PNG, 5 MB maximum) saved in uploads/shareholders/.
  *
- * NO LOGIN for now: this page does not check a session or a permission.
- * When login returns, call the auth helpers of ../db.php right after the
- * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_shareholder()).
+ * LOGIN REQUIRED: an anonymous visitor is redirected to login.php (dt_require_login;
+ * a POST gets a JSON 401), and a signed-in user needs the Shareholders permission
+ * (menu 6, submenu 3). The sidebar and the user menu only show pages the signed-in
+ * user may open. The signed-in user id is written to ActivityLogs.
  * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
 
-require_once __DIR__ . '/../db.php';
-
 if (!defined('DT_ALLOW_CDN')) {
     define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
 }
+
+require_once __DIR__ . '/../db.php';
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
@@ -36,6 +37,9 @@ const DT_MAX_ADDRESS     = 255;
 const DT_MAX_BEN_NAME    = 150;
 const DT_MAX_BEN_CONTACT = 50;
 const DT_MAX_BEN_REL     = 100;
+
+const DT_PERM_MENU    = 6; // People
+const DT_PERM_SUBMENU = 3; // Shareholders
 
 const DT_MAX_FILE_BYTES = 5 * 1024 * 1024;          // agreement file: 5 MB maximum
 const DT_UPLOAD_REL     = 'uploads/shareholders';   // relative folder stored in the database (next to pages/)
@@ -305,6 +309,25 @@ function dt_n(): string
 }
 
 /**
+ * Id of the signed-in user (for the activity log), or null when the session holds none.
+ *
+ * @return int|null User id.
+ */
+function dt_current_user_id(): ?int
+{
+    if (session_status() !== PHP_SESSION_ACTIVE) {
+        return null;
+    }
+    foreach (['userid', 'user_id', 'id'] as $key) {
+        if (isset($_SESSION[$key]) && (int)$_SESSION[$key] > 0) {
+            return (int)$_SESSION[$key];
+        }
+    }
+
+    return null;
+}
+
+/**
  * Find the logo and return its URL.
  * Searches each folder of DT_LOGO_DIRS: the preferred file name first (exact,
  * then case-insensitive), then any image whose name contains "logo".
@@ -381,6 +404,39 @@ function dt_icon(string $name): string
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
         . ($paths[$name] ?? '') . '</svg>';
+}
+
+/**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition (see $allNavigation below).
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
 }
 
 /* ================================================================
@@ -611,7 +667,7 @@ function dt_count_references(PDO $pdo, int $id): array
 }
 
 /**
- * Write a shareholder activity row (call before commit). Without login the user is unknown: UserID is NULL ("System" on the dashboard).
+ * Write a shareholder activity row (call before commit) with the signed-in user id.
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -623,8 +679,8 @@ function dt_log_shareholder(PDO $pdo, string $action, string $text): void
 {
     dt_q(
         $pdo,
-        'INSERT INTO ActivityLogs (UserID, Action, Description, ActivityDate) VALUES (NULL, :a, :d, NOW())',
-        ['a' => $action, 'd' => mb_substr($text, 0, 255)]
+        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
+        ['u' => dt_current_user_id(), 'a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
 }
 
@@ -788,6 +844,7 @@ function dt_act_delete(PDO $pdo): array
 
 /**
  * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping.
+ * Login and permission are already checked by the request flow before this runs.
  *
  * @return never
  */
@@ -827,7 +884,7 @@ function dt_handle_post(): never
 }
 
 /* ================================================================
- * 5. HTML SHELL (same look as customers.php): CSS, head, topbar, sidebar, footer
+ * 5. HTML SHELL (same look as dashboard.php): CSS, head, topbar, sidebar, footer
  * ============================================================== */
 
 /**
@@ -1011,9 +1068,6 @@ body.enlarged .brand-text { display: none; }
 .form-control.is-invalid:focus { box-shadow: 0 0 0 2px rgba(157, 29, 34, 0.3); }
 .form-control-file { font-size: 14px; max-width: 100%; }
 .form-control-file.is-invalid { outline: 2px solid var(--danger); outline-offset: 2px; }
-.invalid-feedback { color: var(--danger); font-size: 13px; font-weight: 500; }
-label { color: var(--heading); font-weight: 500; font-size: 14px; }
-label .req { color: var(--danger); }
 .form-section-title {
     margin: 0 0 12px; padding-bottom: 4px; border-bottom: 1px solid var(--line);
     font-size: 13px; font-weight: 600; letter-spacing: .03em; text-transform: uppercase; color: var(--brand-primary);
@@ -1021,6 +1075,9 @@ label .req { color: var(--danger); }
 .form-section-title.spaced { margin-top: 18px; }
 .file-note { font-size: 13px; color: var(--muted); }
 .current-file { font-size: 14px; color: var(--text); word-break: break-all; }
+.invalid-feedback { color: var(--danger); font-size: 13px; font-weight: 500; }
+label { color: var(--heading); font-weight: 500; font-size: 14px; }
+label .req { color: var(--danger); }
 
 /* ===== Modals ===== */
 .modal-content { border: 0; border-radius: 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
@@ -1183,21 +1240,21 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
-            $isPeople = ($key === 'people'); ?>
+        <?php foreach ($p['nav'] as $item):
+            $isPeople = ($item['key'] === 'people'); ?>
             <li>
-                <?php if ($subs): ?>
-                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($label) ?>" aria-expanded="<?= $isPeople ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($key) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span><?= dt_icon('caret') ?>
+                <?php if ($item['subs']): ?>
+                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($item['label']) ?>" aria-expanded="<?= $isPeople ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($item['key']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span><?= dt_icon('caret') ?>
                     </button>
-                    <div class="sub<?= $isPeople ? ' show' : '' ?>" id="sub-<?= dt_e($key) ?>">
-                        <?php foreach ($subs as [$subLabel, $subPage]): ?>
-                            <a href="<?= dt_e($subPage) ?>"<?= ($isPeople && $subPage === 'shareholders.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($subLabel) ?></span></a>
+                    <div class="sub<?= $isPeople ? ' show' : '' ?>" id="sub-<?= dt_e($item['key']) ?>">
+                        <?php foreach ($item['subs'] as $sub): ?>
+                            <a href="<?= dt_e($sub['page']) ?>"<?= ($isPeople && $sub['page'] === 'shareholders.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($sub['label']) ?></span></a>
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
+                    <a href="<?= dt_e($item['page']) ?>" title="<?= dt_e($item['label']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span>
                     </a>
                 <?php endif; ?>
             </li>
@@ -1388,11 +1445,17 @@ function dt_modal_delete(): void
  * 7. REQUEST FLOW
  * ============================================================== */
 
+dt_security_headers();
+
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * LOGIN REQUIRED: no anonymous access, no access without permission.
+ * dt_require_login()      -> anonymous = redirect to login.php (POST = JSON 401)
+ * dt_require_permission() -> no Shareholders permission = 403 page
+ * Both run before anything is read from the database or printed.
  * ============================================================== */
 
-dt_security_headers();
+dt_require_login();
+dt_require_permission(DT_PERM_MENU, DT_PERM_SUBMENU);
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1405,76 +1468,93 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
     dt_json(dt_fail('Method not allowed.'), 405);
 }
 
-/* ---------- GET: collect everything the page needs, then release the session ---------- */
+/* ---------- GET: collect everything the page needs (session first), then release the session ---------- */
 
 $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
-$userName   = 'Administrator';
-$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$userName   = trim((string)($_SESSION['name'] ?? ''));
+$userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
+$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
+
+/**
+ * Sidebar: key, label, icon, menu id, page, submenu id (for items without submenus) and submenu links.
+ * Every link carries its permission ids (menu + submenu): the sidebar only shows what the user may open.
+ * A group with submenus renders as an expandable button; its own page is reached through its submenu links.
+ * ALL pages live flat in pages/, so every link is just a file name relative to this file.
+ * Identical to the sidebar of pages/dashboard.php (keep both in sync).
+ *
+ * @var list<array<string,mixed>> $allNavigation
+ */
+$allNavigation = [
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
+        ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
+        ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
+        ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
+        ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
+        ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+    ]],
+    ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
+        ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
+        ['label' => 'Customer Deposit',  'page' => 'customerdeposit.php', 'submenu' => 9],
+        ['label' => 'Payments',          'page' => 'payments.php',        'submenu' => 3],
+        ['label' => 'Expenses',          'page' => 'expenses.php',        'submenu' => 4],
+        ['label' => 'Account Transfer',  'page' => 'accounttransfer.php', 'submenu' => 5],
+        ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
+        ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
+        ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
+        ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+    ]],
+    ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
+        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+    ]],
+    ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
+];
+$navigation = dt_filter_navigation($allNavigation);
+
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
+];
+$userMenu = array_values(array_map(
+    static fn (array $m): array => [$m[0], $m[1], $m[2]],
+    array_filter(
+        $allUserMenu,
+        static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+    )
+));
+
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-
-/**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
- *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
- */
-$navigation = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -1629,7 +1709,17 @@ $n         = dt_n();
       return $('<div>').text(s == null ? '' : s).html();
     }
 
+    // Session expired (401) or permission removed (403): go back to the login page.
+    function authFailed(xhr) {
+      if (xhr && xhr.status === 401) {
+        window.location.href = 'login.php';
+        return true;
+      }
+      return false;
+    }
+
     function apiFail(xhr) {
+      if (authFailed(xhr)) { return; }
       var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
       toastr.error(msg);
     }
@@ -1658,7 +1748,10 @@ $n         = dt_n();
         type: 'POST',
         data: function (d) { d.action = 'list'; d.csrf_token = CSRF; },
         dataSrc: 'data',
-        error: function (xhr) { if (window.console) { console.warn('shareholders list request failed (HTTP ' + (xhr && xhr.status) + ')'); } }
+        error: function (xhr) {
+          if (authFailed(xhr)) { return; }
+          if (window.console) { console.warn('shareholders list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+        }
       },
       columns: [
         { data: 'shareholderid' },
