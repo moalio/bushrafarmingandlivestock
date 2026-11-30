@@ -11520,6 +11520,7 @@ $bfMenu = [
     ['reports', 'Reports', 'reports', 8, 'salesreport.php', [
         ['Sales Report', 'salesreport.php', 1],
         ['Purchase Report', 'purchasesreport.php', 2],
+        ['Products Report', 'productsreport.php', 23],
         ['Livestock', 'livestockreport.php', 3],
         ['Customers', 'customersreport.php', 4],
         ['Suppliers', 'suppliersreport.php', 5],

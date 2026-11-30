@@ -14,7 +14,7 @@ declare(strict_types=1);
  * Automatic receipts: a receipt whose note is exactly DT_AUTO_NOTE was written by the Sales page together
  * with an invoice. It is shown in the list but it is read-only here (page and server).
  *
- * NO LOGIN for now: this page does not check a session or a permission.
+ * NO LOGIN for now: this page does not check a session or a permission. [WRONG NOW: dt_require_login() and dt_require_permission(7, 2) are called in the request flow.]
  * When login returns, call the auth helpers of ../db.php right after the
  * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_receipt()).
  * Single tenant: no agency id in any query.
@@ -1561,10 +1561,13 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * NO LOGIN: nothing is checked here for now (no session, no permission). WRONG NOW: dt_require_login() and dt_require_permission(7, 2) below DO check.
  * ============================================================== */
 
 dt_security_headers();
+
+dt_require_login();
+dt_require_permission(7, 2);
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1581,7 +1584,8 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 
 $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
-$userName   = 'Administrator';
+$userName   = trim((string)($_SESSION['name'] ?? ''));
+$userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
 $initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
@@ -1613,7 +1617,76 @@ if (session_status() === PHP_SESSION_ACTIVE) {
  *
  * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
  */
-$navigation = [
+$bfMenu = [
+    ['dashboard', 'Dashboard', 'home', 1, 'dashboard.php', []],
+    ['livestock', 'Livestock', 'livestock', 3, 'livestock.php', []],
+    ['products', 'Products', 'products', 4, 'products.php', []],
+    ['people', 'People', 'people', 6, 'customers.php', [
+        ['Customers', 'customers.php', 1],
+        ['Suppliers', 'suppliers.php', 2],
+        ['Shareholders', 'shareholders.php', 3],
+        ['Employees', 'employees.php', 4],
+        ['Lenders', 'lenders.php', 5],
+    ]],
+    ['accounting', 'Accounting', 'accounting', 7, 'chartofaccounts.php', [
+        ['Chart of Accounts', 'chartofaccounts.php', 1],
+        ['Receipts', 'receipts.php', 2],
+        ['Customer Deposit', 'customerdeposit.php', 9],
+        ['Payments', 'payments.php', 3],
+        ['Expenses', 'expenses.php', 4],
+        ['Account Transfer', 'accounttransfer.php', 5],
+        ["Owner's Equity", 'equity.php', 6],
+        ['Payrolls', 'payrolls.php', 7],
+        ['Assets', 'assets.php', 8],
+        ['General Journal', 'generaljournal.php', 10],
+    ]],
+    ['reports', 'Reports', 'reports', 8, 'salesreport.php', [
+        ['Sales Report', 'salesreport.php', 1],
+        ['Purchase Report', 'purchasesreport.php', 2],
+        ['Products Report', 'productsreport.php', 23],
+        ['Livestock', 'livestockreport.php', 3],
+        ['Customers', 'customersreport.php', 4],
+        ['Suppliers', 'suppliersreport.php', 5],
+        ['Employees', 'employeesreport.php', 6],
+        ['Shareholders', 'shareholdersreport.php', 7],
+        ['Users', 'usersreport.php', 8],
+        ['Chart of Accounts', 'chartofaccountsreport.php', 9],
+        ['Receipts', 'receiptsreport.php', 10],
+        ['Deposit Report', 'depositreport.php', 21],
+        ['Payments', 'paymentsreport.php', 11],
+        ['Cash Report', 'cashreport.php', 12],
+        ['Expenses', 'expensesreport.php', 13],
+        ['Account Transfer', 'accounttransferreport.php', 14],
+        ['Payrolls', 'payrollsreport.php', 15],
+        ['Assets', 'assetsreport.php', 16],
+        ['Trial Balance', 'trialbalance.php', 22],
+        ['Income Statement', 'incomestatement.php', 17],
+        ['Equity Statement', 'equitystatement.php', 18],
+        ['Balance Sheet', 'balancesheet.php', 19],
+        ['Cash Flow', 'cashflow.php', 20],
+    ]],
+    ['settings', 'Settings', 'settings', 9, 'settings.php', []],
+];
+dt_session_start(); // dt_has_permission() needs an active session
+$navigation = [];
+foreach ($bfMenu as [$bfKey, $bfLabel, $bfIcon, $bfMenuId, $bfPage, $bfSubs]) {
+    if ($bfSubs === []) {
+        if (dt_has_permission($bfMenuId, 1)) {
+            $navigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, []];
+        }
+        continue;
+    }
+    $bfAllowed = [];
+    foreach ($bfSubs as [$bfSubLabel, $bfSubPage, $bfSubId]) {
+        if (dt_has_permission($bfMenuId, $bfSubId)) {
+            $bfAllowed[] = [$bfSubLabel, $bfSubPage];
+        }
+    }
+    if ($bfAllowed !== []) {
+        $navigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, $bfAllowed];
+    }
+}
+$navigationOld = [
     ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
     ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
     ['products',   'Products',   'products',   'products.php',   []],
@@ -1660,7 +1733,17 @@ $navigation = [
 ];
 
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [
+$userMenu = [];
+if (dt_has_permission(10, 1)) {
+    $userMenu[] = ['Users', 'users.php', 'users'];
+}
+if (dt_has_permission(10, 2)) {
+    $userMenu[] = ['Activities', 'activities.php', 'activities'];
+}
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
+$userMenuOld = [
     ['Users',      'users.php',      'users'],
     ['Activities', 'activities.php', 'activities'],
 ];

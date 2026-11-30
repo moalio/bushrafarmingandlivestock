@@ -1252,6 +1252,7 @@ $allNavigation = [
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
         ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
         ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
         ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
         ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
@@ -1267,6 +1268,7 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
         ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],

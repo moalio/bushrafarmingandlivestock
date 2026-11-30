@@ -4946,6 +4946,9 @@ function dt_view_list(): void
                   <h2 class="header-title">Product List</h2>
                   <div class="card-actions">
                     <button type="button" class="btn btn-success btn-sm" id="btnPurchase"><i class="fas fa-shopping-cart mr-1" aria-hidden="true"></i> Purchase Product</button>
+                    <?php if (dt_has_permission(8, 23)): ?>
+                    <a class="btn btn-secondary btn-sm" href="productsreport.php"><i class="fas fa-chart-bar mr-1" aria-hidden="true"></i> Products Report</a>
+                    <?php endif; ?>
                     <button type="button" class="btn btn-success btn-sm" id="btnPurchases"><i class="fas fa-list mr-1" aria-hidden="true"></i> Purchases</button>
                     <button type="button" class="btn btn-info btn-sm" id="btnSale"><i class="fas fa-cash-register mr-1" aria-hidden="true"></i> Add New Sale</button>
                     <button type="button" class="btn btn-info btn-sm" id="btnSales"><i class="fas fa-file-invoice-dollar mr-1" aria-hidden="true"></i> Sales</button>
@@ -5767,6 +5770,7 @@ $logoUrl    = dt_find_logo(DT_LOGO_FILE);
  * ALL pages live flat in pages/, so every link is just a file name.
  *
  * Reports > Trial Balance (trialbalance.php, 8-22) must also be added to DT_ROUTES of db.php and to the catalog of pages/users.php.
+ * Reports > Products Report (productsreport.php, 8-23) must also be in DT_ROUTES of db.php and in the catalog of pages/users.php (same as dashboard.php).
  */
 $bfMenu = [
     ['dashboard', 'Dashboard', 'home', 1, 'dashboard.php', []],
@@ -5794,6 +5798,7 @@ $bfMenu = [
     ['reports', 'Reports', 'reports', 8, 'salesreport.php', [
         ['Sales Report', 'salesreport.php', 1],
         ['Purchase Report', 'purchasesreport.php', 2],
+        ['Products Report', 'productsreport.php', 23],
         ['Livestock', 'livestockreport.php', 3],
         ['Customers', 'customersreport.php', 4],
         ['Suppliers', 'suppliersreport.php', 5],

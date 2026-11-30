@@ -21,13 +21,17 @@ declare(strict_types=1);
  * The Hormuud API call itself is NOT implemented until its specification is supplied: dt_send_hormuud() only checks
  * the credentials and answers "Hormuud API is not configured" (counted as Failed).
  *
- * NO LOGIN for now: this page does not check a session or a permission.
- * When login returns, call dt_require_permission for Settings > SMS (key to be confirmed) right after the
- * "NO LOGIN" marker in the request flow below, for the page and for the seven actions, before the CSRF check, and
- * pass the logged-in user id to sentsms.userid and activitylogs.userid (NULL for now).
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(9, 1) run first, same as dashboard.php.
+ * Permission Settings (menu 9, submenu 1) is checked right after the
+ * "LOGIN REQUIRED" marker in the request flow below, for the page and for the seven actions, before the CSRF check, and
+ * the logged-in user id goes to sentsms.userid and activitylogs.userid (read from the session).
  * Single tenant.
  * ---------------------------------------------------------------
  */
+
+if (!defined('DT_ALLOW_CDN')) {
+    define('DT_ALLOW_CDN', true); // must be set BEFORE db.php so its CSP allows the CDN hosts
+}
 
 require_once __DIR__ . '/../db.php';
 
@@ -222,7 +226,42 @@ if (!function_exists('dt_transaction')) {
         }
     }
 }
+if (!function_exists('dt_sms_user_id')) {
+    /**
+     * Id of the signed-in user, or null when the session holds none.
+     *
+     * @return int|null User id.
+     */
+    function dt_sms_user_id(): ?int
+    {
+        $id = (int)($_SESSION['userid'] ?? $_SESSION['user_id'] ?? 0);
+
+        return $id > 0 ? $id : null;
+    }
+}
 if (!function_exists('dt_sms_log')) {
+    /**
+     * Write an activitylogs row with the signed-in user (call inside the transaction, before the commit).
+     * Never pass a secret in $text.
+     *
+     * @param PDO    $pdo    Connection.
+     * @param string $action Add | Update | Delete.
+     * @param string $text   Description (cut to 255 characters).
+     * @param string $ref    Reference, for example SMSGW-1 or SMS-12.
+     *
+     * @return void
+     */
+    function dt_sms_log(PDO $pdo, string $action, string $text, string $ref = ''): void
+    {
+        dt_q(
+            $pdo,
+            'INSERT INTO activitylogs (userid, invoicenumber, action, description, activitydate)
+             VALUES (:uid, :ref, :action, :text, NOW())',
+            ['uid' => dt_sms_user_id(), 'ref' => $ref, 'action' => $action, 'text' => mb_substr($text, 0, 255)]
+        );
+    }
+}
+if (!function_exists('dt_sms_log_old')) {
     /**
      * Write an activitylogs row (call inside the transaction, before the commit). The user is NULL until login returns.
      * Never pass a secret in $text.
@@ -234,7 +273,7 @@ if (!function_exists('dt_sms_log')) {
      *
      * @return void
      */
-    function dt_sms_log(PDO $pdo, string $action, string $text, string $ref): void
+    function dt_sms_log_old(PDO $pdo, string $action, string $text, string $ref): void
     {
         dt_q(
             $pdo,
@@ -841,6 +880,97 @@ function dt_build_recipients(PDO $pdo, array $ids): array
  * @throws Throwable When phase B fails (logged with the batch number).
  */
 function dt_act_sms_send(PDO $pdo): array
+{
+    set_time_limit(300);        // a batch must not be cut half-way
+    ignore_user_abort(true);
+
+    $in         = dt_read_send_input($pdo);
+    $gateway    = $in['gateway'];
+    $message    = $in['message'];
+    $recipients = dt_build_recipients($pdo, $in['ids']);
+
+    dt_gateway_key(); // fails early (before anything is saved) when the key is not configured
+
+    $total  = count($recipients);
+    $userId = dt_sms_user_id(); // read the session BEFORE it is released
+
+    // Phase A: the batch row (final recipient count, counts filled in phase B)
+    $smsId = (int)dt_transaction(static function (PDO $pdo) use ($message, $total, $userId): int {
+        dt_q(
+            $pdo,
+            'INSERT INTO sentsms (message, provider, recipientcount, successcount, failedcount, userid, sentat)
+             VALUES (:m, :p, :rc, 0, 0, :uid, NOW())',
+            ['m' => $message, 'p' => DT_SMS_PROVIDER, 'rc' => $total, 'uid' => $userId]
+        );
+
+        return (int)$pdo->lastInsertId();
+    });
+
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close(); // a long batch must not lock the session
+    }
+
+    $sent   = 0;
+    $failed = 0;
+    $rows   = [];
+    foreach ($recipients as $r) {
+        if (!$r['valid']) {
+            $failed++;
+            $rows[] = [$r['cid'], $r['phone'], 'Failed', 'Invalid phone number'];
+            continue;
+        }
+
+        [$ok, $note] = dt_send_hormuud($gateway, $r['phone'], $message);
+        if ($ok) {
+            $sent++;
+            $rows[] = [$r['cid'], $r['phone'], 'Sent', null];
+        } else {
+            $failed++;
+            $rows[] = [$r['cid'], $r['phone'], 'Failed', dt_short_note($note)];
+        }
+    }
+
+    // Phase B: recipients, final counts and the activity row in ONE transaction
+    try {
+        dt_transaction(static function (PDO $pdo) use ($smsId, $rows, $sent, $failed, $total): void {
+            $insert = $pdo->prepare(
+                'INSERT INTO sentsmsrecipients (smsid, customerid, phone, status, errornote)
+                 VALUES (:s, :c, :p, :st, :n)'
+            );
+            foreach ($rows as $row) {
+                $insert->execute(['s' => $smsId, 'c' => $row[0], 'p' => $row[1], 'st' => $row[2], 'n' => $row[3]]);
+            }
+
+            dt_q(
+                $pdo,
+                'UPDATE sentsms SET successcount = :sc, failedcount = :fc WHERE smsid = :id',
+                ['sc' => $sent, 'fc' => $failed, 'id' => $smsId]
+            );
+
+            dt_sms_log(
+                $pdo,
+                'Add',
+                'SMS sent: ' . $total . ' recipient(s), ' . $sent . ' sent, ' . $failed . ' failed',
+                'SMS-' . $smsId
+            );
+        });
+    } catch (Throwable $e) {
+        dt_log_error('[sms phase B failed, batch ' . $smsId . ': ' . $sent . ' sent, ' . $failed . ' failed] ' . dt_describe_throwable($e));
+        throw $e; // the handler answers "Server error. Please try again." (500)
+    }
+
+    $text = 'SMS sent to ' . $sent . ' of ' . $total . ' recipient(s).';
+    if ($failed > 0) {
+        $text .= ' ' . $failed . ' failed. Open the SMS details to see why.';
+    }
+
+    return ['success' => true, 'message' => $text, 'failed' => $failed];
+}
+
+/**
+ * Old version (userid always NULL). No longer called.
+ */
+function dt_act_sms_send_old(PDO $pdo): array
 {
     set_time_limit(300);        // a batch must not be cut half-way
     ignore_user_abort(true);
@@ -1644,12 +1774,14 @@ function dt_modal_view(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
- * When login returns, call dt_require_permission for Settings > SMS (key to be confirmed) right here: it covers
- * the page (GET) and the seven actions (POST) and must run before the CSRF check; pass the logged-in user id to
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401); no permission = 403 page.
+ * Done: dt_require_permission(9, 1) for Settings > SMS runs right here: it covers
+ * the page (GET) and the seven actions (POST) and runs before the CSRF check; the logged-in user id goes to
  * sentsms.userid and activitylogs.userid.
  * ============================================================== */
 
+dt_require_login();
+dt_require_permission(9, 1);
 dt_security_headers();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -1667,8 +1799,9 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 
 $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
-$userName   = 'Administrator';
-$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$userName   = trim((string)($_SESSION['name'] ?? ''));
+$userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
+$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
@@ -1682,7 +1815,104 @@ if (session_status() === PHP_SESSION_ACTIVE) {
  *
  * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
  */
-$navigation = [
+if (!function_exists('dt_filter_navigation')) {
+    /**
+     * Keep only the sidebar entries the signed-in user may open.
+     *
+     * @param list<array<string,mixed>> $menu Sidebar definition.
+     *
+     * @return list<array<string,mixed>> Allowed entries.
+     */
+    function dt_filter_navigation(array $menu): array
+    {
+        $allowed = [];
+        foreach ($menu as $item) {
+            if ($item['subs'] === []) {
+                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                    $allowed[] = $item;
+                }
+                continue;
+            }
+            $subs = array_values(array_filter(
+                $item['subs'],
+                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+            ));
+            if ($subs !== []) {
+                $item['subs'] = $subs;
+                $allowed[]    = $item;
+            }
+        }
+
+        return $allowed;
+    }
+}
+
+if (session_status() !== PHP_SESSION_ACTIVE) {
+    session_start(); // permissions must be readable while the sidebar and user menu are built (same order as dashboard.php)
+}
+
+$allNavigation = [
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
+        ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
+        ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
+        ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
+        ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
+        ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+    ]],
+    ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
+        ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
+        ['label' => 'Customer Deposit',  'page' => 'customerdeposit.php', 'submenu' => 9],
+        ['label' => 'Payments',          'page' => 'payments.php',        'submenu' => 3],
+        ['label' => 'Expenses',          'page' => 'expenses.php',        'submenu' => 4],
+        ['label' => 'Account Transfer',  'page' => 'accounttransfer.php', 'submenu' => 5],
+        ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
+        ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
+        ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
+        ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+    ]],
+    ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
+        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
+        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
+        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+    ]],
+    ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
+];
+
+// Convert the filtered menu to the tuple format that dt_render_open() reads.
+$navigation = [];
+foreach (dt_filter_navigation($allNavigation) as $navItem) {
+    $navSubs = [];
+    foreach ($navItem['subs'] as $navSub) {
+        $navSubs[] = [$navSub['label'], $navSub['page']];
+    }
+    $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
+}
+
+$navigationOld = [
     ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
     ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
     ['products',   'Products',   'products',   'products.php',   []],
@@ -1729,7 +1959,20 @@ $navigation = [
 ];
 
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
+];
+$userMenu = array_values(array_filter(
+    $allUserMenu,
+    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+));
+
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
+
+$userMenuOld = [
     ['Users',      'users.php',      'users'],
     ['Activities', 'activities.php', 'activities'],
 ];
@@ -1896,6 +2139,7 @@ $n         = dt_n();
       data.csrf_token = CSRF;
       return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
         .fail(function (xhr) {
+          if (xhr.status === 401) { window.location.reload(); return; }
           var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
           toastr.error(msg);
         });

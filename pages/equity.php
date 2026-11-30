@@ -17,7 +17,7 @@ declare(strict_types=1);
  * the balance of that account. Shares can never add up to more than 100.00 percent.
  * This page writes ONLY to equity, shareholdershares and activitylogs.
  *
- * NO LOGIN for now: this page does not check a session or a permission.
+ * NO LOGIN for now: this page does not check a session or a permission. [WRONG NOW: the request flow calls dt_require_login() and dt_require_permission(7, 6).]
  * When login returns, call the auth helpers of ../db.php right after the
  * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_equity()).
  * Single tenant: no agency id in any query.
@@ -336,6 +336,7 @@ function dt_find_logo(string $preferred): string
 function dt_icon(string $name): string
 {
     static $paths = [
+        'purchases'  => '<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>',
         'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
         'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
         'purchases'  => '<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>',
@@ -730,7 +731,7 @@ function dt_equity_text(string $type, string $verb, mixed $amount, string $holde
 }
 
 /**
- * Write an activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard).
+ * Write an activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard). [NOW: the userid is read from $_SESSION when a user is logged in.]
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -739,6 +740,16 @@ function dt_equity_text(string $type, string $verb, mixed $amount, string $holde
  * @return void
  */
 function dt_log_equity(PDO $pdo, string $action, string $text): void
+{
+    $uid = (int)($_SESSION['userid'] ?? $_SESSION['user_id'] ?? 0);
+    dt_q(
+        $pdo,
+        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
+        ['u' => $uid > 0 ? $uid : null, 'a' => $action, 'd' => mb_substr($text, 0, 255)]
+    );
+}
+
+function dt_log_equity_old(PDO $pdo, string $action, string $text): void
 {
     dt_q(
         $pdo,
@@ -1904,9 +1915,11 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * NO LOGIN: nothing is checked here for now (no session, no permission). WRONG NOW: dt_require_login() and dt_require_permission(7, 6) below DO check.
  * ============================================================== */
 
+dt_require_login();
+dt_require_permission(7, 6);
 dt_security_headers();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -1924,7 +1937,9 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 
 $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
-$userName   = 'Administrator';
+$userName   = trim((string)($_SESSION['name'] ?? ''));
+$userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
+$userNameOld = 'Administrator';
 $initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
@@ -1964,7 +1979,100 @@ foreach ($accounts as $a) {
  *
  * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
  */
-$navigation = [
+if (!function_exists('dt_filter_navigation')) {
+    function dt_filter_navigation(array $menu): array
+    {
+        $allowed = [];
+        foreach ($menu as $item) {
+            if ($item['subs'] === []) {
+                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                    $allowed[] = $item;
+                }
+                continue;
+            }
+            $subs = array_values(array_filter(
+                $item['subs'],
+                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+            ));
+            if ($subs !== []) {
+                $item['subs'] = $subs;
+                $allowed[]    = $item;
+            }
+        }
+
+        return $allowed;
+    }
+}
+
+dt_session_start(); // dt_has_permission() needs an active session
+
+$allNavigation = [
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    /* ['key' => 'sales', 'label' => 'Sales', 'icon' => 'sales', 'menu' => 2, 'submenu' => 1, 'page' => 'invoices.php', 'subs' => [
+        ['label' => 'Invoices',   'page' => 'invoices.php',   'submenu' => 1],
+        ['label' => 'Quotations', 'page' => 'quotations.php', 'submenu' => 2],
+    ]],
+    */ ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    // ['key' => 'purchases', 'label' => 'Purchases', 'icon' => 'purchases', 'menu' => 5, 'submenu' => 1, 'page' => 'purchases.php', 'subs' => []],
+    ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
+        ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
+        ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
+        ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
+        ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
+        ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+    ]],
+    ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
+        ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
+        ['label' => 'Customer Deposit',  'page' => 'customerdeposit.php', 'submenu' => 9],
+        ['label' => 'Payments',          'page' => 'payments.php',        'submenu' => 3],
+        ['label' => 'Expenses',          'page' => 'expenses.php',        'submenu' => 4],
+        ['label' => 'Account Transfer',  'page' => 'accounttransfer.php', 'submenu' => 5],
+        ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
+        ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
+        ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
+        ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+    ]],
+    ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
+        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
+        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
+        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+    ]],
+    ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
+];
+
+// Convert the filtered menu to the tuple format that dt_render_open() already reads.
+$navigation = [];
+foreach (dt_filter_navigation($allNavigation) as $navItem) {
+    $navSubs = [];
+    foreach ($navItem['subs'] as $navSub) {
+        $navSubs[] = [$navSub['label'], $navSub['page']];
+    }
+    $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
+}
+
+/* $navigationOld = [
     ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
     ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
     ['products',   'Products',   'products',   'products.php',   []],
@@ -2010,8 +2118,18 @@ $navigation = [
     ['settings',   'Settings',   'settings',   'settings.php',   []],
 ];
 
+*/
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [
+$userMenu = array_values(array_filter(
+    [['Users', 'users.php', 'users', 10, 1], ['Activities', 'activities.php', 'activities', 10, 2]],
+    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+));
+
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
+
+$userMenuOld = [
     ['Users',      'users.php',      'users'],
     ['Activities', 'activities.php', 'activities'],
 ];

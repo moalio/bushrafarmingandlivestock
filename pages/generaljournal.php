@@ -2073,7 +2073,7 @@ $navigation = [
     ]],
     ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
         ['Chart of Accounts', 'chartofaccounts.php'],
-        ['General Journal',   'generaljournal.php'],
+        // ['General Journal',   'generaljournal.php'],
         ['Receipts',          'receipts.php'],
         ['Customer Deposit',  'customerdeposit.php'],
         ['Payments',          'payments.php'],
@@ -2082,6 +2082,7 @@ $navigation = [
         ["Owner's Equity",    'equity.php'],
         ['Payrolls',          'payrolls.php'],
         ['Assets',            'assets.php'],
+        ['General Journal',   'generaljournal.php'],
     ]],
     ['reports',    'Reports',    'reports',    'salesreport.php', [
         ['Sales Report',      'salesreport.php'],
