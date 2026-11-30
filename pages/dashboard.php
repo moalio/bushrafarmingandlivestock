@@ -21,6 +21,7 @@ declare(strict_types=1);
  *   sales        = invoices      (invoicedate, totalamount, paidamount)
  *   expenses     = expenses      (expensedate, amount)
  *   receivables  = invoices      (totalamount - paidamount)
+ *   products     = products      (quantity, unitcost, expiredate)
  *   activity     = activitylogs  (+ users.name)
  * ---------------------------------------------------------------
  */
@@ -29,6 +30,7 @@ require_once __DIR__ . '/../db.php';
 
 const DT_ACTIVITY_LIMIT = 5;
 const DT_TREND_MONTHS   = 6;
+const DT_EXPIRE_DAYS    = 30;                                   // "expires soon" window of the Products card (same as pages/products.php)
 const DT_LOGO_FILE      = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS      = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
 
@@ -36,6 +38,7 @@ const DT_LOGO_DIRS      = ['uploads', 'assets', 'images'];     // folders next t
 const BF_SCHEMA = [
     'sales'    => ['table' => 'invoices', 'date' => 'invoicedate', 'total' => 'totalamount', 'paid' => 'paidamount'],
     'expenses' => ['table' => 'expenses', 'date' => 'expensedate', 'total' => 'amount'],
+    'products' => ['table' => 'products', 'quantity' => 'quantity', 'cost' => 'unitcost', 'expire' => 'expiredate'],
 ];
 
 /* ================================================================
@@ -209,6 +212,37 @@ function dt_open_balance(PDO $pdo, string $kind): array
     )->fetch();
 
     return ['amount' => (float)$row['amount'], 'count' => (int)$row['cnt'], 'invoiced' => (float)$row['invoiced']];
+}
+
+/**
+ * Products summary for the Products card: catalog size, stock value (quantity x unit cost),
+ * out of stock, expired and expiring soon (next DT_EXPIRE_DAYS days).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{count:int,value:float,out:int,expired:int,soon:int} Summary.
+ */
+function dt_products_summary(PDO $pdo): array
+{
+    $s   = BF_SCHEMA['products'];
+    $row = dt_q(
+        $pdo,
+        "SELECT COUNT(*) AS cnt,
+                COALESCE(SUM({$s['quantity']} * {$s['cost']}), 0) AS val,
+                COALESCE(SUM(CASE WHEN {$s['quantity']} = 0 THEN 1 ELSE 0 END), 0) AS outstock,
+                COALESCE(SUM(CASE WHEN {$s['expire']} IS NOT NULL AND {$s['expire']} < CURDATE() THEN 1 ELSE 0 END), 0) AS expired,
+                COALESCE(SUM(CASE WHEN {$s['expire']} IS NOT NULL AND {$s['expire']} >= CURDATE()
+                                   AND {$s['expire']} <= DATE_ADD(CURDATE(), INTERVAL " . DT_EXPIRE_DAYS . " DAY) THEN 1 ELSE 0 END), 0) AS soon
+           FROM {$s['table']}"
+    )->fetch();
+
+    return [
+        'count'   => (int)$row['cnt'],
+        'value'   => (float)$row['val'],
+        'out'     => (int)$row['outstock'],
+        'expired' => (int)$row['expired'],
+        'soon'    => (int)$row['soon'],
+    ];
 }
 
 /**
@@ -400,6 +434,7 @@ $logoUrl    = dt_find_logo(DT_LOGO_FILE);
  *   Reports    > Purchase Report  purchasesreport.php  8-2   (already in DT_ROUTES)
  *   Reports    > Deposit Report   depositreport.php    8-21  (had no id in DT_ROUTES)
  *   Reports    > Trial Balance    trialbalance.php     8-22  (new: no id in DT_ROUTES yet)
+ *   Reports    > Products Report  productsreport.php   8-23  (new: no id in DT_ROUTES yet)
  *
  * @var list<array<string,mixed>> $allNavigation
  */
@@ -429,6 +464,7 @@ $allNavigation = [
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
         ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
         ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
         ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
         ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
@@ -463,7 +499,8 @@ $userMenu = array_values(array_filter(
     $allUserMenu,
     static fn (array $m): bool => dt_has_permission($m[3], $m[4])
 ));
-$canActivities = dt_has_permission(10, 2);
+$canActivities     = dt_has_permission(10, 2);
+$canProductsReport = dt_has_permission(8, 23);
 
 /* ================================================================
  * Dashboard data
@@ -481,6 +518,9 @@ $expPrev   = dt_safe(static fn () => dt_total_between(dt_pdo(), 'expenses', $pre
 
 // Open receivables (sales).
 $receivables = dt_safe(static fn () => dt_open_balance(dt_pdo(), 'sales'));
+
+// Products summary (Products Report card).
+$productsSummary = dt_safe(static fn () => dt_products_summary(dt_pdo()));
 
 // Activity log (latest rows; ordered by the primary key so it stays fast as the log grows).
 $activities = dt_safe(static fn () => dt_q(
@@ -733,6 +773,15 @@ $nonce = dt_e(dt_nonce());
         .empty { padding: 22px 0; text-align: center; color: var(--muted); }
         .empty.error { color: var(--brand-primary); }
 
+        /* Products card */
+        .prod-list { margin: 0; padding: 0; list-style: none; }
+        .prod-list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line); }
+        .prod-list li:last-child { border-bottom: 0; }
+        .prod-label { font-size: 15px; font-weight: 500; color: var(--heading); }
+        .prod-value { font-size: 15px; font-weight: 600; color: var(--heading); text-align: right; }
+        .prod-value.warn { color: var(--warning); }
+        .prod-value.bad { color: var(--brand-primary); }
+
         .footer { border-top: 1px solid rgba(112, 112, 112, 0.2); text-align: center; padding: 19px 30px 20px; color: var(--muted); }
 
         @media (min-width: 769px) {
@@ -929,6 +978,26 @@ $nonce = dt_e(dt_nonce());
                             </div>
                             <progress class="bar exp" max="<?= dt_e((string)max($receivables['invoiced'], 1.0)) ?>" value="<?= dt_e((string)$receivables['amount']) ?>" aria-label="Receivables open share"></progress>
                         </div>
+                    <?php endif; ?>
+                </div>
+            </section>
+
+            <section class="card" aria-labelledby="productsTitle">
+                <div class="card-body">
+                    <div class="card-head"><h2 class="header-title" id="productsTitle">Products</h2></div>
+                    <?php if ($productsSummary === null): ?>
+                        <p class="empty error" role="alert">Products could not be loaded.</p>
+                    <?php else: ?>
+                        <ul class="prod-list">
+                            <li><span class="prod-label">Products</span><span class="prod-value"><?= dt_e(number_format($productsSummary['count'])) ?></span></li>
+                            <li><span class="prod-label">Stock value (at cost)</span><span class="prod-value"><?= dt_e(dt_money($productsSummary['value'])) ?></span></li>
+                            <li><span class="prod-label">Out of stock</span><span class="prod-value<?= $productsSummary['out'] > 0 ? ' warn' : '' ?>"><?= dt_e(number_format($productsSummary['out'])) ?></span></li>
+                            <li><span class="prod-label">Expires within <?= (int)DT_EXPIRE_DAYS ?> days</span><span class="prod-value<?= $productsSummary['soon'] > 0 ? ' warn' : '' ?>"><?= dt_e(number_format($productsSummary['soon'])) ?></span></li>
+                            <li><span class="prod-label">Expired</span><span class="prod-value<?= $productsSummary['expired'] > 0 ? ' bad' : '' ?>"><?= dt_e(number_format($productsSummary['expired'])) ?></span></li>
+                        </ul>
+                    <?php endif; ?>
+                    <?php if ($canProductsReport): ?>
+                        <a class="view-all" href="productsreport.php">Products Report <?= dt_icon('arrow') ?></a>
                     <?php endif; ?>
                 </div>
             </section>
