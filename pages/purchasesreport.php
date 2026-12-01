@@ -1283,7 +1283,7 @@ try {
 }
 
 // Everything that needs the session has been read: release the session lock before rendering.
-if (session_status() === PHP_SESSION_ACTIVE) {
+if (false && session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
 
@@ -1298,6 +1298,10 @@ $page = [
 ];
 
 /* ---------- Render ---------- */
+
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 
 dt_render_open($page);
 dt_view_report($firstDay, $today, $suppliers);

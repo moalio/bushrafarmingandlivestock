@@ -21,7 +21,8 @@ declare(strict_types=1);
  * employees. The payments are grouped per line before the join, so no line is multiplied; amounts are
  * computed and added as integer cents (dt_cents), so there is no float drift.
  *
- * NO LOGIN for now: this page does not check a session or a permission.
+ * LOGIN REQUIRED: anonymous = login.php; needs Reports > Payrolls permission (8-15), also for the report action.
+ * (The two comment lines below, "When login returns...", are old history: the check now runs in the request flow.)
  * When login returns, call dt_require_permission for Reports > Payrolls (menu 8, submenu 15, key "8-15")
  * right after the "NO LOGIN" marker in the request flow below, for the page (including the employee list
  * rendered on GET) and for the report action.
@@ -1123,13 +1124,16 @@ function dt_view_payrolls_report(array $employees, string $dateFrom, string $dat
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(8, 15) now run right below (the old note follows).
  * When login returns, call dt_require_permission for Reports > Payrolls
  * (menu 8, submenu 15, key "8-15") right here: it covers the page (GET, including
  * the employee list below) and the report action (POST).
  * ============================================================== */
 
 dt_security_headers();
+
+dt_require_login();
+dt_require_permission(8, 15);
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1159,13 +1163,14 @@ $dateTo   = date('Y-m-d');
 
 $csrf        = dt_csrf_token();
 $csrfField   = dt_csrf_field();
-$userName    = 'Administrator';
-$initial     = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$userName    = trim((string)($_SESSION['name'] ?? ''));
+$userName    = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
+$initial     = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName  = 'Bushra Farming and Livestock';
 $logoutUrl   = '../index.php';
 $logoUrl     = dt_find_logo(DT_LOGO_FILE);
 $companyHtml = dt_company_html($agencyName, DT_COMPANY_ADDRESS, DT_COMPANY_PHONE, $logoUrl);
-if (session_status() === PHP_SESSION_ACTIVE) {
+if (false && session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
 
@@ -1175,7 +1180,101 @@ if (session_status() === PHP_SESSION_ACTIVE) {
  *
  * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
  */
-$navigation = [
+if (!function_exists('dt_filter_navigation')) {
+    /**
+     * Keep only the sidebar entries the signed-in user may open (a group stays when one submenu link is allowed).
+     *
+     * @param list<array<string,mixed>> $menu Sidebar definition.
+     *
+     * @return list<array<string,mixed>> Allowed entries.
+     */
+    function dt_filter_navigation(array $menu): array
+    {
+        $allowed = [];
+        foreach ($menu as $item) {
+            if ($item['subs'] === []) {
+                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                    $allowed[] = $item;
+                }
+                continue;
+            }
+            $subs = array_values(array_filter(
+                $item['subs'],
+                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+            ));
+            if ($subs !== []) {
+                $item['subs'] = $subs;
+                $allowed[]    = $item;
+            }
+        }
+
+        return $allowed;
+    }
+}
+
+/** Same menu and permission ids as pages/dashboard.php. */
+$allNavigation = [
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
+        ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
+        ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
+        ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
+        ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
+        ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+    ]],
+    ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
+        ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
+        ['label' => 'Customer Deposit',  'page' => 'customerdeposit.php', 'submenu' => 9],
+        ['label' => 'Payments',          'page' => 'payments.php',        'submenu' => 3],
+        ['label' => 'Expenses',          'page' => 'expenses.php',        'submenu' => 4],
+        ['label' => 'Account Transfer',  'page' => 'accounttransfer.php', 'submenu' => 5],
+        ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
+        ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
+        ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
+        ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+    ]],
+    ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
+        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
+        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
+        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+    ]],
+    ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
+];
+
+/* Filtered, then converted to the list shape this page's sidebar loop expects: [key, label, icon, page, [[label, page], ...]]. */
+$navigation = array_map(
+    static fn (array $i): array => [
+        $i['key'], $i['label'], $i['icon'], $i['page'],
+        array_map(static fn (array $s): array => [$s['label'], $s['page']], $i['subs']),
+    ],
+    dt_filter_navigation($allNavigation)
+);
+
+/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
+$navigationOld = [
     ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
     ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
     ['products',   'Products',   'products',   'products.php',   []],
@@ -1222,7 +1321,19 @@ $navigation = [
 ];
 
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [
+$userMenuAll = [
+    ['Users',      'users.php',      'users'],
+    ['Activities', 'activities.php', 'activities'],
+];
+
+$userMenuIds = ['users.php' => 1, 'activities.php' => 2];
+$userMenu    = array_values(array_filter(
+    $userMenuAll,
+    static fn (array $m): bool => dt_has_permission(10, $userMenuIds[$m[1]] ?? 0)
+));
+
+/* Old static user menu: no longer used, kept so nothing is deleted (safe to remove later). */
+$userMenuOld = [
     ['Users',      'users.php',      'users'],
     ['Activities', 'activities.php', 'activities'],
 ];
@@ -1235,6 +1346,10 @@ $page = [
 ];
 
 /* ---------- Render ---------- */
+
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 
 dt_render_open($page);
 dt_view_payrolls_report($employees, $dateFrom, $dateTo);
