@@ -7,9 +7,11 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Customers list (sidebar > People > Customers).
  *
- * One page, three AJAX actions (POST, JSON): list, save, delete.
- * Same shell and same rules as pages/dashboard.php.
+ * One page, two tabs (Individual, Corporate), three AJAX actions (POST, JSON): list, save, delete.
+ * Same shell and same rules as pages/dashboard.php. Tab layout copied from pages/assets.php.
  * Duplicate customer names are allowed (two people can share a name).
+ * customers.customertype is 'Individual' or 'Corporate' (whitelist DT_CUSTOMER_TYPES): a new customer
+ * is saved with the type of the active tab, an edit never changes the stored type.
  *
  * LOGIN REQUIRED: an anonymous visitor is redirected to login.php (dt_require_login;
  * a POST gets a JSON 401), and a signed-in user needs the Customers permission
@@ -40,7 +42,10 @@ const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
 
 /** Table and column names of the customers table (fixed values, never user input). Fix a name here if your schema differs. */
-const BF_CUSTOMERS = ['table' => 'customers', 'id' => 'customerid', 'name' => 'name', 'contact' => 'primarycontact', 'address' => 'address'];
+const BF_CUSTOMERS = ['table' => 'customers', 'id' => 'customerid', 'name' => 'name', 'type' => 'customertype', 'contact' => 'primarycontact', 'address' => 'address'];
+
+/** The only allowed customer types (whitelist: a posted type is never used unless it is in this list). */
+const DT_CUSTOMER_TYPES = ['Individual', 'Corporate'];
 
 /**
  * Tables that reference the customer id and block a delete: [table, column, noun].
@@ -422,20 +427,28 @@ function dt_filter_navigation(array $menu): array
 
 /**
  * Read and validate the posted customer fields (used by save).
+ * A NEW customer (id = 0) must carry a customertype from DT_CUSTOMER_TYPES. For an update the posted type is ignored
+ * (the stored type stays), so 'type' is returned empty.
  *
- * @return array{id:int,name:string,contact:?string,address:?string} Clean fields (empty contact/address become null).
+ * @return array{id:int,type:string,name:string,contact:?string,address:?string} Clean fields (empty contact/address become null).
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_customer_input(): array
 {
     $id      = max(0, (int)($_POST['customerid'] ?? 0));
+    $type    = trim((string)($_POST['customertype'] ?? ''));
     $name    = trim((string)($_POST['name'] ?? ''));
     $contact = trim((string)($_POST['primarycontact'] ?? ''));
     $address = trim((string)($_POST['address'] ?? ''));
 
+    if ($id === 0 && !in_array($type, DT_CUSTOMER_TYPES, true)) {
+        throw new DtFail('Select a valid customer type.', false, 'customertype');
+    }
+
+    $nameLabel = $type === 'Corporate' ? 'Company name' : 'Customer name';
     if ($name === '') {
-        throw new DtFail('Customer name is required.', false, 'name');
+        throw new DtFail($nameLabel . ' is required.', false, 'name');
     }
     if (mb_strlen($name) > DT_MAX_NAME) {
         throw new DtFail('One of the fields is too long.', false, 'name');
@@ -449,6 +462,7 @@ function dt_read_customer_input(): array
 
     return [
         'id'      => $id,
+        'type'    => $id === 0 ? $type : '',
         'name'    => $name,
         'contact' => $contact === '' ? null : $contact,
         'address' => $address === '' ? null : $address,
@@ -461,7 +475,7 @@ function dt_read_customer_input(): array
  * @param PDO $pdo Connection.
  * @param int $id  Customer id.
  *
- * @return array<string,mixed> Row (id, name).
+ * @return array<string,mixed> Row (id, name, customertype).
  *
  * @throws DtFail When not found.
  */
@@ -470,7 +484,7 @@ function dt_lock_customer(PDO $pdo, int $id): array
     $s   = BF_CUSTOMERS;
     $row = dt_q(
         $pdo,
-        "SELECT `{$s['id']}` AS id, `{$s['name']}` AS name FROM `{$s['table']}` WHERE `{$s['id']}` = :id FOR UPDATE",
+        "SELECT `{$s['id']}` AS id, `{$s['name']}` AS name, `{$s['type']}` AS customertype FROM `{$s['table']}` WHERE `{$s['id']}` = :id FOR UPDATE",
         ['id' => $id]
     )->fetch();
     if (!is_array($row)) {
@@ -535,7 +549,7 @@ function dt_log_customer(PDO $pdo, string $action, string $text): void
  * ============================================================== */
 
 /**
- * List all customers ordered by id.
+ * List the customers of one type ordered by id. The posted customertype is checked against DT_CUSTOMER_TYPES.
  *
  * @param PDO $pdo Connection.
  *
@@ -543,11 +557,17 @@ function dt_log_customer(PDO $pdo, string $action, string $text): void
  */
 function dt_act_list(PDO $pdo): array
 {
+    $type = trim((string)($_POST['customertype'] ?? ''));
+    if (!in_array($type, DT_CUSTOMER_TYPES, true)) {
+        return dt_fail('Invalid customer type.');
+    }
+
     $s    = BF_CUSTOMERS;
     $rows = dt_q(
         $pdo,
-        "SELECT `{$s['id']}` AS customerid, `{$s['name']}` AS name, `{$s['contact']}` AS primarycontact, `{$s['address']}` AS address
-           FROM `{$s['table']}` ORDER BY `{$s['id']}` ASC"
+        "SELECT `{$s['id']}` AS customerid, `{$s['name']}` AS name, `{$s['type']}` AS customertype, `{$s['contact']}` AS primarycontact, `{$s['address']}` AS address
+           FROM `{$s['table']}` WHERE `{$s['type']}` = :t ORDER BY `{$s['id']}` ASC",
+        ['t' => $type]
     )->fetchAll();
 
     $out = [];
@@ -555,6 +575,7 @@ function dt_act_list(PDO $pdo): array
         $out[] = [
             'customerid'     => (int)$r['customerid'],
             'name'           => (string)($r['name'] ?? ''),
+            'customertype'   => (string)($r['customertype'] ?? ''),
             'primarycontact' => (string)($r['primarycontact'] ?? ''),
             'address'        => (string)($r['address'] ?? ''),
         ];
@@ -564,7 +585,7 @@ function dt_act_list(PDO $pdo): array
 }
 
 /**
- * Add (id = 0) or edit a customer (one transaction).
+ * Add (id = 0) or edit a customer (one transaction). An edit keeps the stored type.
  *
  * @param PDO $pdo Connection.
  *
@@ -579,23 +600,23 @@ function dt_act_save(PDO $pdo): array
 
     return dt_transaction(static function (PDO $pdo) use ($d, $s): array {
         if ($d['id'] > 0) {
-            dt_lock_customer($pdo, $d['id']);
+            $old = dt_lock_customer($pdo, $d['id']);
             dt_q(
                 $pdo,
                 "UPDATE `{$s['table']}` SET `{$s['name']}` = :n, `{$s['contact']}` = :c, `{$s['address']}` = :a WHERE `{$s['id']}` = :id",
                 ['n' => $d['name'], 'c' => $d['contact'], 'a' => $d['address'], 'id' => $d['id']]
             );
-            dt_log_customer($pdo, 'Update', 'Customer updated: ' . $d['name']);
+            dt_log_customer($pdo, 'Update', 'Customer updated: ' . $d['name'] . ' (' . (string)$old['customertype'] . ')');
 
             return ['success' => true, 'message' => 'Customer updated successfully.'];
         }
 
         dt_q(
             $pdo,
-            "INSERT INTO `{$s['table']}` (`{$s['name']}`, `{$s['contact']}`, `{$s['address']}`) VALUES (:n, :c, :a)",
-            ['n' => $d['name'], 'c' => $d['contact'], 'a' => $d['address']]
+            "INSERT INTO `{$s['table']}` (`{$s['name']}`, `{$s['type']}`, `{$s['contact']}`, `{$s['address']}`) VALUES (:n, :t, :c, :a)",
+            ['n' => $d['name'], 't' => $d['type'], 'c' => $d['contact'], 'a' => $d['address']]
         );
-        dt_log_customer($pdo, 'Add', 'Customer added: ' . $d['name']);
+        dt_log_customer($pdo, 'Add', 'Customer added: ' . $d['name'] . ' (' . $d['type'] . ')');
 
         return ['success' => true, 'message' => 'Customer added successfully.'];
     });
@@ -866,10 +887,21 @@ label .req { color: var(--danger); }
 .modal-header .close:hover { opacity: 1; color: #ffffff; }
 .modal-footer { border-top: 1px solid var(--line); padding: 10px 20px; }
 
+/* ===== Tabs ===== */
+.nav-tabs { border-bottom: 1px solid var(--line); }
+.nav-tabs.compact-tabs { margin-top: 8px; }
+.nav-tabs.compact-tabs .nav-link {
+    padding: 5px 12px; font-size: 13px; font-weight: 600; border-radius: 0; border: 1px solid transparent;
+    background: var(--surface); color: var(--brand-primary); margin-right: 2px;
+}
+.nav-tabs.compact-tabs .nav-link:hover { color: var(--brand-accent-dark); }
+.nav-tabs.compact-tabs .nav-link.active { background: var(--brand-primary); color: #ffffff; border-color: var(--brand-primary); }
+.tab-content { padding-top: 16px; }
+
 /* ===== DataTable ===== */
-#customersTable { width: 100% !important; font-size: 14px; }
-#customersTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
-#customersTable td { vertical-align: middle; }
+.cu-table { width: 100% !important; font-size: 14px; }
+.cu-table thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
+.cu-table td { vertical-align: middle; }
 .table-bordered, .table-bordered td, .table-bordered th { border-color: var(--line); }
 .table-hover tbody tr:hover { background: rgba(22, 160, 74, 0.06); }
 .dataTables_wrapper { font-size: 14px; }
@@ -1074,12 +1106,28 @@ function dt_render_close(): void
  * ============================================================== */
 
 /**
- * Customer list card.
+ * Customer list card: header, two tabs (Individual, Corporate) and their tables.
  *
  * @return void
  */
 function dt_view_list(): void
 {
+    $table = static function (string $id, string $key, string $nameHead): void {
+        ?>
+                    <table id="<?= dt_e($id) ?>" data-key="<?= dt_e($key) ?>" class="table table-hover table-bordered cu-table">
+                      <thead>
+                        <tr>
+                          <th class="px60">#</th>
+                          <th><?= dt_e($nameHead) ?></th>
+                          <th>Contact</th>
+                          <th>Address</th>
+                          <th class="px120 text-center">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody></tbody>
+                    </table>
+<?php
+    };
     ?>
         <div class="row">
           <div class="col-12 mb-4">
@@ -1087,21 +1135,26 @@ function dt_view_list(): void
               <div class="card-body">
                 <div class="card-head">
                   <h2 class="header-title">Customer List</h2>
-                  <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Customer</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Customer</button>
                 </div>
 
-                <table id="customersTable" class="table table-hover table-bordered">
-                  <thead>
-                    <tr>
-                      <th class="px60">#</th>
-                      <th>Name</th>
-                      <th>Contact</th>
-                      <th>Address</th>
-                      <th class="px120 text-center">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody></tbody>
-                </table>
+                <ul class="nav nav-tabs compact-tabs" id="cuTabs" role="tablist">
+                  <li class="nav-item">
+                    <a class="nav-link active" id="tab-individual" data-toggle="tab" href="#individual" role="tab" aria-controls="individual" aria-selected="true">Individual</a>
+                  </li>
+                  <li class="nav-item">
+                    <a class="nav-link" id="tab-corporate" data-toggle="tab" href="#corporate" role="tab" aria-controls="corporate" aria-selected="false">Corporate</a>
+                  </li>
+                </ul>
+
+                <div class="tab-content" id="cuTabContent">
+                  <div class="tab-pane fade show active" id="individual" role="tabpanel" aria-labelledby="tab-individual">
+<?php $table('tblIndividual', 'individual', 'Name'); ?>
+                  </div>
+                  <div class="tab-pane fade" id="corporate" role="tabpanel" aria-labelledby="tab-corporate">
+<?php $table('tblCorporate', 'corporate', 'Company name'); ?>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1121,13 +1174,14 @@ function dt_modal_customer(): void
     <div class="modal-dialog modal-dialog-centered" role="document">
       <form class="modal-content" id="customerForm" novalidate autocomplete="off">
         <div class="modal-header">
-          <h5 class="modal-title" id="customerModalTitle">Add Customer</h5>
+          <h5 class="modal-title" id="customerModalTitle">Add Individual Customer</h5>
           <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
         </div>
         <div class="modal-body">
           <input type="hidden" id="cId" value="0">
+          <input type="hidden" id="cType" value="Individual">
           <div class="form-group">
-            <label for="cName">Customer name <span class="req">*</span></label>
+            <label for="cName"><span id="cNameText">Customer name</span> <span class="req">*</span></label>
             <input type="text" class="form-control" id="cName" maxlength="<?= DT_MAX_NAME ?>" required aria-describedby="cNameFb">
             <div class="invalid-feedback" id="cNameFb">Customer name is required.</div>
           </div>
@@ -1468,79 +1522,136 @@ $n         = dt_n();
           toastr.error(msg);
         });
     }
+
+    /* ---------- Safe sessionStorage (storage can be blocked) ---------- */
+    function ssGet(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+    function ssSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
 </script>
 
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
-    /* ---------- DataTable ---------- */
-    var exportCols = { columns: [0, 1, 2, 3] };
-
-    var table = $('#customersTable').DataTable({
-      ajax: {
-        url: URL_SELF,
-        type: 'POST',
-        data: function (d) { d.action = 'list'; d.csrf_token = CSRF; },
-        dataSrc: 'data',
-        error: function (xhr) {
-          if (authFailed(xhr)) { return; }
-          if (window.console) { console.warn('customers list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
-        }
+    /* ---------- Tabs and tables ---------- */
+    var TABS = {
+      individual: {
+        sel: '#tblIndividual', type: 'Individual', label: 'Individual Customers',
+        nameLabel: 'Customer name', search: 'Search customer...', empty: 'No customers found'
       },
-      columns: [
-        { data: 'customerid' },
-        { data: 'name',           render: function (d) { return esc(d); } },
-        { data: 'primarycontact', render: function (d) { return esc(d); } },
-        { data: 'address',        render: function (d) { return esc(d); } },
-        {
-          data: null, orderable: false, searchable: false, className: 'text-center',
-          render: function () {
-            return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit customer"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
-                   '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete customer"><i class="fas fa-trash" aria-hidden="true"></i></button>';
-          }
-        }
-      ],
-      order: [[0, 'asc']],
-      pageLength: 10,
-      lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
-      dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" +
-           "<'table-scroll'tr>" +
-           "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
-      buttons: [
+      corporate: {
+        sel: '#tblCorporate', type: 'Corporate', label: 'Corporate Customers',
+        nameLabel: 'Company name', search: 'Search company...', empty: 'No companies found'
+      }
+    };
+    var tables = {};
+    var activeKey = 'individual';
+
+    function buttonsFor(cfg) {
+      var exportCols = { columns: [0, 1, 2, 3] };
+      return [
         { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        exportOptions: exportCols },
         { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     exportOptions: exportCols },
-        { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Customers', exportOptions: exportCols },
-        { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Customers', exportOptions: exportCols },
-        { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Customers', exportOptions: exportCols }
-      ],
-      language: { search: 'Search:', searchPlaceholder: 'Search customer...', emptyTable: 'No customers found' }
+        { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: cfg.label, exportOptions: exportCols },
+        { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: cfg.label, exportOptions: exportCols },
+        { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: cfg.label, exportOptions: exportCols }
+      ];
+    }
+
+    function makeTable(key) {
+      var cfg = TABS[key];
+
+      tables[key] = $(cfg.sel).DataTable({
+        ajax: {
+          url: URL_SELF,
+          type: 'POST',
+          data: function (d) { d.action = 'list'; d.customertype = cfg.type; d.csrf_token = CSRF; },
+          dataSrc: 'data',
+          error: function (xhr) {
+            if (authFailed(xhr)) { return; }
+            if (window.console) { console.warn('customers list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+          }
+        },
+        columns: [
+          { data: 'customerid' },
+          { data: 'name',           render: function (d) { return esc(d); } },
+          { data: 'primarycontact', render: function (d) { return esc(d); } },
+          { data: 'address',        render: function (d) { return esc(d); } },
+          {
+            data: null, orderable: false, searchable: false, className: 'text-center',
+            render: function () {
+              return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit customer"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+                     '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete customer"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+            }
+          }
+        ],
+        order: [[0, 'asc']],
+        pageLength: 10,
+        lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" +
+             "<'table-scroll'tr>" +
+             "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        buttons: buttonsFor(cfg),
+        language: { search: 'Search:', searchPlaceholder: cfg.search, emptyTable: cfg.empty, zeroRecords: cfg.empty }
+      });
+    }
+
+    // Saving or deleting: reload every table that exists, keeping its page
+    function reloadAll() {
+      $.each(tables, function (key, dt) { dt.ajax.reload(null, false); });
+    }
+
+    function applyTab(key) {
+      if (!Object.prototype.hasOwnProperty.call(TABS, key)) { key = 'individual'; }
+      activeKey = key;
+      ssSet('cu_tab', key);
+      if (!tables[key]) { makeTable(key); }
+      else { tables[key].columns.adjust(); }
+    }
+
+    $('#cuTabs a[data-toggle="tab"]').on('shown.bs.tab', function (e) {
+      applyTab(String($(e.target).attr('href')).substring(1));
     });
 
-    function rowData(el) { return table.row($(el).closest('tr')).data(); }
+    (function () {
+      var saved = ssGet('cu_tab');
+      if (!saved || !Object.prototype.hasOwnProperty.call(TABS, saved)) { saved = 'individual'; }
+      if (saved === 'individual') { applyTab('individual'); }
+      else { $('#tab-' + saved).tab('show'); }
+    })();
+
+    function keyOf(el) { return $(el).closest('table').attr('data-key'); }
 
     /* ---------- Add / Edit modal ---------- */
-    var NAME_REQUIRED = 'Customer name is required.';
     var TOO_LONG = 'One of the fields is too long.';
+    var modalKey = 'individual';   // tab whose type the modal works with
 
     function clearInvalid() {
       $('#cName, #cContact, #cAddress').removeClass('is-invalid');
-      $('#cNameFb').text(NAME_REQUIRED);
+      $('#cNameFb').text(TABS[modalKey].nameLabel + ' is required.');
       $('#cContactFb').text(TOO_LONG);
       $('#cAddressFb').text(TOO_LONG);
     }
 
-    function openCustomerModal(d) {
+    // d = row data (edit) or null (new customer of the active tab)
+    function openCustomerModal(key, d) {
+      var cfg = TABS[key];
+      modalKey = key;
       $('#customerForm')[0].reset();
       clearInvalid();
       $('#cId').val(d ? d.customerid : 0);
+      $('#cType').val(cfg.type);
+      $('#cNameText').text(cfg.nameLabel);
       $('#cName').val(d ? d.name : '');
       $('#cContact').val(d ? d.primarycontact : '');
       $('#cAddress').val(d ? d.address : '');
-      $('#customerModalTitle').text(d ? 'Edit Customer' : 'Add Customer');
+      $('#customerModalTitle').text((d ? 'Edit ' : 'Add ') + cfg.type + ' Customer');
       $('#customerModal').modal('show');
     }
 
-    $('#btnAdd').on('click', function () { openCustomerModal(null); });
-    $('#customersTable tbody').on('click', '.btn-edit', function () { openCustomerModal(rowData(this)); });
+    // One header button: a new customer of the active tab
+    $('#btnAdd').on('click', function () { openCustomerModal(activeKey, null); });
+    $('#cuTabContent').on('click', '.btn-edit', function () {
+      var key = keyOf(this);
+      openCustomerModal(key, tables[key].row($(this).closest('tr')).data());
+    });
     $('#customerModal').on('shown.bs.modal', function () { $('#cName').trigger('focus'); });
     $('#cName, #cContact, #cAddress').on('input', function () { $(this).removeClass('is-invalid'); });
 
@@ -1559,6 +1670,7 @@ $n         = dt_n();
       api({
         action: 'save',
         customerid: $('#cId').val(),
+        customertype: $('#cType').val(),
         name: name,
         primarycontact: $.trim($('#cContact').val()),
         address: $.trim($('#cAddress').val())
@@ -1566,7 +1678,7 @@ $n         = dt_n();
         if (res.success) {
           toastr.success(res.message);
           $('#customerModal').modal('hide');
-          table.ajax.reload(null, false);
+          reloadAll();
           return;
         }
         if (res.field === 'name') {
@@ -1586,8 +1698,9 @@ $n         = dt_n();
     /* ---------- Delete ---------- */
     var deleteId = 0;
 
-    $('#customersTable tbody').on('click', '.btn-del', function () {
-      var d = rowData(this);
+    $('#cuTabContent').on('click', '.btn-del', function () {
+      var key = keyOf(this);
+      var d   = tables[key].row($(this).closest('tr')).data();
       deleteId = d.customerid;
       $('#delName').text(d.name);
       $('#deleteModal').modal('show');
@@ -1599,7 +1712,7 @@ $n         = dt_n();
         $('#deleteModal').modal('hide');
         if (res.success) {
           toastr.success(res.message);
-          table.ajax.reload(null, false);
+          reloadAll();
         } else if (res.blocked) {
           toastr.warning(res.message);
         } else {
