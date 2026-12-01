@@ -149,7 +149,7 @@ const DT_ROLE_INFO = [
     'payable'    => ['types' => ['Liability'], 'role' => 'payable'],
     'revenue'    => ['types' => ['Revenue'],   'role' => 'sales_revenue'],
     'cogs'       => ['types' => ['Expense'],   'role' => 'cogs'],
-    'equity'     => ['types' => ['Revenue'],   'role' => 'opening_revenue'], // opening stock credit (key name kept)
+    'equity'     => ['types' => ['Equity'],    'role' => 'opening_equity'], // opening stock credit: Opening Balance Equity (3000)
 ];
 
 /** Old version (Equity opening credit), never used. */
@@ -1888,7 +1888,7 @@ function dt_lock_accounts(PDO $pdo, array $ids): void
 function dt_account_balances(PDO $pdo, ?int $only = null): array
 {
     $balances = [];
-    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+    foreach (array_unique(DT_BALANCE_SOURCES, SORT_REGULAR) as [$table, $column, $sign]) {
         $sql    = "SELECT `{$column}` AS accountid, SUM(amount) AS total FROM `{$table}` WHERE `{$column}` IS NOT NULL"
             . ($only !== null ? " AND `{$column}` = :id" : '') . " GROUP BY `{$column}`";
         $params = $only !== null ? ['id' => $only] : [];
@@ -2151,6 +2151,9 @@ function dt_journal_purchase_lines(array $lines, int $paid, int $payAccountId, i
     $byDebit = [];
     foreach ($lines as $l) {
         $total += (int)$l['purchasecost'];
+        if ((int)($l['debit'] ?? 0) <= 0) {
+            throw new DtFail('Accounting setup error: a purchase line has no inventory (debit) account. Nothing was saved.');
+        }
         $byDebit[(int)$l['debit']] = ($byDebit[(int)$l['debit']] ?? 0) + (int)$l['purchasecost'];
     }
     $due = $total - $paid;
@@ -2333,7 +2336,7 @@ function dt_lookup_journal_accounts(PDO $pdo): array
         "SELECT a.accountid, a.code, a.accountname, a.accounttype, a.accountrole,
                 (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
            FROM accounts a
-          WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Revenue', 'Expense')"
+          WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Equity', 'Revenue', 'Expense')"
     )->fetchAll();
     usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
     foreach ($rows as $r) {
@@ -6529,7 +6532,7 @@ function dt_act_saleget(PDO $pdo): array
         $pdo,
         "SELECT x.`{$it['id']}` AS invoiceitemid, x.`{$it['itemtype']}` AS itemtype, x.`{$it['quantity']}` AS quantity,
                 x.`{$it['priceeach']}` AS priceeach, x.`{$it['linetotal']}` AS linetotal,
-                lv.`{$l['name']}` AS livestockname, lv.`{$l['type']}` AS livestocktype, p.name AS productname,
+                lv.`{$l['name']}` AS livestockname, lv.`{$l['type']}` AS livestocktype, p.productname AS productname,
                 COALESCE((SELECT SUM(q.`{$ri['quantity']}`) FROM `{$ri['table']}` q WHERE q.`{$ri['invoiceitemid']}` = x.`{$it['id']}`), 0) AS returnedqty
            FROM `{$it['table']}` x
       LEFT JOIN `{$l['table']}` lv ON lv.`{$l['id']}` = x.`{$it['livestockid']}`
@@ -7554,7 +7557,7 @@ function dt_act_purchaseget(PDO $pdo): array
         $pdo,
         "SELECT x.`{$i['itemtype']}` AS itemtype, x.`{$i['quantity']}` AS quantity, x.`{$i['costeach']}` AS costeach,
                 x.`{$i['priceeach']}` AS priceeach, x.`{$i['purchasecost']}` AS purchasecost,
-                lv.`{$l['name']}` AS livestockname, lv.`{$l['type']}` AS livestocktype, pr.name AS productname
+                lv.`{$l['name']}` AS livestockname, lv.`{$l['type']}` AS livestocktype, pr.productname AS productname
            FROM `{$i['table']}` x
       LEFT JOIN `{$l['table']}` lv ON lv.`{$l['id']}` = x.`{$i['livestockid']}`
       LEFT JOIN products pr ON pr.productid = x.`{$i['productid']}`
@@ -9080,7 +9083,7 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 
 /* ===== Print: only the invoice (A4), without the shell, sidebar, buttons or other modals ===== */
 @media print {
-    @page { size: A4; margin: 12mm; }
+    @page { size: A4; margin: 0; }
     * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     body.invoice-open { background: #ffffff !important; overflow: visible !important; padding: 0 !important; display: block; }
     body.invoice-open > *:not(#invoiceModal) { display: none !important; }
@@ -16490,6 +16493,13 @@ $n         = dt_n();
     $('#quotationModal').on('shown.bs.modal', quCustPosRefresh);
 </script>
 
+<style nonce="<?= $n ?>">
+@media print {
+    body.invoice-open #invoiceModal .modal-body,
+    body.qview-open #quotationViewModal .modal-body,
+    body.pview-open #purchaseViewModal .modal-body { padding: 12mm !important; }
+}
+</style>
 </body>
 </html>
 <!-- end of pages/livestock.php -->

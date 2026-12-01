@@ -79,6 +79,7 @@ const DT_BALANCE_SOURCES = [
     ['accounttransfers', 'toaccountid', 1],
     ['accounttransfers', 'fromaccountid', -1],
     ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
 ];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
@@ -2006,7 +2007,7 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission). WRONG NOW: dt_require_login() and dt_require_permission(7, 1) below DO check.
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 1) below are intentional (same as livestock.php). Log in to test.
  * ============================================================== */
 
 dt_security_headers();

@@ -4704,7 +4704,15 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 #salesTable td { vertical-align: middle; padding: .5rem .4rem; }
 #salesTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
 #salesTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; }
-.invoice-sheet { background: #ffffff; color: var(--text); }
+.invoice-sheet { position: relative; overflow: hidden; background: #ffffff; color: var(--text); }
+.invoice-sheet > *:not(.inv-watermark) { position: relative; z-index: 1; }
+.inv-watermark { position: absolute; z-index: 0; top: 50%; left: 50%; width: 60%; height: auto; transform: translate(-50%, -50%); opacity: .08; pointer-events: none; user-select: none; }
+.inv-watermark-text { width: 90%; text-align: center; font-size: 56px; font-weight: 700; line-height: 1.1; color: var(--brand-primary); transform: translate(-50%, -50%) rotate(-30deg); }
+@media print {
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .inv-watermark { position: fixed; }
+    .invoice-sheet { overflow: visible; }
+}
 .inv-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; border-bottom: 3px solid var(--brand-primary); padding-bottom: 12px; margin-bottom: 14px; }
 .inv-brand { display: flex; align-items: center; gap: 12px; }
 .inv-brand img { height: 56px; width: auto; max-width: 160px; object-fit: contain; }
@@ -4725,6 +4733,7 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
     body.invoice-open #invoiceModal .modal-header, body.invoice-open #invoiceModal .modal-footer, body.invoice-open #invoiceModal .no-print { display: none !important; }
 }
 @media (max-width: 575px) { .inv-meta { grid-template-columns: 1fr; } .inv-title { text-align: left; } }
+@page { size: A4; margin: 0; }
 
 /* ===== Toastr ===== */
 #toast-container > div { border-radius: 0; opacity: .97; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); font-family: inherit; font-size: 14px; }
@@ -7811,5 +7820,31 @@ $n         = dt_n();
     });
 </script>
 <!-- end of pages/products.php -->
+<style nonce="<?= $n ?>">
+@media print {
+    body.invoice-open #invoiceModal .modal-body,
+    body.qview-open #quotationViewModal .modal-body,
+    body.pview-open #purchaseViewModal .modal-body { padding: 12mm !important; }
+}
+</style>
+<script nonce="<?= $n ?>">
+    /* Logo watermark inside the invoice, purchase and quotation sheets (logo, or the farm name as text when there is no logo) */
+    function addWatermark(modalSel) {
+      var $sheet = $(modalSel).find('.invoice-sheet').first();
+      if (!$sheet.length || $sheet.children('.inv-watermark').length) { return; }
+      var $text = $('<div class="inv-watermark inv-watermark-text" aria-hidden="true"></div>').text(CFG.farm);
+      if (CFG.logo) {
+        var $img = $('<img class="inv-watermark" alt="" aria-hidden="true">');
+        $img.on('error', function () { $img.replaceWith($text); }).attr('src', CFG.logo);
+        $sheet.prepend($img);
+      } else {
+        $sheet.prepend($text);
+      }
+    }
+    $.each(['#invoiceModal', '#quotationViewModal', '#purchaseViewModal'], function (i, sel) {
+      addWatermark(sel);
+      $(sel).on('show.bs.modal', function () { addWatermark(sel); });
+    });
+</script>
 </body>
 </html>
