@@ -21,7 +21,7 @@ declare(strict_types=1);
  *   sales        = invoices      (invoicedate, totalamount, paidamount)
  *   expenses     = expenses      (expensedate, amount)
  *   receivables  = invoices      (totalamount - paidamount)
- *   products     = products      (quantity, unitcost, expiredate)
+ *   payables     = purchases     (totalamount - paidamount)
  *   activity     = activitylogs  (+ users.name)
  * ---------------------------------------------------------------
  */
@@ -30,15 +30,14 @@ require_once __DIR__ . '/../db.php';
 
 const DT_ACTIVITY_LIMIT = 5;
 const DT_TREND_MONTHS   = 6;
-const DT_EXPIRE_DAYS    = 30;                                   // "expires soon" window of the Products card (same as pages/products.php)
 const DT_LOGO_FILE      = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS      = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
 
 /* Table and column names (fixed values, never user input). */
 const BF_SCHEMA = [
-    'sales'    => ['table' => 'invoices', 'date' => 'invoicedate', 'total' => 'totalamount', 'paid' => 'paidamount'],
-    'expenses' => ['table' => 'expenses', 'date' => 'expensedate', 'total' => 'amount'],
-    'products' => ['table' => 'products', 'quantity' => 'quantity', 'cost' => 'unitcost', 'expire' => 'expiredate'],
+    'sales'     => ['table' => 'invoices', 'date' => 'invoicedate', 'total' => 'totalamount', 'paid' => 'paidamount'],
+    'purchases' => ['table' => 'purchases', 'date' => 'purchasedate', 'total' => 'totalamount', 'paid' => 'paidamount'],
+    'expenses'  => ['table' => 'expenses', 'date' => 'expensedate', 'total' => 'amount'],
 ];
 
 /* ================================================================
@@ -191,14 +190,14 @@ function dt_total_between(PDO $pdo, string $kind, string $from, string $to): flo
 }
 
 /**
- * Open balance of sales (receivables).
- * The invoices table has no due date column, so "overdue" cannot be computed;
- * the total invoiced is returned instead (used by the Receivables bar).
+ * Open balance of sales (receivables) or purchases (payables).
+ * The tables have no due date column, so "overdue" cannot be computed;
+ * the total invoiced / purchased is returned instead (used by the bars).
  *
  * @param PDO    $pdo  Connection.
- * @param string $kind sales (key of BF_SCHEMA).
+ * @param string $kind sales | purchases (key of BF_SCHEMA).
  *
- * @return array{amount:float,count:int,invoiced:float} Open amount, open documents, total invoiced.
+ * @return array{amount:float,count:int,invoiced:float} Open amount, open documents, total invoiced / purchased.
  */
 function dt_open_balance(PDO $pdo, string $kind): array
 {
@@ -212,37 +211,6 @@ function dt_open_balance(PDO $pdo, string $kind): array
     )->fetch();
 
     return ['amount' => (float)$row['amount'], 'count' => (int)$row['cnt'], 'invoiced' => (float)$row['invoiced']];
-}
-
-/**
- * Products summary for the Products card: catalog size, stock value (quantity x unit cost),
- * out of stock, expired and expiring soon (next DT_EXPIRE_DAYS days).
- *
- * @param PDO $pdo Connection.
- *
- * @return array{count:int,value:float,out:int,expired:int,soon:int} Summary.
- */
-function dt_products_summary(PDO $pdo): array
-{
-    $s   = BF_SCHEMA['products'];
-    $row = dt_q(
-        $pdo,
-        "SELECT COUNT(*) AS cnt,
-                COALESCE(SUM({$s['quantity']} * {$s['cost']}), 0) AS val,
-                COALESCE(SUM(CASE WHEN {$s['quantity']} = 0 THEN 1 ELSE 0 END), 0) AS outstock,
-                COALESCE(SUM(CASE WHEN {$s['expire']} IS NOT NULL AND {$s['expire']} < CURDATE() THEN 1 ELSE 0 END), 0) AS expired,
-                COALESCE(SUM(CASE WHEN {$s['expire']} IS NOT NULL AND {$s['expire']} >= CURDATE()
-                                   AND {$s['expire']} <= DATE_ADD(CURDATE(), INTERVAL " . DT_EXPIRE_DAYS . " DAY) THEN 1 ELSE 0 END), 0) AS soon
-           FROM {$s['table']}"
-    )->fetch();
-
-    return [
-        'count'   => (int)$row['cnt'],
-        'value'   => (float)$row['val'],
-        'out'     => (int)$row['outstock'],
-        'expired' => (int)$row['expired'],
-        'soon'    => (int)$row['soon'],
-    ];
 }
 
 /**
@@ -300,6 +268,7 @@ function dt_icon(string $name): string
         'expenses'   => '<path d="M21 12V7a2 2 0 0 0-2-2H5a2 2 0 0 1 0-4h14"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4z"/>',
         'sales'      => '<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>',
         'receivable' => '<line x1="17" y1="7" x2="7" y2="17"/><polyline points="17 17 7 17 7 7"/>',
+        'payable'    => '<line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/>',
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'arrow'      => '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>',
@@ -340,7 +309,7 @@ function dt_stat(string $label, float|int|null $now, float|int|null $prev, strin
 }
 
 /**
- * Build one stat card for an open balance (receivables).
+ * Build one stat card for an open balance (receivables or payables).
  *
  * @param string                                              $label Card label.
  * @param array{amount:float,count:int,invoiced:float}|null   $open  Open balance (null = unavailable).
@@ -499,8 +468,7 @@ $userMenu = array_values(array_filter(
     $allUserMenu,
     static fn (array $m): bool => dt_has_permission($m[3], $m[4])
 ));
-$canActivities     = dt_has_permission(10, 2);
-$canProductsReport = dt_has_permission(8, 23);
+$canActivities = dt_has_permission(10, 2);
 
 /* ================================================================
  * Dashboard data
@@ -510,17 +478,13 @@ $monthStart = date('Y-m-01');
 $nextMonth  = date('Y-m-01', strtotime('first day of next month'));
 $prevMonth  = date('Y-m-01', strtotime('first day of last month'));
 
-// Sales (invoices) and expenses: this month vs last month.
-$salesNow  = dt_safe(static fn () => dt_total_between(dt_pdo(), 'sales', $monthStart, $nextMonth));
-$salesPrev = dt_safe(static fn () => dt_total_between(dt_pdo(), 'sales', $prevMonth, $monthStart));
-$expNow    = dt_safe(static fn () => dt_total_between(dt_pdo(), 'expenses', $monthStart, $nextMonth));
-$expPrev   = dt_safe(static fn () => dt_total_between(dt_pdo(), 'expenses', $prevMonth, $monthStart));
+// Expenses: this month vs last month.
+$expNow  = dt_safe(static fn () => dt_total_between(dt_pdo(), 'expenses', $monthStart, $nextMonth));
+$expPrev = dt_safe(static fn () => dt_total_between(dt_pdo(), 'expenses', $prevMonth, $monthStart));
 
-// Open receivables (sales).
+// Open receivables (sales) and open payables (purchases).
 $receivables = dt_safe(static fn () => dt_open_balance(dt_pdo(), 'sales'));
-
-// Products summary (Products Report card).
-$productsSummary = dt_safe(static fn () => dt_products_summary(dt_pdo()));
+$payables    = dt_safe(static fn () => dt_open_balance(dt_pdo(), 'purchases'));
 
 // Activity log (latest rows; ordered by the primary key so it stays fast as the log grows).
 $activities = dt_safe(static fn () => dt_q(
@@ -534,7 +498,7 @@ $activities = dt_safe(static fn () => dt_q(
 )->fetchAll());
 
 $stats = [
-    dt_stat('Sales This Month', $salesNow, $salesPrev, 'Compared last month', 'sales', 'accent'),
+    dt_open_stat('Open Payables', $payables, 'payable', 'accent'),
     dt_open_stat('Open Receivables', $receivables, 'receivable', 'primary'),
     dt_stat('Expenses This Month', $expNow, $expPrev, 'Compared last month', 'expenses', 'accent'),
 ];
@@ -773,15 +737,6 @@ $nonce = dt_e(dt_nonce());
         .empty { padding: 22px 0; text-align: center; color: var(--muted); }
         .empty.error { color: var(--brand-primary); }
 
-        /* Products card */
-        .prod-list { margin: 0; padding: 0; list-style: none; }
-        .prod-list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line); }
-        .prod-list li:last-child { border-bottom: 0; }
-        .prod-label { font-size: 15px; font-weight: 500; color: var(--heading); }
-        .prod-value { font-size: 15px; font-weight: 600; color: var(--heading); text-align: right; }
-        .prod-value.warn { color: var(--warning); }
-        .prod-value.bad { color: var(--brand-primary); }
-
         .footer { border-top: 1px solid rgba(112, 112, 112, 0.2); text-align: center; padding: 19px 30px 20px; color: var(--muted); }
 
         @media (min-width: 769px) {
@@ -957,6 +912,31 @@ $nonce = dt_e(dt_nonce());
                 </div>
             </section>
 
+            <section class="card" aria-labelledby="payablesTitle">
+                <div class="card-body">
+                    <div class="card-head"><h2 class="header-title" id="payablesTitle">Payables</h2></div>
+                    <div class="legend">
+                        <span><i class="l-exp"></i>Open part of the total invoiced</span>
+                    </div>
+                    <?php if ($payables === null): ?>
+                        <div class="city-item">
+                            <div class="city-row">
+                                <span class="city-code">Payables</span>
+                                <span class="city-times">Unavailable</span>
+                            </div>
+                        </div>
+                    <?php else: ?>
+                        <div class="city-item">
+                            <div class="city-row">
+                                <span class="city-code">Payables</span>
+                                <span class="city-times"><?= dt_e(dt_money($payables['amount'])) ?> open of <?= dt_e(dt_money($payables['invoiced'])) ?></span>
+                            </div>
+                            <progress class="bar exp" max="<?= dt_e((string)max($payables['invoiced'], 1.0)) ?>" value="<?= dt_e((string)$payables['amount']) ?>" aria-label="Payables open share"></progress>
+                        </div>
+                    <?php endif; ?>
+                </div>
+            </section>
+
             <section class="card" aria-labelledby="balanceTitle">
                 <div class="card-body">
                     <div class="card-head"><h2 class="header-title" id="balanceTitle">Receivables</h2></div>
@@ -978,26 +958,6 @@ $nonce = dt_e(dt_nonce());
                             </div>
                             <progress class="bar exp" max="<?= dt_e((string)max($receivables['invoiced'], 1.0)) ?>" value="<?= dt_e((string)$receivables['amount']) ?>" aria-label="Receivables open share"></progress>
                         </div>
-                    <?php endif; ?>
-                </div>
-            </section>
-
-            <section class="card" aria-labelledby="productsTitle">
-                <div class="card-body">
-                    <div class="card-head"><h2 class="header-title" id="productsTitle">Products</h2></div>
-                    <?php if ($productsSummary === null): ?>
-                        <p class="empty error" role="alert">Products could not be loaded.</p>
-                    <?php else: ?>
-                        <ul class="prod-list">
-                            <li><span class="prod-label">Products</span><span class="prod-value"><?= dt_e(number_format($productsSummary['count'])) ?></span></li>
-                            <li><span class="prod-label">Stock value (at cost)</span><span class="prod-value"><?= dt_e(dt_money($productsSummary['value'])) ?></span></li>
-                            <li><span class="prod-label">Out of stock</span><span class="prod-value<?= $productsSummary['out'] > 0 ? ' warn' : '' ?>"><?= dt_e(number_format($productsSummary['out'])) ?></span></li>
-                            <li><span class="prod-label">Expires within <?= (int)DT_EXPIRE_DAYS ?> days</span><span class="prod-value<?= $productsSummary['soon'] > 0 ? ' warn' : '' ?>"><?= dt_e(number_format($productsSummary['soon'])) ?></span></li>
-                            <li><span class="prod-label">Expired</span><span class="prod-value<?= $productsSummary['expired'] > 0 ? ' bad' : '' ?>"><?= dt_e(number_format($productsSummary['expired'])) ?></span></li>
-                        </ul>
-                    <?php endif; ?>
-                    <?php if ($canProductsReport): ?>
-                        <a class="view-all" href="productsreport.php">Products Report <?= dt_icon('arrow') ?></a>
                     <?php endif; ?>
                 </div>
             </section>
