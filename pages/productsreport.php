@@ -1715,7 +1715,8 @@ $n         = dt_n();
              '<tr><th>Total Stock Value:</th><td>' + esc(moneyS(t.stockvalue)) + '</td></tr>' +
            '</tbody></table>';
 
-      h += '<div class="rp-note">Bought, Sold and Returned are for the selected period, in sales units. Stock, Stock Value (at cost) and Expire Date are as of today. Quantities of different products use different units, so only amounts are totaled.</div>';
+             '</tbody></table>';
+      h += '</div>';
       h += '</div>';
       $('#dprint').html(h);
     }
