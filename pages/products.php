@@ -67,8 +67,11 @@ const BF_WALKIN_NAME      = 'Walk-in';
 const BF_NO_SUPPLIER_NAME = 'None';
 const DT_JOURNAL_OPENING  = 'productopening';
 
+const DT_DROPDOWN_MAX      = 5;    // maximum accounts shown per dropdown
+const DT_DROPDOWN_FALLBACK = true; // true: a role with no ticked account keeps the old full list; false: shows nothing
+
 const DT_ROLE_INFO = [
-    'inventory'  => ['types' => ['Assets'],    'role' => 'inventory'],
+    'inventory'  => ['types' => ['Assets'],    'role' => 'productinventory'],
     'receivable' => ['types' => ['Assets'],    'role' => 'receivable'],
     'payable'    => ['types' => ['Liability'], 'role' => 'payable'],
     'revenue'    => ['types' => ['Revenue'],   'role' => 'sales_revenue'],
@@ -1172,10 +1175,8 @@ function dt_pick_account(PDO $pdo, int $id, string $role, bool $needed, string $
     if (!in_array((string)$row['accounttype'], $types, true)) {
         throw new DtFail('The ' . $label . ' must be of type ' . implode(' or ', $types) . '.', false, $field);
     }
-    if ((string)($row['accountrole'] ?? '') !== DT_ROLE_INFO[$role]['role']) {
-        throw new DtFail('The ' . $label . ' must be an account with the role "' . DT_ROLE_INFO[$role]['role'] . '" in the Chart of Accounts.', false, $field);
-    }
-    if ((int)$row['kids'] > 0) {
+ 
+    if ((int)$row['kids'] > 0 && $role !== 'inventory') {
         throw new DtFail('The ' . $label . ' is a group account. Select one of its sub-accounts.', false, $field);
     }
 
@@ -1231,7 +1232,7 @@ function dt_journal_post(PDO $pdo, string $sourceType, int $sourceId, string $da
         $pdo,
         'SELECT p.code, p.accountname FROM accounts p
           WHERE p.accountid IN (' . implode(', ', $marks) . ')
-            AND EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = p.accountid) ORDER BY p.code ASC LIMIT 1',
+            AND NOT (p.accounttype = \'Assets\' AND p.accountname LIKE \'%Inventory%\') AND EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = p.accountid) ORDER BY p.code ASC LIMIT 1',
         $params
     )->fetch();
     if (is_array($group)) {
@@ -1287,7 +1288,193 @@ function dt_journal_delete(PDO $pdo, string $sourceType, int $sourceId): void
 }
 
 /** Active accounts for the selects (by type) and the default account id of every role. */
+/** Accounts ticked per dropdown role in accounts.dropdownroles (sorted by code, max DT_DROPDOWN_MAX each). null = column does not exist yet. */
+function dt_dropdown_choices(PDO $pdo): ?array
+{
+    try {
+        $rows = dt_q($pdo, "SELECT accountid, code, dropdownroles FROM accounts WHERE status = 'ON' AND dropdownroles IS NOT NULL AND dropdownroles <> ''")->fetchAll();
+    } catch (PDOException $e) {
+        if ($e->getCode() === '42S22') {
+            dt_log_error('[dropdown choices] column dropdownroles missing: ' . dt_describe_throwable($e));
+
+            return null;
+        }
+        throw $e;
+    }
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    $out = [];
+    foreach ($rows as $r) {
+        foreach (explode(',', (string)$r['dropdownroles']) as $k) {
+            $k = strtolower(trim($k));
+            if ($k !== '' && count($out[$k] ?? []) < DT_DROPDOWN_MAX) {
+                $out[$k][] = (int)$r['accountid'];
+            }
+        }
+    }
+
+    return $out;
+}
+
+/** Account ids already used by the purchase, invoice or product being edited (they stay selectable even if not ticked). */
+function dt_dropdown_keep_ids(PDO $pdo): array
+{
+    $keep = [];
+    $pid  = max(0, (int)($_POST['purchaseid'] ?? 0));
+    $iid  = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $prid = max(0, (int)($_POST['productid'] ?? 0));
+    try {
+        if ($pid > 0) {
+            $keep = array_merge($keep, dt_q(
+                $pdo,
+                'SELECT paidfromaccountid FROM purchases WHERE purchaseid = :a UNION SELECT payableaccountid FROM purchases WHERE purchaseid = :b
+                 UNION SELECT debitaccountid FROM purchaseitems WHERE purchaseid = :c',
+                ['a' => $pid, 'b' => $pid, 'c' => $pid]
+            )->fetchAll(PDO::FETCH_COLUMN));
+        }
+        if ($iid > 0) {
+            $keep = array_merge($keep, dt_q(
+                $pdo,
+                'SELECT receivedinaccountid FROM invoices WHERE invoiceid = :a UNION SELECT revenueaccountid FROM invoices WHERE invoiceid = :b
+                 UNION SELECT receivableaccountid FROM invoices WHERE invoiceid = :c UNION SELECT cogsaccountid FROM invoices WHERE invoiceid = :d
+                 UNION SELECT inventoryaccountid FROM invoiceitems WHERE invoiceid = :e',
+                ['a' => $iid, 'b' => $iid, 'c' => $iid, 'd' => $iid, 'e' => $iid]
+            )->fetchAll(PDO::FETCH_COLUMN));
+        }
+        if ($prid > 0) {
+            $keep = array_merge($keep, dt_q(
+                $pdo,
+                'SELECT l.accountid FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+                  WHERE e.sourcetype = :t AND e.sourceid = :s',
+                ['t' => DT_JOURNAL_OPENING, 's' => $prid]
+            )->fetchAll(PDO::FETCH_COLUMN));
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[dropdown keep] skipped: ' . dt_describe_throwable($e));
+    }
+
+    return array_values(array_filter(array_map('intval', $keep), static fn (int $i): bool => $i > 0));
+}
+
+/** Keep only the items whose accountid is chosen or kept (order unchanged). */
+function dt_dropdown_pick(array $items, array $chosen, array $keep): array
+{
+    $out = [];
+    foreach ($items as $it) {
+        $id = (int)$it['accountid'];
+        if (in_array($id, $chosen, true) || in_array($id, $keep, true)) {
+            $out[] = $it;
+        }
+    }
+
+    return $out;
+}
+
+/** Paid From / Receipt To accounts: only the ones ticked as "paidfrom" (max 5), plus the ones the edited record already uses. */
+function dt_dropdown_paidfrom(PDO $pdo, array $accounts): array
+{
+    $ch = dt_dropdown_choices($pdo);
+    if ($ch === null) {
+        return $accounts;
+    }
+    $chosen = $ch['paidfrom'] ?? [];
+    if ($chosen === [] && DT_DROPDOWN_FALLBACK) {
+        return $accounts;
+    }
+
+    return dt_dropdown_pick($accounts, $chosen, dt_dropdown_keep_ids($pdo));
+}
+
+/** Inventory dropdown: ALL active Assets accounts (group OR leaf) whose own name or any parent name contains "Inventory", plus ids in $keep. */
+function dt_inventory_account_list(PDO $pdo, array $keep): array
+{
+    $rows = dt_q($pdo, 'SELECT accountid, parentaccountid, code, accountname, accounttype, status FROM accounts')->fetchAll();
+    $map  = [];
+    foreach ($rows as $r) {
+        $map[(int)$r['accountid']] = [(int)($r['parentaccountid'] ?? 0), (string)$r['accountname']];
+    }
+    $ok = static function (int $id) use ($map): bool {
+        for ($i = 0; $id > 0 && isset($map[$id]) && $i < 20; $i++) {
+            if (stripos($map[$id][1], 'inventory') !== false) {
+                return true;
+            }
+            $id = $map[$id][0];
+        }
+
+        return false;
+    };
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    $out = [];
+    foreach ($rows as $r) {
+        $id = (int)$r['accountid'];
+        if (strtoupper((string)$r['status']) !== 'ON' || (string)$r['accounttype'] !== 'Assets') {
+            continue;
+        }
+        if ($ok($id) || in_array($id, $keep, true)) {
+            $out[] = ['accountid' => $id, 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname']];
+        }
+    }
+
+    return $out;
+}
+
+/** Journal account lists for the dropdowns: only the accounts ticked in Chart of Accounts (max 5 per role). */
 function dt_lookup_journal_accounts_v2(PDO $pdo): array
+{
+    $res = dt_lookup_journal_accounts_v2_base($pdo);
+    $ch  = dt_dropdown_choices($pdo);
+    if ($ch === null) {
+        return $res;
+    }
+    $keep = dt_dropdown_keep_ids($pdo);
+    foreach (array_keys(DT_ROLE_INFO) as $role) {
+        if ($role === 'inventory') {
+            /* inventory dropdown: leaf accounts whose own name OR any parent group name contains "Inventory" (plus the one already saved on the record) */
+            $invMap = [];
+            foreach (dt_q($pdo, 'SELECT accountid, parentaccountid, accountname FROM accounts')->fetchAll() as $invRow) {
+                $invMap[(int)$invRow['accountid']] = [(int)($invRow['parentaccountid'] ?? 0), (string)$invRow['accountname']];
+            }
+            $invOk = static function (int $id) use ($invMap): bool {
+                for ($i = 0; $id > 0 && isset($invMap[$id]) && $i < 20; $i++) {
+                    if (stripos($invMap[$id][1], 'inventory') !== false) {
+                        return true;
+                    }
+                    $id = $invMap[$id][0];
+                }
+
+                return false;
+            };
+            $res['lists']['inventory'] = dt_inventory_account_list($pdo, $keep); $invOldUnused = array_values(array_filter(
+                $res['lists']['inventory'] ?? [],
+                static fn (array $it): bool => $invOk((int)$it['accountid']) || in_array((int)$it['accountid'], $keep, true)
+            ));
+            $ids = array_column($res['lists']['inventory'], 'accountid');
+            if (!in_array((int)($res['defaults']['inventory'] ?? 0), $ids, true)) {
+                $res['defaults']['inventory'] = (int)($ids[0] ?? 0);
+            }
+            continue;
+        }
+        if (in_array($role, ['equity', 'inventory'], true)) {
+            continue; // opening credit: ALL active Revenue sub-accounts, new accounts appear automatically (no dropdownroles filter)
+        }
+        $chosen = $ch[$role] ?? [];
+        if ($chosen === [] && DT_DROPDOWN_FALLBACK) {
+            continue;
+        }
+        $res['lists'][$role] = dt_dropdown_pick($res['lists'][$role] ?? [], $chosen, $keep);
+        $ids = array_column($res['lists'][$role], 'accountid');
+        if (!in_array((int)($res['defaults'][$role] ?? 0), $ids, true)) {
+            $res['defaults'][$role] = (int)($ids[0] ?? 0);
+        }
+    }
+
+    return $res;
+}
+
+/** Old version (all accounts of the role), used as the base of the new one above. */
+function dt_lookup_journal_accounts_v2_base(PDO $pdo): array
 {
     $typeKeys = ['Assets' => 'assets', 'Liability' => 'liability', 'Expense' => 'expense'];
     $lists    = ['assets' => [], 'liability' => [], 'expense' => [], 'inventory' => [], 'receivable' => [], 'payable' => [], 'revenue' => [], 'cogs' => [], 'equity' => []];
@@ -1308,14 +1495,17 @@ function dt_lookup_journal_accounts_v2(PDO $pdo): array
             continue;
         }
         foreach (DT_ROLE_INFO as $key => $info) {
-            if ((string)($r['accountrole'] ?? '') === $info['role'] && in_array($type, $info['types'], true)) {
+            if (in_array($type, $info['types'], true)) {
                 $lists[$key][] = $item;
+                if ((string)($r['accountrole'] ?? '') === $info['role']) {
+                    $pref[$key] ??= (int)$r['accountid']; // role = default only
+                }
             }
         }
     }
     $defaults = [];
     foreach (DT_ROLE_INFO as $role => $info) {
-        $defaults[$role] = (int)($lists[$role][0]['accountid'] ?? 0);
+        $defaults[$role] = $pref[$role] ?? (int)($lists[$role][0]['accountid'] ?? 0);
     }
 
     return ['lists' => $lists, 'defaults' => $defaults];
@@ -1977,7 +2167,17 @@ function dt_act_delete_v2(PDO $pdo): array
 }
 
 /** Options for the purchase modal: suppliers (no None row), products, Assets leaf accounts with balance, journal accounts. */
+/** Purchase modal options: same as before, but "Paid From" shows only the ticked "paidfrom" accounts. */
 function dt_act_purchaselookups_v2(PDO $pdo): array
+{
+    $r                      = dt_act_purchaselookups_v2_old($pdo);
+    $r['data']['accounts'] = dt_dropdown_paidfrom($pdo, $r['data']['accounts']);
+
+    return $r;
+}
+
+/** Old version (all Assets accounts), used as the base of the new one above. */
+function dt_act_purchaselookups_v2_old(PDO $pdo): array
 {
     $s         = BF_PRODUCTS;
     $suppliers = [];
@@ -2649,7 +2849,17 @@ function dt_read_sale_input_v2(): array
 }
 
 /** Options for the sale modal. */
+/** Sale modal options: same as before, but "Receipt To" shows only the ticked "paidfrom" accounts. */
 function dt_act_salelookups_v2(PDO $pdo): array
+{
+    $r                      = dt_act_salelookups_v2_old($pdo);
+    $r['data']['accounts'] = dt_dropdown_paidfrom($pdo, $r['data']['accounts']);
+
+    return $r;
+}
+
+/** Old version (all Assets accounts), used as the base of the new one above. */
+function dt_act_salelookups_v2_old(PDO $pdo): array
 {
     $s         = BF_PRODUCTS;
     $customers = [];
@@ -3001,7 +3211,17 @@ function dt_act_returnsave_v2(PDO $pdo): array
 }
 
 /** Options for the refund modal: invoice summary, its returns, Assets accounts with balance. */
+/** Refund modal options: same as before, but "Paid From" shows only the ticked "paidfrom" accounts. */
 function dt_act_refundlookups_v2(PDO $pdo): array
+{
+    $r                      = dt_act_refundlookups_v2_old($pdo);
+    $r['data']['accounts'] = dt_dropdown_paidfrom($pdo, $r['data']['accounts']);
+
+    return $r;
+}
+
+/** Old version (all Assets accounts), used as the base of the new one above. */
+function dt_act_refundlookups_v2_old(PDO $pdo): array
 {
     $id  = max(0, (int)($_POST['invoiceid'] ?? 0));
     $row = dt_q($pdo, dt_sale_sql('WHERE i.invoiceid = :id'), ['id' => $id])->fetch();
