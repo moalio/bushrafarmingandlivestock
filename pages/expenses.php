@@ -11,36 +11,55 @@ declare(strict_types=1);
  * One page, three AJAX actions (POST, JSON): list (server-side DataTable), save, delete.
  * Expense accounts, paid-from accounts and payee suggestions are rendered by PHP on GET.
  *
- * This page writes ONLY to expenses and activitylogs. It never writes to purchases, payments or accounts.
+ * DOUBLE ENTRY (journalentries + journallines, sourcetype 'expense'), posted in the same transaction as the expense:
+ *   Debit  Expense account (Expense)              -> skipbalance = 0
+ *   Credit Paid From account (Assets, cash / bank) -> skipbalance = 1 (expenses already counts the cash)
+ * Edit replaces the entry, Delete removes it. No schema change.
+ * Cash rule: a save that would make the Paid From account negative is refused (same formula as
+ * pages/chartofaccounts.php, see DT_BALANCE_SOURCES). Deleting an expense gives the money back, so it is always allowed.
+ * Expenses saved before this version have no journal entry; saving them once creates it
+ * (or run the optional backfill SQL that came with this file).
  *
- * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 4) run first, same as dashboard.php.
- * The auth helpers of ../db.php run right after the
- * "LOGIN REQUIRED" marker in the request flow below (dt_log_expense() reads the user id from the session).
- * Single tenant: no agency id in any query.
+ * Tables used: expenses, accounts, journalentries, journallines, activitylogs.
+ * This page never writes to purchases, payments or accounts.
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 4). Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
 
 if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // must be set BEFORE db.php so its CSP allows the CDN hosts
+    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only (before db.php sends headers)
 }
 
 require_once __DIR__ . '/../db.php';
-
-if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
-}
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
  * ============================================================== */
 
-const DT_MAX_DESC   = 255;
-const DT_MAX_PAYEE  = 150;
-const DT_MAX_AMOUNT = 1000000000;
-const DT_MAX_PAGE   = 1000;
+const DT_MAX_DESC  = 255;
+const DT_MAX_PAYEE = 150;
+const DT_MAX_PAGE  = 1000;
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
+
+const DT_JOURNAL_SOURCE = 'expense'; // journalentries.sourcetype (varchar(20))
+
+/**
+ * Amount sources of the cash / bank account balance (same formula as pages/chartofaccounts.php, pages/receipts.php
+ * and pages/payments.php): [table, account column, sign (1 adds, -1 subtracts)].
+ * A missing table or column is logged and skipped.
+ */
+const DT_BALANCE_SOURCES = [
+    ['receipts', 'accountid', 1],
+    ['payments', 'accountid', -1],
+    ['accounttransfers', 'toaccountid', 1],
+    ['accounttransfers', 'fromaccountid', -1],
+    ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
+    ['customerdeposits', 'accountid', 1],
+    ['customerdepositrefunds', 'accountid', -1],
+];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
 final class DtFail extends RuntimeException
@@ -219,6 +238,26 @@ if (!function_exists('dt_csrf_field')) {
         return '<input type="hidden" name="csrf_token" value="' . dt_e(dt_csrf_token()) . '">';
     }
 }
+if (!function_exists('dt_current_user_id')) {
+    /**
+     * Signed-in user id for the activity log (null when unknown).
+     *
+     * @return int|null User id.
+     */
+    function dt_current_user_id(): ?int
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return null;
+        }
+        foreach (['userid', 'user_id', 'id'] as $key) {
+            if (isset($_SESSION[$key]) && (int)$_SESSION[$key] > 0) {
+                return (int)$_SESSION[$key];
+            }
+        }
+
+        return null;
+    }
+}
 
 /**
  * Run a prepared query. Placeholders are named, each name used once per statement.
@@ -355,6 +394,39 @@ function dt_icon(string $name): string
 }
 
 /**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition (see $allNavigation below).
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
+}
+
+/**
  * Whether a string is a real Y-m-d date.
  *
  * @param mixed $value Raw value.
@@ -370,32 +442,67 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Format an amount: 2 decimals, thousands separator, never "-0.00", no currency symbol.
+ * Convert a validated decimal string (digits, optional dot) to integer minor units (scale 2). No float involved.
  *
- * @param mixed $value Amount.
+ * @param string $raw Validated decimal string.
  *
- * @return string e.g. "1,234.50".
+ * @return int Minor units.
  */
-function dt_money(mixed $value): string
+function dt_decimal_to_minor(string $raw): int
 {
-    $value = round((float)$value, 2);
-    if ($value == 0) {
-        $value = 0.0;
-    }
+    $parts = explode('.', $raw, 2);
+    $frac  = str_pad($parts[1] ?? '', 2, '0');
 
-    return number_format($value, 2, '.', ',');
+    return (int)$parts[0] * 100 + (int)substr($frac, 0, 2);
 }
 
 /**
- * Plain 2-decimal string for database writes.
+ * Convert minor units back to a 2-decimal string ("1250" gives "12.50").
  *
- * @param float $value Amount.
+ * @param int $minor Minor units.
  *
- * @return string e.g. "120.75".
+ * @return string Decimal string.
  */
-function dt_f2(float $value): string
+function dt_minor_to_decimal(int $minor): string
 {
-    return number_format($value, 2, '.', '');
+    return intdiv($minor, 100) . '.' . str_pad((string)($minor % 100), 2, '0', STR_PAD_LEFT);
+}
+
+/**
+ * Convert a database SUM text (optional sign, digits, optional dot) to signed minor units.
+ *
+ * @param string $raw SUM text such as "1234.50" or "-3.1".
+ *
+ * @return int Signed minor units.
+ */
+function dt_sum_to_minor(string $raw): int
+{
+    $raw = trim($raw);
+    if ($raw === '') {
+        return 0;
+    }
+    $neg   = $raw[0] === '-';
+    $raw   = ltrim($raw, '+-');
+    $parts = explode('.', $raw, 2);
+    $int   = preg_match('/^\d+$/', $parts[0]) === 1 ? (int)$parts[0] : 0;
+    $frac  = substr(str_pad(preg_match('/^\d+$/', $parts[1] ?? '') === 1 ? $parts[1] : '', 2, '0'), 0, 2);
+    $minor = $int * 100 + (int)$frac;
+
+    return $neg ? -$minor : $minor;
+}
+
+/**
+ * Format signed minor units for display and messages: "1,234.50" (a negative amount gives "-5.00"). No currency symbol.
+ *
+ * @param int $minor Signed minor units.
+ *
+ * @return string Formatted amount.
+ */
+function dt_money_minor(int $minor): string
+{
+    $abs = abs($minor);
+
+    return ($minor < 0 ? '-' : '') . number_format(intdiv($abs, 100)) . '.' . str_pad((string)($abs % 100), 2, '0', STR_PAD_LEFT);
 }
 
 /**
@@ -471,13 +578,13 @@ function dt_render_options(array $rows, string $idKey, Closure $label, ?Closure 
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, check accounts, load and lock, log)
+ * 3. SHARED BUSINESS RULES (read and validate, check accounts, lock, balance, journal, log)
  * ============================================================== */
 
 /**
  * Read and validate the posted expense fields (used by save, before the transaction).
  *
- * @return array{id:int,payee:string,expaccount:int,paidfrom:int,amount:float,date:string,desc:string} Clean fields.
+ * @return array{id:int,payee:string,expaccount:int,paidfrom:int,minor:int,date:string,desc:string} Clean fields (amount in minor units).
  *
  * @throws DtFail On invalid input.
  */
@@ -503,15 +610,8 @@ function dt_read_expense_input(): array
     if ($paidFrom <= 0) {
         throw new DtFail('Select a valid account.', false, 'paidfromaccountid');
     }
-    if ($rawAmount === '' || !is_numeric($rawAmount)) {
-        throw new DtFail('Amount is required.', false, 'amount');
-    }
-    $amount = round((float)$rawAmount, 2);
-    if ($amount <= 0) {
-        throw new DtFail('Amount must be greater than 0.', false, 'amount');
-    }
-    if ($amount >= DT_MAX_AMOUNT) {
-        throw new DtFail('Amount is too large.', false, 'amount');
+    if (preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $rawAmount) !== 1 || dt_decimal_to_minor($rawAmount) <= 0) {
+        throw new DtFail('Amount must be greater than 0, with up to 2 decimals (maximum 999,999,999.99).', false, 'amount');
     }
     if (!dt_valid_date($date)) {
         throw new DtFail('A valid date is required.', false, 'expensedate');
@@ -525,12 +625,12 @@ function dt_read_expense_input(): array
 
     return [
         'id' => $id, 'payee' => $payee, 'expaccount' => $expAccount, 'paidfrom' => $paidFrom,
-        'amount' => $amount, 'date' => $date, 'desc' => $desc,
+        'minor' => dt_decimal_to_minor($rawAmount), 'date' => $date, 'desc' => $desc,
     ];
 }
 
 /**
- * Check that an account is a sub-account of the given type that is active, or the one the edited row already uses.
+ * Check that an account is a posting (leaf) sub-account of the given type that is active, or the one the edited row already uses.
  *
  * @param PDO    $pdo       Connection.
  * @param int    $accountId Account id.
@@ -547,9 +647,10 @@ function dt_check_account(PDO $pdo, int $accountId, string $type, int $currentId
 {
     $name = dt_q(
         $pdo,
-        "SELECT accountname FROM accounts
-          WHERE accountid = :id AND accounttype = :t AND parentaccountid IS NOT NULL
-            AND (status = 'ON' OR accountid = :cur)",
+        "SELECT a.accountname FROM accounts a
+          WHERE a.accountid = :id AND a.accounttype = :t AND a.parentaccountid IS NOT NULL
+            AND (a.accountid = :cur
+                 OR (a.status = 'ON' AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)))",
         ['id' => $accountId, 't' => $type, 'cur' => $currentId]
     )->fetchColumn();
     if ($name === false) {
@@ -572,6 +673,30 @@ function dt_account_name(PDO $pdo, int $id): ?string
     $name = dt_q($pdo, 'SELECT accountname FROM accounts WHERE accountid = :id', ['id' => $id])->fetchColumn();
 
     return $name === false ? null : (string)$name;
+}
+
+/**
+ * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction.
+ *
+ * @param PDO       $pdo Connection.
+ * @param list<int> $ids Account ids (any order, duplicates allowed).
+ *
+ * @return void
+ */
+function dt_lock_accounts(PDO $pdo, array $ids): void
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $i): bool => $i > 0)));
+    if ($ids === []) {
+        return;
+    }
+    sort($ids);
+    $marks  = [];
+    $params = [];
+    foreach ($ids as $k => $id) {
+        $marks[]          = ':a' . $k;
+        $params['a' . $k] = $id;
+    }
+    dt_q($pdo, 'SELECT accountid FROM accounts WHERE accountid IN (' . implode(', ', $marks) . ') ORDER BY accountid ASC FOR UPDATE', $params)->fetchAll();
 }
 
 /**
@@ -599,35 +724,145 @@ function dt_lock_expense(PDO $pdo, int $expenseId): array
 }
 
 /**
- * Write an expense activity row (call before commit). The user id comes from the session; userid is NULL ("System" on the dashboard) only when the session has none.
+ * Balance of one cash / bank account in signed minor units (see DT_BALANCE_SOURCES).
+ * A missing table or column (SQLSTATE 42S02 / 42S22) is logged and skipped.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return int Balance in minor units.
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_account_balance(PDO $pdo, int $accountId): int
+{
+    $balance = 0;
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $raw = dt_q($pdo, "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $accountId])->fetchColumn();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[expenses balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $balance += $sign * dt_sum_to_minor((string)$raw);
+    }
+
+    return $balance;
+}
+
+/**
+ * Refuse a save that would leave the Paid From account with a negative balance (call after the change, inside the transaction).
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return void
+ *
+ * @throws DtFail When the balance would be negative.
+ */
+function dt_assert_balance_ok(PDO $pdo, int $accountId): void
+{
+    if ($accountId <= 0) {
+        return;
+    }
+    $balance = dt_account_balance($pdo, $accountId);
+    if ($balance >= 0) {
+        return;
+    }
+    $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
+    $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $accountId;
+    throw new DtFail('Cannot save: the balance of ' . $label . ' would be ' . dt_money_minor($balance) . '. There is not enough money in the account.', false, 'paidfromaccountid');
+}
+
+/**
+ * Remove the journal entry (and its lines) of an expense. A missing journal table is logged and skipped.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $expenseId Expense id.
+ *
+ * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_journal_delete(PDO $pdo, int $expenseId): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype = :t AND e.sourceid = :s',
+            ['t' => DT_JOURNAL_SOURCE, 's' => $expenseId]
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => DT_JOURNAL_SOURCE, 's' => $expenseId]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[expenses journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Post the balanced double entry of an expense (inside the expense transaction):
+ * Debit the expense account (skipbalance = 0), Credit the Paid From account (skipbalance = 1, the expenses table already counts the cash).
+ *
+ * @param PDO    $pdo         Connection.
+ * @param int    $expenseId   Expense id.
+ * @param string $date        Entry date (Y-m-d).
+ * @param string $description Text.
+ * @param int    $debit       Expense account id.
+ * @param int    $credit      Paid From account id.
+ * @param int    $minor       Amount in minor units.
+ *
+ * @return void
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_journal_post(PDO $pdo, int $expenseId, string $date, string $description, int $debit, int $credit, int $minor): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => DT_JOURNAL_SOURCE, 's' => $expenseId, 'x' => mb_substr($description, 0, 255), 'a' => dt_minor_to_decimal($minor)]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => dt_minor_to_decimal($minor), 'cr' => '0.00', 'sk' => 0]);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => dt_minor_to_decimal($minor), 'sk' => 1]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[expenses journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Write an expense activity row (call before commit) with the signed-in user (NULL when the session has none).
  *
  * @param PDO    $pdo     Connection.
  * @param string $action  Add | Update | Delete.
  * @param string $verb    added | updated | deleted.
- * @param mixed  $amount  Amount.
+ * @param int    $minor   Amount in minor units.
  * @param string $payee   Payee.
  * @param string $purpose Expense account name.
  *
  * @return void
  */
-function dt_log_expense(PDO $pdo, string $action, string $verb, mixed $amount, string $payee, string $purpose): void
+function dt_log_expense(PDO $pdo, string $action, string $verb, int $minor, string $payee, string $purpose): void
 {
-    $uid  = (int)($_SESSION['userid'] ?? $_SESSION['user_id'] ?? 0);
-    $text = 'Expense ' . $verb . ': ' . dt_money($amount) . ' to ' . $payee . ' (' . $purpose . ')';
+    $text = 'Expense ' . $verb . ': ' . dt_money_minor($minor) . ' to ' . $payee . ' (' . $purpose . ')';
     dt_q(
         $pdo,
         'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
-        ['u' => $uid > 0 ? $uid : null, 'a' => $action, 'd' => mb_substr($text, 0, 255)]
-    );
-}
-
-function dt_log_expense_old(PDO $pdo, string $action, string $verb, mixed $amount, string $payee, string $purpose): void
-{
-    $text = 'Expense ' . $verb . ': ' . dt_money($amount) . ' to ' . $payee . ' (' . $purpose . ')';
-    dt_q(
-        $pdo,
-        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (NULL, :a, :d, NOW())',
-        ['a' => $action, 'd' => mb_substr($text, 0, 255)]
+        ['u' => dt_current_user_id(), 'a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
 }
 
@@ -711,7 +946,7 @@ function dt_act_list(PDO $pdo): array
             'paidfromaccountid'   => $r['paidfromaccountid'] !== null ? (int)$r['paidfromaccountid'] : null,
             'paidfromaccountname' => trim((string)($r['paidcode'] ?? '') . ' ' . (string)($r['paidname'] ?? '')),
             'description'         => (string)($r['description'] ?? ''),
-            'amount'              => round((float)$r['amount'], 2),
+            'amount'              => dt_minor_to_decimal(dt_sum_to_minor((string)$r['amount'])),
             'expensedate'         => substr((string)$r['expensedate'], 0, 10),
         ];
     }
@@ -723,8 +958,8 @@ function dt_act_list(PDO $pdo): array
 }
 
 /**
- * Add (id = 0) or edit an expense (one transaction).
- * Lock order: the expense being edited first, then the accounts are validated.
+ * Add (id = 0) or edit an expense with its double entry (one transaction).
+ * Lock order: the expense being edited first, then the accounts (ascending id).
  *
  * @param PDO $pdo Connection.
  *
@@ -737,23 +972,28 @@ function dt_act_save(PDO $pdo): array
     $d = dt_read_expense_input();
 
     return dt_transaction(static function (PDO $pdo) use ($d): array {
+        $old        = null;
         $curExpense = 0;
         $curPaid    = 0;
+        $oldMinor   = 0;
         if ($d['id'] > 0) {
             $old        = dt_lock_expense($pdo, $d['id']);
             $curExpense = (int)$old['expenseaccountid'];
-            $curPaid    = (int)$old['paidfromaccountid'];
+            $curPaid    = (int)($old['paidfromaccountid'] ?? 0);
+            $oldMinor   = dt_sum_to_minor((string)$old['amount']);
         }
 
         $purpose = dt_check_account($pdo, $d['expaccount'], 'Expense', $curExpense, 'Select a valid expense account.', 'expenseaccountid');
         dt_check_account($pdo, $d['paidfrom'], 'Assets', $curPaid, 'Select a valid account.', 'paidfromaccountid');
+
+        dt_lock_accounts($pdo, [$curExpense, $curPaid, $d['expaccount'], $d['paidfrom']]);
 
         $values = [
             'p'  => $d['payee'],
             'e'  => $d['expaccount'],
             'f'  => $d['paidfrom'],
             'd'  => $d['desc'],
-            'm'  => dt_f2($d['amount']),
+            'm'  => dt_minor_to_decimal($d['minor']),
             'dt' => $d['date'],
         ];
 
@@ -766,25 +1006,47 @@ function dt_act_save(PDO $pdo): array
                   WHERE expenseid = :id',
                 $values + ['id' => $d['id']]
             );
-            dt_log_expense($pdo, 'Update', 'updated', $d['amount'], $d['payee'], $purpose);
+            $expenseId = $d['id'];
+            dt_journal_delete($pdo, $expenseId);
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO expenses (payee, expenseaccountid, paidfromaccountid, description, amount, expensedate)
+                 VALUES (:p, :e, :f, :d, :m, :dt)',
+                $values
+            );
+            $expenseId = (int)$pdo->lastInsertId();
+        }
+
+        // Double entry: Debit the expense account, Credit the Paid From account.
+        dt_journal_post(
+            $pdo,
+            $expenseId,
+            $d['date'],
+            'Expense #' . $expenseId . ' to ' . $d['payee'] . ' (' . $purpose . ')',
+            $d['expaccount'],
+            $d['paidfrom'],
+            $d['minor']
+        );
+
+        // Cash rule: money taken out of the Paid From account must not make it negative.
+        if ($old === null || $curPaid !== $d['paidfrom'] || $d['minor'] > $oldMinor) {
+            dt_assert_balance_ok($pdo, $d['paidfrom']);
+        }
+
+        if ($d['id'] > 0) {
+            dt_log_expense($pdo, 'Update', 'updated', $d['minor'], $d['payee'], $purpose);
 
             return ['success' => true, 'message' => 'Expense updated successfully.'];
         }
-
-        dt_q(
-            $pdo,
-            'INSERT INTO expenses (payee, expenseaccountid, paidfromaccountid, description, amount, expensedate)
-             VALUES (:p, :e, :f, :d, :m, :dt)',
-            $values
-        );
-        dt_log_expense($pdo, 'Add', 'added', $d['amount'], $d['payee'], $purpose);
+        dt_log_expense($pdo, 'Add', 'added', $d['minor'], $d['payee'], $purpose);
 
         return ['success' => true, 'message' => 'Expense added successfully.'];
     });
 }
 
 /**
- * Delete an expense (one transaction). Always allowed.
+ * Delete an expense and its journal entry (one transaction). Always allowed: the money goes back to the account.
  *
  * @param PDO $pdo Connection.
  *
@@ -799,9 +1061,11 @@ function dt_act_delete(PDO $pdo): array
     return dt_transaction(static function (PDO $pdo) use ($expenseId): array {
         $e       = dt_lock_expense($pdo, $expenseId);
         $purpose = dt_account_name($pdo, (int)$e['expenseaccountid']) ?? '';
+        dt_lock_accounts($pdo, [(int)$e['expenseaccountid'], (int)($e['paidfromaccountid'] ?? 0)]);
 
+        dt_journal_delete($pdo, $expenseId);
         dt_q($pdo, 'DELETE FROM expenses WHERE expenseid = :id', ['id' => $expenseId]);
-        dt_log_expense($pdo, 'Delete', 'deleted', $e['amount'], (string)$e['payee'], $purpose);
+        dt_log_expense($pdo, 'Delete', 'deleted', dt_sum_to_minor((string)$e['amount']), (string)$e['payee'], $purpose);
 
         return ['success' => true, 'message' => 'Expense deleted successfully.'];
     });
@@ -852,7 +1116,7 @@ function dt_handle_post(): never
  * ============================================================== */
 
 /**
- * Sub-accounts of a type: active ones plus inactive ones still used by an expense, sorted naturally by code.
+ * Posting (leaf) sub-accounts of a type: active ones plus inactive or group ones still used by an expense, sorted naturally by code.
  *
  * @param PDO    $pdo  Connection.
  * @param string $type Expense (used as expenses.expenseaccountid) | Assets (used as expenses.paidfromaccountid).
@@ -863,13 +1127,14 @@ function dt_load_accounts(PDO $pdo, string $type): array
 {
     $used = $type === 'Expense'
         ? 'SELECT expenseaccountid FROM expenses'
-        : 'SELECT paidfromaccountid FROM expenses';
+        : 'SELECT paidfromaccountid FROM expenses WHERE paidfromaccountid IS NOT NULL';
 
     $rows = dt_q(
         $pdo,
-        "SELECT accountid, code, accountname, status FROM accounts
-          WHERE accounttype = :t AND parentaccountid IS NOT NULL
-            AND (status = 'ON' OR accountid IN ({$used}))",
+        "SELECT a.accountid, a.code, a.accountname, a.status FROM accounts a
+          WHERE a.accounttype = :t AND a.parentaccountid IS NOT NULL
+            AND ((a.status = 'ON' AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid))
+                 OR a.accountid IN ({$used}))",
         ['t' => $type]
     )->fetchAll();
     usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
@@ -893,7 +1158,7 @@ function dt_load_payees(PDO $pdo): array
 }
 
 /* ================================================================
- * 6. HTML SHELL (same look as payments.php): CSS, head, topbar, sidebar, footer
+ * 6. HTML SHELL (same look as receipts.php and payments.php): CSS, head, topbar, sidebar, footer
  * ============================================================== */
 
 /**
@@ -1080,6 +1345,9 @@ textarea.form-control { height: auto; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
+.helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); }
+.journal-hint { border-left: 3px solid var(--brand-accent); background: var(--surface); padding: 8px 12px; font-size: 13px; color: var(--text); }
+.journal-hint strong { color: var(--brand-primary); }
 
 /* ===== Select2 ===== */
 .select2-container { width: 100% !important; }
@@ -1260,21 +1528,21 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
-            $isAccounting = ($key === 'accounting'); ?>
+        <?php foreach ($p['nav'] as $item):
+            $isAccounting = ($item['key'] === 'accounting'); ?>
             <li>
-                <?php if ($subs): ?>
-                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($label) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($key) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span><?= dt_icon('caret') ?>
+                <?php if ($item['subs']): ?>
+                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($item['label']) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($item['key']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span><?= dt_icon('caret') ?>
                     </button>
-                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($key) ?>">
-                        <?php foreach ($subs as [$subLabel, $subPage]): ?>
-                            <a href="<?= dt_e($subPage) ?>"<?= ($isAccounting && $subPage === 'expenses.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($subLabel) ?></span></a>
+                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($item['key']) ?>">
+                        <?php foreach ($item['subs'] as $sub): ?>
+                            <a href="<?= dt_e($sub['page']) ?>"<?= ($isAccounting && $sub['page'] === 'expenses.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($sub['label']) ?></span></a>
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
+                    <a href="<?= dt_e($item['page']) ?>" title="<?= dt_e($item['label']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span>
                     </a>
                 <?php endif; ?>
             </li>
@@ -1337,8 +1605,8 @@ function dt_view_list(): void
                       <th class="px60">#</th>
                       <th>Expense</th>
                       <th>Payee</th>
-                      <th>Purpose</th>
-                      <th>Account</th>
+                      <th>Purpose (Debit)</th>
+                      <th>Paid From (Credit)</th>
                       <th>Description</th>
                       <th class="text-right">Amount</th>
                       <th>Date</th>
@@ -1390,11 +1658,11 @@ function dt_modal_expense(array $expenseAccounts, array $paidAccounts, array $pa
               </div>
               <div class="form-group">
                 <label for="eAmount">Amount <span class="req">*</span></label>
-                <input type="number" class="form-control" id="eAmount" step="0.01" min="0.01" required>
-                <div class="invalid-feedback" id="eAmountFb">Enter an amount greater than 0.</div>
+                <input type="number" class="form-control" id="eAmount" step="0.01" min="0.01" max="999999999.99" inputmode="decimal" required>
+                <div class="invalid-feedback" id="eAmountFb">Enter an amount greater than 0, with up to 2 decimals.</div>
               </div>
               <div class="form-group">
-                <label for="eAccount">Expense Account <span class="req">*</span></label>
+                <label for="eAccount">Expense Account (Debit) <span class="req">*</span></label>
                 <select class="form-control" id="eAccount" required>
                   <option value="">Select expense account</option>
                   <?php dt_render_options(
@@ -1404,12 +1672,13 @@ function dt_modal_expense(array $expenseAccounts, array $paidAccounts, array $pa
                       static fn (array $r): string => dt_account_attrs($r)
                   ); ?>
                 </select>
+                <div class="helper-line">Expense account: increases when the expense is saved.</div>
                 <div class="invalid-feedback" id="eAccountFb">Expense account is required.</div>
               </div>
             </div>
             <div class="col-md-6">
               <div class="form-group">
-                <label for="ePaidFrom">Account <span class="req">*</span></label>
+                <label for="ePaidFrom">Paid From Account (Credit) <span class="req">*</span></label>
                 <select class="form-control" id="ePaidFrom" required>
                   <option value="">Select account</option>
                   <?php dt_render_options(
@@ -1419,6 +1688,7 @@ function dt_modal_expense(array $expenseAccounts, array $paidAccounts, array $pa
                       static fn (array $r): string => dt_account_attrs($r)
                   ); ?>
                 </select>
+                <div class="helper-line">Cash / bank account the money leaves from.</div>
                 <div class="invalid-feedback" id="ePaidFromFb">Account is required.</div>
               </div>
               <div class="form-group">
@@ -1433,6 +1703,7 @@ function dt_modal_expense(array $expenseAccounts, array $paidAccounts, array $pa
               </div>
             </div>
           </div>
+          <div class="journal-hint mt-3" id="eJournal" hidden></div>
         </div>
         <div class="modal-footer">
           <button type="submit" class="btn btn-success btn-sm" id="btnSaveExpense"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
@@ -1475,12 +1746,14 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401); no Expenses permission = 403 page.
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (Accounting > Expenses = menu 7, submenu 4) = 403 page (POST = JSON 403).
  * ============================================================== */
+
+dt_security_headers();
 
 dt_require_login();
 dt_require_permission(7, 4);
-dt_security_headers();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1499,7 +1772,6 @@ $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
 $userName   = trim((string)($_SESSION['name'] ?? ''));
 $userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
-$userNameOld = 'Administrator';
 $initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
@@ -1510,9 +1782,10 @@ $expenseAccounts = [];
 $paidAccounts    = [];
 $payees          = [];
 try {
-    $expenseAccounts = dt_load_accounts(dt_pdo(), 'Expense');
-    $paidAccounts    = dt_load_accounts(dt_pdo(), 'Assets');
-    $payees          = dt_load_payees(dt_pdo());
+    $pdo             = dt_pdo();
+    $expenseAccounts = dt_load_accounts($pdo, 'Expense');
+    $paidAccounts    = dt_load_accounts($pdo, 'Assets');
+    $payees          = dt_load_payees($pdo);
 } catch (Throwable $e) {
     dt_log_error('[expenses view] ' . dt_describe_throwable($e));
     if (session_status() === PHP_SESSION_ACTIVE) {
@@ -1523,45 +1796,13 @@ try {
     echo 'Server error. Please try again.';
     exit;
 }
-if (session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
+ * Sidebar (same definition and permission ids as pages/dashboard.php).
+ * ALL pages live flat in pages/, so every link is just a file name.
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @var list<array<string,mixed>> $allNavigation
  */
-if (!function_exists('dt_filter_navigation')) {
-    function dt_filter_navigation(array $menu): array
-    {
-        $allowed = [];
-        foreach ($menu as $item) {
-            if ($item['subs'] === []) {
-                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
-                    $allowed[] = $item;
-                }
-                continue;
-            }
-            $subs = array_values(array_filter(
-                $item['subs'],
-                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
-            ));
-            if ($subs !== []) {
-                $item['subs'] = $subs;
-                $allowed[]    = $item;
-            }
-        }
-
-        return $allowed;
-    }
-}
-
-if (session_status() !== PHP_SESSION_ACTIVE) {
-    session_start(); // permissions must be readable while the sidebar and user menu are built (same order as dashboard.php)
-}
-
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
@@ -1612,77 +1853,25 @@ $allNavigation = [
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
+$navigation = dt_filter_navigation($allNavigation);
 
-// Convert the filtered menu to the tuple format that dt_render_open() already reads.
-$navigation = [];
-foreach (dt_filter_navigation($allNavigation) as $navItem) {
-    $navSubs = [];
-    foreach ($navItem['subs'] as $navSub) {
-        $navSubs[] = [$navSub['label'], $navSub['page']];
-    }
-    $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
-}
-
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
 ];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = array_values(array_filter(
-    [['Users', 'users.php', 'users', 10, 1], ['Activities', 'activities.php', 'activities', 10, 2]],
-    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+$userMenu = array_values(array_map(
+    static fn (array $m): array => [$m[0], $m[1], $m[2]],
+    array_filter(
+        $allUserMenu,
+        static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+    )
 ));
 
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -1846,14 +2035,20 @@ $n         = dt_n();
       return Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    // A 401 means the session ended: go back to the login page.
+    function apiFail(xhr) {
+      if (xhr && xhr.status === 401) {
+        window.location.href = '../login.php';
+        return;
+      }
+      var msg = (xhr && xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
+      toastr.error(msg);
+    }
+
     // POST helper: always sends CSRF, expects JSON
     function api(data) {
       data.csrf_token = CSRF;
-      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
-        .fail(function (xhr) {
-          var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
-          toastr.error(msg);
-        });
+      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' }).fail(apiFail);
     }
 </script>
 
@@ -1896,7 +2091,11 @@ $n         = dt_n();
         type: 'POST',
         data: function (d) { d.action = 'list'; d.csrf_token = CSRF; },
         dataSrc: 'data',
-        error: function (xhr) { if (window.console) { console.warn('expenses list request failed (HTTP ' + (xhr && xhr.status) + ')'); } toastr.error('Could not load expenses.'); }
+        error: function (xhr) {
+          if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
+          if (window.console) { console.warn('expenses list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+          toastr.error('Could not load expenses.');
+        }
       },
       columns: [
         {
@@ -1977,7 +2176,7 @@ $n         = dt_n();
     }
 
     function focusField(sel) {
-      if ($(sel).is('select')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
+      if ($(sel).is('select') && $(sel).data('select2')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
     }
 
     $('#ePayee, #eAccount, #ePaidFrom, #eAmount, #eDate, #eDesc').on('input change', function () { $(this).removeClass('is-invalid'); });
@@ -1995,6 +2194,23 @@ $n         = dt_n();
       if ($sel.val() === null) { $sel.val(''); }
       $sel.trigger('change.select2');
     }
+
+    /* ---------- Journal preview: Debit expense account, Credit paid-from account ---------- */
+    function selText(sel) {
+      return $(sel).val() ? $.trim($(sel + ' option:selected').text()) : '';
+    }
+
+    function updateJournal() {
+      var d = selText('#eAccount'), c = selText('#ePaidFrom'), $j = $('#eJournal');
+      if (!d && !c) { $j.prop('hidden', true).empty(); return; }
+      $j.empty().append(
+        document.createTextNode('Journal: '),
+        $('<strong>').text('Debit'), document.createTextNode(' ' + (d || '...') + '  \u2022  '),
+        $('<strong>').text('Credit'), document.createTextNode(' ' + (c || '...'))
+      ).prop('hidden', false);
+    }
+
+    $('#eAccount, #ePaidFrom').on('change', updateJournal);
 
     /* ---------- Add ---------- */
     $('#btnAdd').on('click', function () {
@@ -2014,6 +2230,7 @@ $n         = dt_n();
       lockOff($('#ePaidFrom'), 0);
       setSelect($('#eAccount'), '');
       setSelect($('#ePaidFrom'), '');
+      updateJournal();
       $('#expenseModalTitle').text('Add Expense');
       $('#expenseModal').modal('show');
     });
@@ -2034,6 +2251,7 @@ $n         = dt_n();
       lockOff($('#ePaidFrom'), d.paidfromaccountid);
       setSelect($('#eAccount'), d.expenseaccountid);
       setSelect($('#ePaidFrom'), d.paidfromaccountid);
+      updateJournal();
 
       $('#expenseModalTitle').text('Edit Expense');
       $('#expenseModal').modal('show');
@@ -2045,18 +2263,18 @@ $n         = dt_n();
       clearInvalid();
 
       var payee   = $.trim($('#ePayee').val());
-      var amount  = parseFloat($('#eAmount').val());
+      var amount  = $.trim($('#eAmount').val());
       var account = $('#eAccount').val();
       var paid    = $('#ePaidFrom').val();
       var desc    = $.trim($('#eDesc').val());
       var date    = $('#eDate').val();
 
-      if (!payee)                       { focusField(markInvalid('payee')); return; }
-      if (isNaN(amount) || amount <= 0) { focusField(markInvalid('amount')); return; }
-      if (!account)                     { focusField(markInvalid('expenseaccountid')); return; }
-      if (!paid)                        { focusField(markInvalid('paidfromaccountid')); return; }
-      if (!desc)                        { focusField(markInvalid('description')); return; }
-      if (!date)                        { focusField(markInvalid('expensedate')); return; }
+      if (!payee)   { focusField(markInvalid('payee')); return; }
+      if (!/^\d{1,9}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) { focusField(markInvalid('amount')); return; }
+      if (!account) { focusField(markInvalid('expenseaccountid')); return; }
+      if (!paid)    { focusField(markInvalid('paidfromaccountid')); return; }
+      if (!desc)    { focusField(markInvalid('description')); return; }
+      if (!date)    { focusField(markInvalid('expensedate')); return; }
 
       var $btn = $('#btnSaveExpense').prop('disabled', true);
       api({
@@ -2065,7 +2283,7 @@ $n         = dt_n();
         payee: payee,
         expenseaccountid: account,
         paidfromaccountid: paid,
-        amount: $('#eAmount').val(),
+        amount: amount,
         expensedate: date,
         description: desc
       }).done(function (res) {
@@ -2092,7 +2310,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete expense '),
         $('<b>').text('#' + d.expenseid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.payee || '') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.payee || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     });
@@ -2103,6 +2321,8 @@ $n         = dt_n();
         if (res.success) {
           toastr.success(res.message);
           table.ajax.reload(null, false);
+        } else if (res.blocked) {
+          toastr.warning(res.message);
         } else {
           toastr.error(res.message);
         }

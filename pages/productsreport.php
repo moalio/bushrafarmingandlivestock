@@ -20,8 +20,10 @@ declare(strict_types=1);
  * to products, so a detail row is never multiplied by another join. All money and quantities are integer
  * minor units / integers: no float is used anywhere.
  *   boughtqty  = SUM(purchaseitems.stockadded)            (SALES units, product lines only)
- *   boughtcost = SUM(purchaseitems.purchasecost)
+ *   boughtcost = SUM(purchaseitems.totalcost)             (column "totalcost" in the database)
  *   soldqty    = SUM(invoiceitems.quantity)               (sales units, product lines only)
+ *   soldamount = SUM(invoiceitems.linetotal)              (quantity x price of the lines, before invoice discount and VAT)
+ *   retamount  = SUM(salereturnitems.quantity x priceeach) (same basis as soldamount: price of the original line)
  *   netsales   = sold amount - returned amount
  *   netcost    = sold cost (invoiceitems.costeach snapshot) - cost of returned units (same snapshot)
  *   profit     = netsales - netcost
@@ -587,6 +589,11 @@ function dt_act_report(PDO $pdo): array
         $where[] = '(p.productid IS NOT NULL OR s.productid IS NOT NULL OR r.productid IS NOT NULL)';
     }
 
+    /*
+     * Bought cost: purchaseitems.totalcost (the database column; "purchasecost" is only the PHP constant name in products.php).
+     * Returned amount: quantity x priceeach of the return line, so it uses the same basis as invoiceitems.linetotal
+     * (salereturnitems.linetotal is scaled by the invoice discount and VAT, so it must not be subtracted from the gross line total).
+     */
     $list = dt_q(
         $pdo,
         "SELECT pr.productid, pr.productname, pr.salesunit, pr.quantity, pr.unitcost, pr.expiredate,
@@ -594,7 +601,7 @@ function dt_act_report(PDO $pdo): array
                 COALESCE(s.soldqty, 0) AS soldqty, COALESCE(s.soldamount, 0) AS soldamount, COALESCE(s.soldcost, 0) AS soldcost,
                 COALESCE(r.retqty, 0) AS retqty, COALESCE(r.retamount, 0) AS retamount, COALESCE(r.retcost, 0) AS retcost
            FROM products pr
-      LEFT JOIN (SELECT x.productid AS productid, SUM(x.stockadded) AS boughtqty, SUM(x.purchasecost) AS boughtcost
+      LEFT JOIN (SELECT x.productid AS productid, SUM(x.stockadded) AS boughtqty, SUM(x.totalcost) AS boughtcost
                    FROM purchaseitems x
              INNER JOIN purchases h ON h.purchaseid = x.purchaseid
                   WHERE x.itemtype = 'Product' AND h.purchasedate >= :f1 AND h.purchasedate < :t1
@@ -604,7 +611,7 @@ function dt_act_report(PDO $pdo): array
              INNER JOIN invoices h ON h.invoiceid = x.invoiceid
                   WHERE x.itemtype = 'Product' AND h.invoicedate >= :f2 AND h.invoicedate < :t2
                GROUP BY x.productid) s ON s.productid = pr.productid
-      LEFT JOIN (SELECT q.productid AS productid, SUM(q.quantity) AS retqty, SUM(q.linetotal) AS retamount, SUM(q.quantity * x.costeach) AS retcost
+      LEFT JOIN (SELECT q.productid AS productid, SUM(q.quantity) AS retqty, SUM(q.quantity * q.priceeach) AS retamount, SUM(q.quantity * x.costeach) AS retcost
                    FROM salereturnitems q
              INNER JOIN salereturns h ON h.returnid = q.returnid
              INNER JOIN invoiceitems x ON x.invoiceitemid = q.invoiceitemid
@@ -1715,8 +1722,6 @@ $n         = dt_n();
              '<tr><th>Total Stock Value:</th><td>' + esc(moneyS(t.stockvalue)) + '</td></tr>' +
            '</tbody></table>';
 
-             '</tbody></table>';
-      h += '</div>';
       h += '</div>';
       $('#dprint').html(h);
     }

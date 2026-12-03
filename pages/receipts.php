@@ -7,39 +7,135 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Receipts (sidebar > Accounting > Receipts).
  *
- * Money received from CUSTOMERS only (supplier money goes in Payments, customer deposits in their own page).
- * One page, four AJAX actions (POST, JSON): list (server-side DataTable), invoices, save, delete.
- * Customers and receiving accounts are rendered by PHP on GET.
+ * Money received from a CUSTOMER, a SUPPLIER (refund / advance returned) or a LENDER (loan received).
+ * No invoice and no invoice-based balance: a receipt is a plain money movement with its double entry.
  *
- * Automatic receipts: a receipt whose note is exactly DT_AUTO_NOTE was written by the Sales page together
- * with an invoice. It is shown in the list but it is read-only here (page and server).
+ * DOUBLE ENTRY (journalentries + journallines, sourcetype 'receipt'), posted in the same transaction:
+ *   Debit  Receipt To account (Assets, cash / bank)           -> skipbalance = 1 (receipts already counts the cash)
+ *   Credit Credit account:
+ *            Customer -> Accounts Receivable (Assets)
+ *            Supplier -> Accounts Payable (Liability)
+ *            Lender   -> Loan / Liability account (Liability)
+ * Edit replaces the entry, Delete removes it. An edit or delete that would make the Receipt To account
+ * negative is refused (balance rule, same formula as pages/chartofaccounts.php).
  *
- * NO LOGIN for now: this page does not check a session or a permission. [WRONG NOW: dt_require_login() and dt_require_permission(7, 2) are called in the request flow.]
- * When login returns, call the auth helpers of ../db.php right after the
- * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_receipt()).
- * Single tenant: no agency id in any query.
+ * Receipts written by the Sales page (note "Received with invoice") or linked to an invoice are shown
+ * in the list but are read-only here (page and server): change them from the sale.
+ *
+ * REQUIRED SCHEMA CHANGE (run once in phpMyAdmin; the page shows this SQL when it is missing):
+ *
+ *   ALTER TABLE `receipts`
+ *     MODIFY `customerid` int(10) UNSIGNED NULL,
+ *     ADD COLUMN `receivedfrom` enum('Customer','Supplier','Lender') NOT NULL DEFAULT 'Customer' AFTER `receiptid`,
+ *     ADD COLUMN `supplierid` int(10) UNSIGNED NULL AFTER `customerid`,
+ *     ADD COLUMN `lenderid` int(10) UNSIGNED NULL AFTER `supplierid`,
+ *     ADD COLUMN `creditaccountid` int(10) UNSIGNED NULL AFTER `accountid`,
+ *     ADD KEY `idxreceiptssupplierid` (`supplierid`),
+ *     ADD KEY `idxreceiptslenderid` (`lenderid`),
+ *     ADD KEY `idxreceiptscreditaccountid` (`creditaccountid`),
+ *     ADD CONSTRAINT `fkreceiptssupplierid` FOREIGN KEY (`supplierid`) REFERENCES `suppliers` (`supplierid`) ON UPDATE CASCADE,
+ *     ADD CONSTRAINT `fkreceiptslenderid` FOREIGN KEY (`lenderid`) REFERENCES `lenders` (`lenderid`) ON UPDATE CASCADE,
+ *     ADD CONSTRAINT `fkreceiptscreditaccountid` FOREIGN KEY (`creditaccountid`) REFERENCES `accounts` (`accountid`) ON UPDATE CASCADE;
+ *
+ * Tables used: receipts, customers, suppliers, lenders, accounts, journalentries, journallines, activitylogs.
+ * One page, four AJAX actions (POST, JSON): list (server-side DataTable), save, delete.
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 2). Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
 
-require_once __DIR__ . '/../db.php';
-
 if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
+    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only (before db.php sends headers)
 }
+
+require_once __DIR__ . '/../db.php';
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
  * ============================================================== */
 
 const DT_MAX_NOTE   = 255;
-const DT_MAX_AMOUNT = 1000000000;
 const DT_MAX_PAGE   = 1000;
+const DT_PARTY_TYPES = ['Customer', 'Supplier', 'Lender'];
 
 /** Note written by the Sales page with an invoice: such receipts are read-only here. */
 const DT_AUTO_NOTE = 'Received with invoice';
 
+const DT_JOURNAL_SOURCE = 'receipt'; // journalentries.sourcetype (varchar(20))
+
+const BF_WALKIN_NAME      = 'Walk-in';
+const BF_NO_SUPPLIER_NAME = 'None';
+
+/** Balance of a person in minor units (Customer: owes us, Supplier: holds our money, Lender: total received). */
+function dt_party_balance(PDO $pdo, string $type, int $id, int $skipReceipt = 0): int
+{
+    $sum = static fn (string $sql, array $p): int => dt_sum_to_minor((string)dt_q($pdo, $sql, $p)->fetchColumn());
+    $col = match ($type) {
+        'Supplier' => 'supplierid',
+        'Lender'   => 'lenderid',
+        default    => 'customerid',
+    };
+    $received = $sum(
+        "SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE receivedfrom = :t AND `{$col}` = :id AND receiptid <> :skip",
+        ['t' => $type, 'id' => $id, 'skip' => $skipReceipt]
+    );
+    if ($type === 'Lender') {
+        return $received;
+    }
+    if ($type === 'Supplier') {
+        return $sum('SELECT COALESCE(SUM(amount), 0) FROM payments WHERE supplierid = :id', ['id' => $id])
+            - $sum('SELECT COALESCE(SUM(totalamount), 0) FROM purchases WHERE supplierid = :id', ['id' => $id])
+            - $received;
+    }
+
+    return $sum('SELECT COALESCE(SUM(totalamount), 0) FROM invoices WHERE customerid = :id', ['id' => $id])
+        - $received
+        - $sum('SELECT COALESCE(SUM(totalamount), 0) FROM salereturns WHERE customerid = :id', ['id' => $id])
+        + $sum('SELECT COALESCE(SUM(amount), 0) FROM salerefunds WHERE customerid = :id', ['id' => $id])
+        - $sum('SELECT COALESCE(SUM(amount), 0) FROM customerdepositusages WHERE customerid = :id', ['id' => $id]);
+}
+
+/** AJAX: balance of the selected person (the receipt being edited is left out). */
+function dt_act_balance(PDO $pdo): array
+{
+    $type  = (string)($_POST['receivedfrom'] ?? '');
+    $party = (int)($_POST['partyid'] ?? 0);
+    if (!in_array($type, DT_PARTY_TYPES, true) || $party <= 0) {
+        return dt_fail('Select a person first.');
+    }
+    $minor = dt_party_balance($pdo, $type, $party, max(0, (int)($_POST['receiptid'] ?? 0)));
+
+    return ['success' => true, 'balance' => dt_format_minor($minor)];
+}
+
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
+
+/**
+ * Amount sources of the account balance (same formula as pages/chartofaccounts.php):
+ * [table, account column, sign (1 adds, -1 subtracts)]. A missing table or column is logged and skipped.
+ */
+const DT_BALANCE_SOURCES = [
+    ['receipts', 'accountid', 1],
+    ['payments', 'accountid', -1],
+    ['accounttransfers', 'toaccountid', 1],
+    ['accounttransfers', 'fromaccountid', -1],
+    ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
+];
+
+/** SQL shown when the receipts table still has the old structure. */
+const DT_SETUP_SQL = "ALTER TABLE `receipts`
+  MODIFY `customerid` int(10) UNSIGNED NULL,
+  ADD COLUMN `receivedfrom` enum('Customer','Supplier','Lender') NOT NULL DEFAULT 'Customer' AFTER `receiptid`,
+  ADD COLUMN `supplierid` int(10) UNSIGNED NULL AFTER `customerid`,
+  ADD COLUMN `lenderid` int(10) UNSIGNED NULL AFTER `supplierid`,
+  ADD COLUMN `creditaccountid` int(10) UNSIGNED NULL AFTER `accountid`,
+  ADD KEY `idxreceiptssupplierid` (`supplierid`),
+  ADD KEY `idxreceiptslenderid` (`lenderid`),
+  ADD KEY `idxreceiptscreditaccountid` (`creditaccountid`),
+  ADD CONSTRAINT `fkreceiptssupplierid` FOREIGN KEY (`supplierid`) REFERENCES `suppliers` (`supplierid`) ON UPDATE CASCADE,
+  ADD CONSTRAINT `fkreceiptslenderid` FOREIGN KEY (`lenderid`) REFERENCES `lenders` (`lenderid`) ON UPDATE CASCADE,
+  ADD CONSTRAINT `fkreceiptscreditaccountid` FOREIGN KEY (`creditaccountid`) REFERENCES `accounts` (`accountid`) ON UPDATE CASCADE;";
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
 final class DtFail extends RuntimeException
@@ -218,6 +314,19 @@ if (!function_exists('dt_csrf_field')) {
         return '<input type="hidden" name="csrf_token" value="' . dt_e(dt_csrf_token()) . '">';
     }
 }
+if (!function_exists('dt_current_user_id')) {
+    /**
+     * Signed-in user id for the activity log (null when unknown).
+     *
+     * @return int|null User id.
+     */
+    function dt_current_user_id(): ?int
+    {
+        $id = $_SESSION['user_id'] ?? null;
+
+        return is_int($id) && $id > 0 ? $id : null;
+    }
+}
 
 /**
  * Run a prepared query. Placeholders are named, each name used once per statement.
@@ -276,8 +385,6 @@ function dt_n(): string
 
 /**
  * Find the logo and return its URL.
- * Searches each folder of DT_LOGO_DIRS: the preferred file name first (exact,
- * then case-insensitive), then any image whose name contains "logo".
  *
  * @param string $preferred Preferred file name.
  *
@@ -335,7 +442,6 @@ function dt_icon(string $name): string
     static $paths = [
         'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
         'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
-        'purchases'  => '<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>',
         'products'   => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
         'people'     => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
         'users'      => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
@@ -343,7 +449,6 @@ function dt_icon(string $name): string
         'reports'    => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
         'settings'   => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
         'activities' => '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
-        'sales'      => '<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>',
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
@@ -351,6 +456,38 @@ function dt_icon(string $name): string
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
         . ($paths[$name] ?? '') . '</svg>';
+}
+
+/**
+ * Keep only the sidebar entries the signed-in user may open.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition.
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
 }
 
 /**
@@ -369,70 +506,108 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Format an amount: 2 decimals, thousands separator, never "-0.00", no currency symbol.
+ * Convert a validated decimal string (digits, optional dot) to integer minor units (scale 2). No float involved.
  *
- * @param mixed $value Amount.
+ * @param string $raw Validated decimal string.
  *
- * @return string e.g. "1,234.50".
+ * @return int Minor units.
  */
-function dt_money(mixed $value): string
+function dt_decimal_to_minor(string $raw): int
 {
-    $value = round((float)$value, 2);
-    if ($value == 0) {
-        $value = 0.0;
-    }
+    $parts = explode('.', $raw, 2);
+    $frac  = str_pad($parts[1] ?? '', 2, '0');
 
-    return number_format($value, 2, '.', ',');
+    return (int)$parts[0] * 100 + (int)substr($frac, 0, 2);
 }
 
 /**
- * Plain 2-decimal string for database writes.
+ * Convert minor units back to a 2-decimal string ("1250" gives "12.50").
  *
- * @param float $value Amount.
+ * @param int $minor Minor units.
  *
- * @return string e.g. "120.75".
+ * @return string Decimal string.
  */
-function dt_f2(float $value): string
+function dt_minor_to_decimal(int $minor): string
 {
-    return number_format($value, 2, '.', '');
+    return intdiv($minor, 100) . '.' . str_pad((string)($minor % 100), 2, '0', STR_PAD_LEFT);
+}
+
+/**
+ * Convert a database SUM text (optional sign, digits, optional dot) to signed minor units.
+ *
+ * @param string $raw SUM text such as "1234.50" or "-3.1".
+ *
+ * @return int Signed minor units.
+ */
+function dt_sum_to_minor(string $raw): int
+{
+    $raw = trim($raw);
+    if ($raw === '') {
+        return 0;
+    }
+    $neg   = $raw[0] === '-';
+    $raw   = ltrim($raw, '+-');
+    $parts = explode('.', $raw, 2);
+    $int   = preg_match('/^\d+$/', $parts[0]) === 1 ? (int)$parts[0] : 0;
+    $frac  = substr(str_pad(preg_match('/^\d+$/', $parts[1] ?? '') === 1 ? $parts[1] : '', 2, '0'), 0, 2);
+    $minor = $int * 100 + (int)$frac;
+
+    return $neg ? -$minor : $minor;
+}
+
+/**
+ * Format signed minor units for a message: "$1,234.50" (a negative amount gives "-$5.00").
+ *
+ * @param int $minor Signed minor units.
+ *
+ * @return string Formatted amount.
+ */
+function dt_format_minor(int $minor): string
+{
+    $abs = abs($minor);
+
+    return ($minor < 0 ? '-' : '') . '$' . number_format(intdiv($abs, 100)) . '.' . str_pad((string)($abs % 100), 2, '0', STR_PAD_LEFT);
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, invoice sync, log)
+ * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, journal, log)
  * ============================================================== */
 
 /**
  * Read and validate the posted receipt fields (used by save, before the transaction).
  *
- * @return array{id:int,customer:int,invoice:int,account:int,amount:float,date:string,note:?string} Clean fields (empty note becomes null).
+ * @return array{id:int,from:string,party:int,account:int,credit:int,amount:int,date:string,note:?string} Clean fields (amount in minor units).
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_receipt_input(): array
 {
     $id        = max(0, (int)($_POST['receiptid'] ?? 0));
-    $customer  = (int)($_POST['customerid'] ?? 0);
-    $invoice   = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $from      = trim((string)($_POST['receivedfrom'] ?? ''));
+    $party     = (int)($_POST['partyid'] ?? 0);
     $account   = (int)($_POST['accountid'] ?? 0);
+    $credit    = (int)($_POST['creditaccountid'] ?? 0);
     $rawAmount = trim((string)($_POST['amount'] ?? ''));
     $date      = trim((string)($_POST['receiptdate'] ?? ''));
     $note      = trim((string)($_POST['note'] ?? ''));
 
-    if ($customer <= 0) {
-        throw new DtFail('Customer is required.', false, 'customerid');
+    if (!in_array($from, DT_PARTY_TYPES, true)) {
+        throw new DtFail('Select who the money was received from.', false, 'receivedfrom');
+    }
+    if ($party <= 0) {
+        throw new DtFail($from . ' is required.', false, 'partyid');
     }
     if ($account <= 0) {
-        throw new DtFail('Account is required.', false, 'accountid');
+        throw new DtFail('Receipt To account is required.', false, 'accountid');
     }
-    if ($rawAmount === '' || !is_numeric($rawAmount)) {
-        throw new DtFail('Amount is required.', false, 'amount');
+    if ($credit <= 0) {
+        throw new DtFail('Credit account is required.', false, 'creditaccountid');
     }
-    $amount = round((float)$rawAmount, 2);
-    if ($amount <= 0) {
-        throw new DtFail('Amount must be greater than 0.', false, 'amount');
+    if ($account === $credit) {
+        throw new DtFail('The credit account must be different from the Receipt To account.', false, 'creditaccountid');
     }
-    if ($amount >= DT_MAX_AMOUNT) {
-        throw new DtFail('Amount is too large.', false, 'amount');
+    if (preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $rawAmount) !== 1 || dt_decimal_to_minor($rawAmount) <= 0) {
+        throw new DtFail('Amount must be greater than 0, with up to 2 decimals (maximum 999,999,999.99).', false, 'amount');
     }
     if (!dt_valid_date($date)) {
         throw new DtFail('A valid date is required.', false, 'receiptdate');
@@ -445,47 +620,149 @@ function dt_read_receipt_input(): array
     }
 
     return [
-        'id' => $id, 'customer' => $customer, 'invoice' => $invoice, 'account' => $account,
-        'amount' => $amount, 'date' => $date, 'note' => $note === '' ? null : $note,
+        'id' => $id, 'from' => $from, 'party' => $party, 'account' => $account, 'credit' => $credit,
+        'amount' => dt_decimal_to_minor($rawAmount), 'date' => $date, 'note' => $note === '' ? null : $note,
     ];
 }
 
 /**
- * Name of a customer (Walk-in included).
+ * Name of the customer, supplier or lender of a receipt.
  *
- * @param PDO $pdo Connection.
- * @param int $id  Customer id.
+ * @param PDO    $pdo  Connection.
+ * @param string $type Customer | Supplier | Lender.
+ * @param int    $id   Party id.
  *
- * @return string|null Name, or null when the customer does not exist.
+ * @return string Name.
+ *
+ * @throws DtFail When the party does not exist.
  */
-function dt_customer_name(PDO $pdo, int $id): ?string
+function dt_party_name(PDO $pdo, string $type, int $id): string
 {
-    $name = dt_q($pdo, 'SELECT name FROM customers WHERE customerid = :id', ['id' => $id])->fetchColumn();
+    [$table, $col] = match ($type) {
+        'Supplier' => ['suppliers', 'supplierid'],
+        'Lender'   => ['lenders', 'lenderid'],
+        default    => ['customers', 'customerid'],
+    };
+    $name = dt_q($pdo, "SELECT name FROM `{$table}` WHERE `{$col}` = :id", ['id' => $id])->fetchColumn();
+    if ($name === false) {
+        throw new DtFail('The selected ' . strtolower($type) . ' does not exist.', false, 'partyid');
+    }
 
-    return $name === false ? null : (string)$name;
+    return (string)$name;
 }
 
 /**
- * Check that the account is an active Assets sub-account.
+ * Check that an account exists, is ON, is a posting (leaf) account of the wanted type.
  *
- * @param PDO $pdo       Connection.
- * @param int $accountId Account id.
+ * @param PDO    $pdo   Connection.
+ * @param int    $id    Account id.
+ * @param string $type  Assets | Liability.
+ * @param string $label Label for the message.
+ * @param string $field Field key for the browser.
  *
  * @return void
  *
  * @throws DtFail When the account is not valid.
  */
-function dt_check_account(PDO $pdo, int $accountId): void
+function dt_check_posting_account(PDO $pdo, int $id, string $type, string $label, string $field): void
 {
-    $found = dt_q(
+    $row = dt_q(
         $pdo,
-        "SELECT accountid FROM accounts
-          WHERE accountid = :a AND status = 'ON' AND accounttype = 'Assets' AND parentaccountid IS NOT NULL",
-        ['a' => $accountId]
-    )->fetchColumn();
-    if ($found === false) {
-        throw new DtFail('Select a valid active account.', false, 'accountid');
+        'SELECT a.accounttype, a.status, (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The selected ' . $label . ' does not exist.', false, $field);
     }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected ' . $label . ' is OFF in the Chart of Accounts.', false, $field);
+    }
+    if ((string)$row['accounttype'] !== $type) {
+        throw new DtFail('The ' . $label . ' must be an ' . ($type === 'Assets' ? 'Assets' : 'Liability') . ' account.', false, $field);
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The ' . $label . ' is a group account. Select one of its sub-accounts.', false, $field);
+    }
+}
+
+/**
+ * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction.
+ *
+ * @param PDO       $pdo Connection.
+ * @param list<int> $ids Account ids (any order, duplicates allowed).
+ *
+ * @return void
+ */
+function dt_lock_accounts(PDO $pdo, array $ids): void
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $i): bool => $i > 0)));
+    if ($ids === []) {
+        return;
+    }
+    sort($ids);
+    $marks  = [];
+    $params = [];
+    foreach ($ids as $k => $id) {
+        $marks[]          = ':a' . $k;
+        $params['a' . $k] = $id;
+    }
+    dt_q($pdo, 'SELECT accountid FROM accounts WHERE accountid IN (' . implode(', ', $marks) . ') ORDER BY accountid ASC FOR UPDATE', $params)->fetchAll();
+}
+
+/**
+ * Balance of one account in signed minor units, same formula as pages/chartofaccounts.php (see DT_BALANCE_SOURCES).
+ * A missing table or column (SQLSTATE 42S02 / 42S22) is logged and skipped.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return int Balance in minor units.
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_account_balance(PDO $pdo, int $accountId): int
+{
+    $balance = 0;
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $raw = dt_q($pdo, "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $accountId])->fetchColumn();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[receipts balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $balance += $sign * dt_sum_to_minor((string)$raw);
+    }
+
+    return $balance;
+}
+
+/**
+ * Refuse a change that would leave the Receipt To account with a negative balance (call after the change, inside the transaction).
+ *
+ * @param PDO    $pdo       Connection.
+ * @param int    $accountId Account id.
+ * @param string $verb      "change" | "delete" (for the message).
+ *
+ * @return void
+ *
+ * @throws DtFail When the balance would be negative.
+ */
+function dt_assert_balance_ok(PDO $pdo, int $accountId, string $verb): void
+{
+    if ($accountId <= 0) {
+        return;
+    }
+    $balance = dt_account_balance($pdo, $accountId);
+    if ($balance >= 0) {
+        return;
+    }
+    $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
+    $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $accountId;
+    throw new DtFail('Cannot ' . $verb . ': the money of this receipt was already spent. The balance of ' . $label . ' would be ' . dt_format_minor($balance) . '.', false, 'accountid');
 }
 
 /**
@@ -494,7 +771,7 @@ function dt_check_account(PDO $pdo, int $accountId): void
  * @param PDO $pdo       Connection.
  * @param int $receiptId Receipt id.
  *
- * @return array<string,mixed> Receipt row (receiptid, customerid, invoiceid, amount, note).
+ * @return array<string,mixed> Receipt row.
  *
  * @throws DtFail When not found.
  */
@@ -502,7 +779,8 @@ function dt_lock_receipt(PDO $pdo, int $receiptId): array
 {
     $row = dt_q(
         $pdo,
-        'SELECT receiptid, customerid, invoiceid, amount, note FROM receipts WHERE receiptid = :id FOR UPDATE',
+        'SELECT receiptid, receivedfrom, customerid, supplierid, lenderid, accountid, creditaccountid, invoiceid, amount, note
+           FROM receipts WHERE receiptid = :id FOR UPDATE',
         ['id' => $receiptId]
     )->fetch();
     if (!is_array($row)) {
@@ -513,123 +791,117 @@ function dt_lock_receipt(PDO $pdo, int $receiptId): array
 }
 
 /**
- * Whether a receipt row was written by the Sales page together with an invoice.
+ * Whether a receipt belongs to a sale (automatic note or linked to an invoice): it is read-only here.
  *
- * @param array<string,mixed> $row Receipt row with a note.
+ * @param array<string,mixed> $row Receipt row with note and invoiceid.
  *
- * @return bool True for an automatic receipt.
+ * @return bool True for a read-only receipt.
  */
-function dt_is_auto(array $row): bool
+function dt_is_locked(array $row): bool
 {
-    return (string)($row['note'] ?? '') === DT_AUTO_NOTE;
+    return (string)($row['note'] ?? '') === DT_AUTO_NOTE || (!empty($row['invoiceid']) && (int)$row['invoiceid'] > 0);
 }
 
 /**
- * Refuse a change to an automatic receipt.
+ * Refuse a change to a read-only receipt.
  *
  * @param array<string,mixed> $row Locked receipt row.
  *
  * @return void
  *
- * @throws DtFail When the receipt is automatic.
+ * @throws DtFail When the receipt is read-only.
  */
 function dt_assert_manual(array $row): void
 {
-    if (dt_is_auto($row)) {
-        throw new DtFail('This receipt was written with the invoice. Change it from the sale.');
+    if (dt_is_locked($row)) {
+        throw new DtFail('This receipt belongs to a sale. Change it from the sale.');
     }
 }
 
 /**
- * Load and lock (FOR UPDATE) an invoice. Call inside a transaction.
+ * Remove the journal entry (and its lines) of a receipt. A missing journal table is logged and skipped.
  *
  * @param PDO $pdo       Connection.
- * @param int $invoiceId Invoice id.
- *
- * @return array<string,mixed>|null Row (invoiceid, customerid, invoicedate, totalamount), or null when missing.
- */
-function dt_lock_invoice(PDO $pdo, int $invoiceId): ?array
-{
-    $row = dt_q(
-        $pdo,
-        'SELECT invoiceid, customerid, invoicedate, totalamount FROM invoices WHERE invoiceid = :id FOR UPDATE',
-        ['id' => $invoiceId]
-    )->fetch();
-
-    return is_array($row) ? $row : null;
-}
-
-/**
- * Sum of the receipts of an invoice.
- *
- * @param PDO $pdo       Connection.
- * @param int $invoiceId Invoice id.
- * @param int $exclude   Receipt id left out of the sum (0 = none).
- *
- * @return float Received total.
- */
-function dt_received_total(PDO $pdo, int $invoiceId, int $exclude = 0): float
-{
-    return round((float)dt_q(
-        $pdo,
-        'SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE invoiceid = :i AND receiptid <> :r',
-        ['i' => $invoiceId, 'r' => $exclude]
-    )->fetchColumn(), 2);
-}
-
-/* ---------------------------------------------------------------
- * INVOICE PAID SYNC (start): remove this function and its calls in
- * dt_act_save() and dt_act_delete() if the invoices table must not be touched.
- * ------------------------------------------------------------ */
-
-/**
- * Re-sync the paid amount of an invoice from its receipts (the invoice must already be locked by the caller).
- * paidamount = LEAST(totalamount, SUM(receipts)); receivedinaccountid is filled from the latest receipt
- * when the new paid amount is above 0 and the column is empty; when the sum is 0 it is kept as it is.
- *
- * @param PDO $pdo       Connection.
- * @param int $invoiceId Invoice id.
+ * @param int $receiptId Receipt id.
  *
  * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
  */
-function dt_sync_invoice(PDO $pdo, int $invoiceId): void
+function dt_journal_delete(PDO $pdo, int $receiptId): void
 {
-    $sum = dt_f2(dt_received_total($pdo, $invoiceId));
-    dt_q(
-        $pdo,
-        'UPDATE invoices
-            SET paidamount = LEAST(totalamount, :s1),
-                receivedinaccountid = CASE
-                    WHEN LEAST(totalamount, :s2) > 0 AND receivedinaccountid IS NULL
-                        THEN (SELECT r.accountid FROM receipts r WHERE r.invoiceid = :i1 ORDER BY r.receiptid DESC LIMIT 1)
-                    ELSE receivedinaccountid
-                END
-          WHERE invoiceid = :i2',
-        ['s1' => $sum, 's2' => $sum, 'i1' => $invoiceId, 'i2' => $invoiceId]
-    );
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype = :t AND e.sourceid = :s',
+            ['t' => DT_JOURNAL_SOURCE, 's' => $receiptId]
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => DT_JOURNAL_SOURCE, 's' => $receiptId]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[receipts journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
 }
 
-/* ---------------------------------------------------------------
- * INVOICE PAID SYNC (end)
- * ------------------------------------------------------------ */
+/**
+ * Post the balanced double entry of a receipt (inside the receipt transaction):
+ * Debit the Receipt To account (skipbalance = 1, the receipts table already counts the cash), Credit the credit account.
+ *
+ * @param PDO    $pdo         Connection.
+ * @param int    $receiptId   Receipt id.
+ * @param string $date        Entry date (Y-m-d).
+ * @param string $description Text.
+ * @param int    $debit       Receipt To account id.
+ * @param int    $credit      Credit account id.
+ * @param int    $minor       Amount in minor units.
+ *
+ * @return void
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_journal_post(PDO $pdo, int $receiptId, string $date, string $description, int $debit, int $credit, int $minor): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => DT_JOURNAL_SOURCE, 's' => $receiptId, 'x' => mb_substr($description, 0, 255), 'a' => dt_minor_to_decimal($minor)]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => dt_minor_to_decimal($minor), 'cr' => '0.00', 'sk' => 1]);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => dt_minor_to_decimal($minor), 'sk' => 0]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[receipts journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
+}
 
 /**
  * Activity text of a receipt.
  *
  * @param string $verb      added | updated | deleted.
  * @param int    $receiptId Receipt id.
- * @param int    $invoiceId Invoice id (0 = none).
- * @param string $customer  Customer name.
+ * @param string $from      Customer | Supplier | Lender.
+ * @param string $party     Party name.
  *
  * @return string Description.
  */
-function dt_receipt_text(string $verb, int $receiptId, int $invoiceId, string $customer): string
+function dt_receipt_text(string $verb, int $receiptId, string $from, string $party): string
 {
-    return 'Receipt ' . $verb . ': #' . $receiptId . ($invoiceId > 0 ? ' for invoice #' . $invoiceId : '') . ' ' . $customer;
+    return 'Receipt ' . $verb . ': #' . $receiptId . ' from ' . strtolower($from) . ' ' . $party;
 }
 
 /**
- * Write a receipt activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard).
+ * Write a receipt activity row (call before commit) with the signed-in user.
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -641,8 +913,8 @@ function dt_log_receipt(PDO $pdo, string $action, string $text): void
 {
     dt_q(
         $pdo,
-        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (NULL, :a, :d, NOW())',
-        ['a' => $action, 'd' => mb_substr($text, 0, 255)]
+        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
+        ['u' => dt_current_user_id(), 'a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
 }
 
@@ -670,9 +942,11 @@ function dt_act_list(PDO $pdo): array
         $search = trim((string)($_POST['search']['value'] ?? ''));
     }
 
+    $party = "CASE r.receivedfrom WHEN 'Supplier' THEN s.name WHEN 'Lender' THEN l.name ELSE c.name END";
+
     $orderMap = [
-        1 => 'r.receiptid', 2 => 'c.name', 3 => 'r.invoiceid',
-        4 => 'a.accountname', 5 => 'r.amount', 6 => 'r.receiptdate',
+        1 => 'r.receiptid', 2 => 'r.receivedfrom', 3 => $party, 4 => 'a.accountname',
+        5 => 'ca.accountname', 6 => 'r.amount', 7 => 'r.receiptdate',
     ];
     $colIdx = 1;
     $dir    = 'DESC';
@@ -683,8 +957,11 @@ function dt_act_list(PDO $pdo): array
     $orderCol = $orderMap[$colIdx] ?? 'r.receiptid';
 
     $from = 'FROM receipts r
-             JOIN customers c ON c.customerid = r.customerid
-             LEFT JOIN accounts a ON a.accountid = r.accountid';
+             LEFT JOIN customers c ON c.customerid = r.customerid
+             LEFT JOIN suppliers s ON s.supplierid = r.supplierid
+             LEFT JOIN lenders l ON l.lenderid = r.lenderid
+             LEFT JOIN accounts a ON a.accountid = r.accountid
+             LEFT JOIN accounts ca ON ca.accountid = r.creditaccountid';
 
     $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM receipts')->fetchColumn();
 
@@ -693,14 +970,15 @@ function dt_act_list(PDO $pdo): array
     if ($search !== '') {
         $like    = '%' . addcslashes($search, '\\%_') . '%';
         $likeNum = '%' . addcslashes(str_replace(',', '', $search), '\\%_') . '%';
-        $where   = 'WHERE (CAST(r.receiptid AS CHAR) LIKE :s1
-                      OR c.name LIKE :s2
-                      OR CAST(r.invoiceid AS CHAR) LIKE :s3
-                      OR CONCAT(COALESCE(a.code, \'\'), \' \', COALESCE(a.accountname, \'\')) LIKE :s4
-                      OR CAST(ROUND(r.amount, 2) AS CHAR) LIKE :s5
-                      OR CAST(r.receiptdate AS CHAR) LIKE :s6
-                      OR r.note LIKE :s7)';
-        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $like, 's7' => $like];
+        $where   = "WHERE (CAST(r.receiptid AS CHAR) LIKE :s1
+                      OR r.receivedfrom LIKE :s2
+                      OR {$party} LIKE :s3
+                      OR CONCAT(COALESCE(a.code, ''), ' ', COALESCE(a.accountname, '')) LIKE :s4
+                      OR CONCAT(COALESCE(ca.code, ''), ' ', COALESCE(ca.accountname, '')) LIKE :s5
+                      OR CAST(ROUND(r.amount, 2) AS CHAR) LIKE :s6
+                      OR CAST(r.receiptdate AS CHAR) LIKE :s7
+                      OR r.note LIKE :s8)";
+        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $like, 's6' => $likeNum, 's7' => $like, 's8' => $like];
     }
 
     $recordsFiltered = (int)dt_q($pdo, "SELECT COUNT(*) {$from} {$where}", $params)->fetchColumn();
@@ -708,8 +986,10 @@ function dt_act_list(PDO $pdo): array
     $limit = $length > 0 ? ' LIMIT ' . $length . ' OFFSET ' . $start : '';
     $rows  = dt_q(
         $pdo,
-        "SELECT r.receiptid, r.customerid, c.name AS customername, r.invoiceid, r.accountid,
-                a.code AS accountcode, a.accountname, r.amount, r.receiptdate, r.note
+        "SELECT r.receiptid, r.receivedfrom, r.customerid, r.supplierid, r.lenderid, {$party} AS partyname,
+                r.accountid, a.code AS accountcode, a.accountname,
+                r.creditaccountid, ca.code AS creditcode, ca.accountname AS creditaccountname,
+                r.invoiceid, r.amount, r.receiptdate, r.note
            {$from} {$where}
        ORDER BY {$orderCol} {$dir}, r.receiptid DESC" . $limit,
         $params
@@ -717,17 +997,21 @@ function dt_act_list(PDO $pdo): array
 
     $data = [];
     foreach ($rows as $r) {
+        $type   = (string)$r['receivedfrom'];
+        $partyId = $type === 'Supplier' ? $r['supplierid'] : ($type === 'Lender' ? $r['lenderid'] : $r['customerid']);
         $data[] = [
-            'receiptid'    => (int)$r['receiptid'],
-            'customerid'   => (int)$r['customerid'],
-            'customername' => (string)($r['customername'] ?? ''),
-            'invoiceid'    => $r['invoiceid'] !== null ? (int)$r['invoiceid'] : null,
-            'accountid'    => $r['accountid'] !== null ? (int)$r['accountid'] : null,
-            'accountname'  => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
-            'amount'       => round((float)$r['amount'], 2),
-            'receiptdate'  => substr((string)$r['receiptdate'], 0, 10),
-            'note'         => (string)($r['note'] ?? ''),
-            'auto'         => dt_is_auto($r),
+            'receiptid'       => (int)$r['receiptid'],
+            'receivedfrom'    => $type,
+            'partyid'         => $partyId !== null ? (int)$partyId : 0,
+            'partyname'       => (string)($r['partyname'] ?? ''),
+            'accountid'       => $r['accountid'] !== null ? (int)$r['accountid'] : 0,
+            'accountname'     => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
+            'creditaccountid' => $r['creditaccountid'] !== null ? (int)$r['creditaccountid'] : 0,
+            'creditname'      => trim((string)($r['creditcode'] ?? '') . ' ' . (string)($r['creditaccountname'] ?? '')),
+            'amount'          => dt_minor_to_decimal(dt_sum_to_minor((string)$r['amount'])),
+            'receiptdate'     => substr((string)$r['receiptdate'], 0, 10),
+            'note'            => (string)($r['note'] ?? ''),
+            'locked'          => dt_is_locked($r),
         ];
     }
 
@@ -738,49 +1022,7 @@ function dt_act_list(PDO $pdo): array
 }
 
 /**
- * Invoice options of a customer: invoices with a balance above 0, plus the currently selected one.
- *
- * @param PDO $pdo Connection.
- *
- * @return array<string,mixed> Payload.
- */
-function dt_act_invoices(PDO $pdo): array
-{
-    $customerId = (int)($_POST['customerid'] ?? 0);
-    $receiptId  = max(0, (int)($_POST['receiptid'] ?? 0));
-    $current    = max(0, (int)($_POST['invoiceid'] ?? 0));
-    if ($customerId <= 0) {
-        return ['success' => true, 'data' => []];
-    }
-
-    $rows = dt_q(
-        $pdo,
-        'SELECT t.invoiceid, t.invoicedate, t.balance
-           FROM (SELECT i.invoiceid, i.invoicedate,
-                        i.totalamount - COALESCE((SELECT SUM(r.amount) FROM receipts r
-                                                   WHERE r.invoiceid = i.invoiceid AND r.receiptid <> :rid), 0) AS balance
-                   FROM invoices i
-                  WHERE i.customerid = :cid) t
-          WHERE t.balance > 0.004 OR t.invoiceid = :cur
-       ORDER BY t.invoiceid DESC',
-        ['rid' => $receiptId, 'cid' => $customerId, 'cur' => $current]
-    )->fetchAll();
-
-    $out = [];
-    foreach ($rows as $r) {
-        $balance = max(0.0, round((float)$r['balance'], 2));
-        $out[]   = [
-            'invoiceid' => (int)$r['invoiceid'],
-            'balance'   => $balance,
-            'label'     => '#' . (int)$r['invoiceid'] . ' - ' . substr((string)$r['invoicedate'], 0, 10) . ' - balance ' . dt_money($balance),
-        ];
-    }
-
-    return ['success' => true, 'data' => $out];
-}
-
-/**
- * Add (id = 0) or edit a manual receipt (one transaction).
+ * Add (id = 0) or edit a manual receipt with its double entry (one transaction).
  *
  * @param PDO $pdo Connection.
  *
@@ -799,91 +1041,100 @@ function dt_act_save(PDO $pdo): array
             dt_assert_manual($old);
         }
 
-        $customerName = dt_customer_name($pdo, $d['customer']);
-        if ($customerName === null) {
-            throw new DtFail('The selected customer does not exist.', false, 'customerid');
-        }
-        dt_check_account($pdo, $d['account']);
+        /* Lock the person first, so two receipts cannot use the same balance. */
+        [$pTable, $pCol] = match ($d['from']) {
+            'Supplier' => ['suppliers', 'supplierid'],
+            'Lender'   => ['lenders', 'lenderid'],
+            default    => ['customers', 'customerid'],
+        };
+        dt_q($pdo, "SELECT `{$pCol}` FROM `{$pTable}` WHERE `{$pCol}` = :id FOR UPDATE", ['id' => $d['party']])->fetchAll();
+        $partyName = dt_party_name($pdo, $d['from'], $d['party']);
 
-        $oldInvoice = ($old !== null && $old['invoiceid'] !== null) ? (int)$old['invoiceid'] : 0;
-
-        // Lock every touched invoice in ascending id order (avoids deadlocks).
-        $ids = array_values(array_unique(array_filter([$d['invoice'], $oldInvoice], static fn (int $v): bool => $v > 0)));
-        sort($ids);
-        $locked = [];
-        foreach ($ids as $invoiceId) {
-            $locked[$invoiceId] = dt_lock_invoice($pdo, $invoiceId);
-        }
-
-        if ($d['invoice'] > 0) {
-            $inv = $locked[$d['invoice']] ?? null;
-            if ($inv === null || $inv['customerid'] === null || (int)$inv['customerid'] !== $d['customer']) {
-                throw new DtFail('The selected invoice does not belong to this customer.', false, 'invoiceid');
-            }
-            if ($d['date'] < substr((string)$inv['invoicedate'], 0, 10)) {
-                throw new DtFail('The receipt date cannot be before the invoice date.', false, 'receiptdate');
-            }
-            $balance = max(0.0, round((float)$inv['totalamount'] - dt_received_total($pdo, $d['invoice'], $d['id']), 2));
-            if ($d['amount'] - $balance > 0.000005) {
-                throw new DtFail('Amount exceeds the invoice balance (' . dt_money($balance) . ').', false, 'amount');
+        /* An edit that keeps the same person and does not raise the amount is always allowed. */
+        $notRaised = $old !== null
+            && (string)$old['receivedfrom'] === $d['from']
+            && (int)$old[$pCol] === $d['party']
+            && $d['amount'] <= dt_decimal_to_minor((string)$old['amount']);
+        if ($d['from'] !== 'Lender' && !$notRaised) {
+            $due = dt_party_balance($pdo, $d['from'], $d['party'], $d['id']);
+            if ($d['amount'] > $due) {
+                throw new DtFail('Amount is higher than the balance of ' . $partyName . ' (' . dt_format_minor($due) . ').', false, 'amount');
             }
         }
+        dt_check_posting_account($pdo, $d['account'], 'Assets', 'Receipt To account', 'accountid');
+        dt_check_posting_account($pdo, $d['credit'], $d['from'] === 'Customer' ? 'Assets' : 'Liability', 'credit account', 'creditaccountid');
+
+        $oldAccount = $old !== null ? (int)($old['accountid'] ?? 0) : 0;
+        $oldMinor   = $old !== null ? dt_decimal_to_minor((string)$old['amount']) : 0;
+        dt_lock_accounts($pdo, [$oldAccount, $d['account'], $d['credit']]);
 
         $values = [
-            'c' => $d['customer'],
-            'i' => $d['invoice'] > 0 ? $d['invoice'] : null,
-            'a' => $d['account'],
-            'm' => dt_f2($d['amount']),
-            'd' => $d['date'],
-            'n' => $d['note'],
+            'f'  => $d['from'],
+            'c'  => $d['from'] === 'Customer' ? $d['party'] : null,
+            's'  => $d['from'] === 'Supplier' ? $d['party'] : null,
+            'l'  => $d['from'] === 'Lender' ? $d['party'] : null,
+            'a'  => $d['account'],
+            'ca' => $d['credit'],
+            'm'  => dt_minor_to_decimal($d['amount']),
+            'd'  => $d['date'],
+            'n'  => $d['note'],
         ];
 
         if ($d['id'] > 0) {
             dt_q(
                 $pdo,
                 'UPDATE receipts
-                    SET customerid = :c, invoiceid = :i, accountid = :a, amount = :m, receiptdate = :d, note = :n
+                    SET receivedfrom = :f, customerid = :c, supplierid = :s, lenderid = :l, accountid = :a,
+                        creditaccountid = :ca, amount = :m, receiptdate = :d, note = :n
                   WHERE receiptid = :id',
                 $values + ['id' => $d['id']]
             );
             $receiptId = $d['id'];
+            dt_journal_delete($pdo, $receiptId);
         } else {
             dt_q(
                 $pdo,
-                'INSERT INTO receipts (customerid, invoiceid, accountid, amount, receiptdate, note)
-                 VALUES (:c, :i, :a, :m, :d, :n)',
+                'INSERT INTO receipts (receivedfrom, customerid, supplierid, lenderid, accountid, creditaccountid, amount, receiptdate, note)
+                 VALUES (:f, :c, :s, :l, :a, :ca, :m, :d, :n)',
                 $values
             );
             $receiptId = (int)$pdo->lastInsertId();
         }
 
-        /* INVOICE PAID SYNC (start): old and new invoice, ascending order, already locked above */
-        foreach ($ids as $invoiceId) {
-            if ($locked[$invoiceId] !== null) {
-                dt_sync_invoice($pdo, $invoiceId);
-            }
+        dt_journal_post(
+            $pdo,
+            $receiptId,
+            $d['date'],
+            'Receipt #' . $receiptId . ' from ' . strtolower($d['from']) . ' ' . $partyName,
+            $d['account'],
+            $d['credit'],
+            $d['amount']
+        );
+
+        /* Balance rule: money taken out of the old Receipt To account must not make it negative. */
+        if ($old !== null && $oldAccount > 0 && ($oldAccount !== $d['account'] || $d['amount'] < $oldMinor)) {
+            dt_assert_balance_ok($pdo, $oldAccount, 'change');
         }
-        /* INVOICE PAID SYNC (end) */
 
         if ($d['id'] > 0) {
-            dt_log_receipt($pdo, 'Update', dt_receipt_text('updated', $receiptId, $d['invoice'], $customerName));
+            dt_log_receipt($pdo, 'Update', dt_receipt_text('updated', $receiptId, $d['from'], $partyName));
 
             return ['success' => true, 'message' => 'Receipt updated successfully.'];
         }
-        dt_log_receipt($pdo, 'Add', dt_receipt_text('added', $receiptId, $d['invoice'], $customerName));
+        dt_log_receipt($pdo, 'Add', dt_receipt_text('added', $receiptId, $d['from'], $partyName));
 
         return ['success' => true, 'message' => 'Receipt added successfully.'];
     });
 }
 
 /**
- * Delete a manual receipt (one transaction).
+ * Delete a manual receipt and its journal entry (one transaction).
  *
  * @param PDO $pdo Connection.
  *
  * @return array<string,mixed> Payload.
  *
- * @throws DtFail When not found or automatic.
+ * @throws DtFail When not found, read-only or the money was already spent.
  */
 function dt_act_delete(PDO $pdo): array
 {
@@ -893,20 +1144,23 @@ function dt_act_delete(PDO $pdo): array
         $r = dt_lock_receipt($pdo, $receiptId);
         dt_assert_manual($r);
 
-        $invoiceId    = $r['invoiceid'] !== null ? (int)$r['invoiceid'] : 0;
-        $customerName = dt_customer_name($pdo, (int)$r['customerid']) ?? '';
+        $type      = (string)($r['receivedfrom'] ?? 'Customer');
+        $partyId   = (int)($type === 'Supplier' ? $r['supplierid'] : ($type === 'Lender' ? $r['lenderid'] : $r['customerid']));
+        $partyName = '';
+        try {
+            $partyName = $partyId > 0 ? dt_party_name($pdo, $type, $partyId) : '';
+        } catch (DtFail $e) {
+            $partyName = '';
+        }
+        $account = (int)($r['accountid'] ?? 0);
+        dt_lock_accounts($pdo, [$account, (int)($r['creditaccountid'] ?? 0)]);
 
-        $inv = $invoiceId > 0 ? dt_lock_invoice($pdo, $invoiceId) : null;
-
+        dt_journal_delete($pdo, $receiptId);
         dt_q($pdo, 'DELETE FROM receipts WHERE receiptid = :id', ['id' => $receiptId]);
 
-        /* INVOICE PAID SYNC (start) */
-        if ($inv !== null) {
-            dt_sync_invoice($pdo, $invoiceId);
-        }
-        /* INVOICE PAID SYNC (end) */
+        dt_assert_balance_ok($pdo, $account, 'delete');
 
-        dt_log_receipt($pdo, 'Delete', dt_receipt_text('deleted', $receiptId, $invoiceId, $customerName));
+        dt_log_receipt($pdo, 'Delete', dt_receipt_text('deleted', $receiptId, $type, $partyName));
 
         return ['success' => true, 'message' => 'Receipt deleted successfully.'];
     });
@@ -923,7 +1177,7 @@ function dt_handle_post(): never
         dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
     }
 
-    $handlers = ['list' => 'dt_act_list', 'invoices' => 'dt_act_invoices', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete'];
+    $handlers = ['list' => 'dt_act_list', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete', 'balance' => 'dt_act_balance'];
     $action   = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
         dt_json(dt_fail('Unknown action.'), 400);
@@ -943,7 +1197,10 @@ function dt_handle_post(): never
     } catch (PDOException $e) {
         dt_log_error('[receipts ' . $action . '] ' . dt_describe_throwable($e));
         if ($action === 'save' && $e->getCode() === '23000') {
-            dt_json(dt_fail('The selected customer, invoice or account no longer exists.'));
+            dt_json(dt_fail('The selected party or account no longer exists.'));
+        }
+        if ($action === 'save' && $e->getCode() === '42S22') {
+            dt_json(dt_fail('The receipts table is missing the new columns. Reload the page and run the shown SQL.'));
         }
         dt_json(dt_fail('Server error. Please try again.'), 500);
     } catch (Throwable $e) {
@@ -953,42 +1210,134 @@ function dt_handle_post(): never
 }
 
 /* ================================================================
- * 5. PAGE DATA (customers and receiving accounts)
+ * 5. PAGE DATA (schema check, parties, accounts)
  * ============================================================== */
 
 /**
- * Customers for the select (Walk-in included), ordered by name.
+ * Whether the receipts table already has the columns of this page.
  *
  * @param PDO $pdo Connection.
  *
- * @return array<int,array<string,mixed>> Rows (customerid, name).
+ * @return bool True when ready.
  */
-function dt_load_customers(PDO $pdo): array
+function dt_schema_ready(PDO $pdo): bool
 {
-    return dt_q($pdo, 'SELECT customerid, name FROM customers ORDER BY name ASC')->fetchAll();
+    try {
+        dt_q($pdo, 'SELECT receivedfrom, supplierid, lenderid, creditaccountid FROM receipts LIMIT 0');
+
+        return true;
+    } catch (PDOException $e) {
+        if ($e->getCode() === '42S22') {
+            return false;
+        }
+        throw $e;
+    }
 }
 
 /**
- * Receiving accounts: active Assets sub-accounts, sorted naturally by code.
+ * Customers, suppliers and lenders for the party select (Walk-in and None excluded), ordered by name.
  *
  * @param PDO $pdo Connection.
  *
- * @return array<int,array<string,mixed>> Rows (accountid, code, accountname).
+ * @return array<string,list<array{id:int,name:string}>> Parties per type.
  */
-function dt_load_accounts(PDO $pdo): array
+function dt_load_parties(PDO $pdo): array
 {
-    $rows = dt_q(
-        $pdo,
-        "SELECT accountid, code, accountname FROM accounts
-          WHERE accounttype = 'Assets' AND parentaccountid IS NOT NULL AND status = 'ON'"
-    )->fetchAll();
+    $map = static function (array $rows): array {
+        $out = [];
+        foreach ($rows as $r) {
+            $out[] = ['id' => (int)$r['id'], 'name' => (string)$r['name']];
+        }
+
+        return $out;
+    };
+
+    return [
+        'Customer' => $map(dt_q($pdo, 'SELECT customerid AS id, name FROM customers WHERE LOWER(name) <> LOWER(:w) ORDER BY name ASC', ['w' => BF_WALKIN_NAME])->fetchAll()),
+        'Supplier' => $map(dt_q($pdo, 'SELECT supplierid AS id, name FROM suppliers WHERE LOWER(name) <> LOWER(:n) ORDER BY name ASC', ['n' => BF_NO_SUPPLIER_NAME])->fetchAll()),
+        'Lender'   => $map(dt_q($pdo, 'SELECT lenderid AS id, name FROM lenders ORDER BY name ASC')->fetchAll()),
+    ];
+}
+
+/**
+ * Active posting (leaf) accounts of the Chart of Accounts, sorted naturally by code.
+ * dropdownroles is optional: when the column does not exist it counts as empty.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return list<array<string,mixed>> Rows (accountid, code, accountname, accounttype, accountrole, dropdownroles).
+ */
+function dt_load_leaf_accounts(PDO $pdo): array
+{
+    $sql = "SELECT a.accountid, a.code, a.accountname, a.accounttype, a.accountrole, %s AS dropdownroles
+              FROM accounts a
+             WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability')
+               AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)";
+    try {
+        $rows = dt_q($pdo, sprintf($sql, 'a.dropdownroles'))->fetchAll();
+    } catch (PDOException $e) {
+        if ($e->getCode() !== '42S22') {
+            throw $e;
+        }
+        $rows = dt_q($pdo, sprintf($sql, 'NULL'))->fetchAll();
+    }
     usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
 
     return $rows;
 }
 
+/**
+ * Account choices for the modal.
+ *   accounts (Receipt To, debit): Assets posting accounts; only the ones ticked "paidfrom" when any is ticked,
+ *                                 otherwise every Assets posting account that is not inventory or receivable.
+ *   credits  (credit):  Customer = receivable accounts (Assets); Supplier = payable accounts (Liability);
+ *                       Lender = every Liability posting account (loan accounts).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{accounts:list<array{id:int,label:string}>,credits:array<string,list<array{id:int,label:string}>>} Choices.
+ */
+function dt_load_account_choices(PDO $pdo): array
+{
+    $tick = static fn (array $r, string $key): bool => in_array($key, array_map('trim', explode(',', strtolower((string)($r['dropdownroles'] ?? '')))), true);
+    $has  = static fn (array $r, string $word): bool => stripos((string)$r['accountname'], $word) !== false;
+    $item = static fn (array $r): array => ['id' => (int)$r['accountid'], 'label' => trim((string)$r['code'] . ' ' . (string)$r['accountname'])];
+
+    $rows     = dt_load_leaf_accounts($pdo);
+    $assets   = [];
+    $paidFrom = [];
+    $credits  = ['Customer' => [], 'Supplier' => [], 'Lender' => []];
+    foreach ($rows as $r) {
+        if ((string)$r['accounttype'] === 'Assets') {
+            $assets[] = $r;
+            if ($tick($r, 'paidfrom')) {
+                $paidFrom[] = $r;
+            }
+            if (strtolower(trim((string)($r['accountrole'] ?? ''))) === 'receivable' || $tick($r, 'receivable') || $has($r, 'receivable')) {
+                $credits['Customer'][] = $item($r);
+            }
+            continue;
+        }
+        $credits['Lender'][] = $item($r);
+        if (strtolower(trim((string)($r['accountrole'] ?? ''))) === 'payable' || $tick($r, 'payable') || $has($r, 'payable')) {
+            $credits['Supplier'][] = $item($r);
+        }
+    }
+
+    if ($paidFrom !== []) {
+        $debit = $paidFrom;
+    } else {
+        $debit = array_values(array_filter(
+            $assets,
+            static fn (array $r): bool => !$has($r, 'inventory') && !$has($r, 'receivable')
+        ));
+    }
+
+    return ['accounts' => array_map($item, $debit), 'credits' => $credits];
+}
+
 /* ================================================================
- * 6. HTML SHELL (same look as employees.php): CSS, head, topbar, sidebar, footer
+ * 6. HTML SHELL (same look as lenders.php): CSS, head, topbar, sidebar, footer
  * ============================================================== */
 
 /**
@@ -1174,11 +1523,18 @@ body.enlarged .brand-text { display: none; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
+.helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); }
+.journal-hint { border-left: 3px solid var(--brand-accent); background: var(--surface); padding: 8px 12px; font-size: 13px; color: var(--text); }
+.journal-hint strong { color: var(--brand-primary); }
+.setup-sql { background: var(--surface); border: 1px solid var(--line); padding: 12px; font-size: 13px; white-space: pre-wrap; word-break: break-word; margin: 10px 0 0; }
 
-/* ===== Badges and lock note (receipts) ===== */
+/* ===== Badges and lock note ===== */
 .badge { display: inline-block; padding: 2px 8px; font-size: 12px; font-weight: 600; line-height: 1.5; color: #ffffff; border-radius: 0; }
 .badge-auto { background: #6c757d; }
 .badge-manual { background: var(--brand-accent-dark); }
+.badge-customer { background: var(--info); }
+.badge-supplier { background: var(--warning); }
+.badge-lender { background: var(--brand-primary); }
 .lock-note { color: var(--muted); font-size: 13px; white-space: nowrap; }
 
 /* ===== Select2 ===== */
@@ -1360,21 +1716,21 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
-            $isAccounting = ($key === 'accounting'); ?>
+        <?php foreach ($p['nav'] as $item):
+            $isAccounting = ($item['key'] === 'accounting'); ?>
             <li>
-                <?php if ($subs): ?>
-                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($label) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($key) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span><?= dt_icon('caret') ?>
+                <?php if ($item['subs']): ?>
+                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($item['label']) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($item['key']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span><?= dt_icon('caret') ?>
                     </button>
-                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($key) ?>">
-                        <?php foreach ($subs as [$subLabel, $subPage]): ?>
-                            <a href="<?= dt_e($subPage) ?>"<?= ($isAccounting && $subPage === 'receipts.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($subLabel) ?></span></a>
+                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($item['key']) ?>">
+                        <?php foreach ($item['subs'] as $sub): ?>
+                            <a href="<?= dt_e($sub['page']) ?>"<?= ($isAccounting && $sub['page'] === 'receipts.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($sub['label']) ?></span></a>
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
+                    <a href="<?= dt_e($item['page']) ?>" title="<?= dt_e($item['label']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span>
                     </a>
                 <?php endif; ?>
             </li>
@@ -1436,9 +1792,10 @@ function dt_view_list(): void
                     <tr>
                       <th class="px60">#</th>
                       <th>Receipt</th>
-                      <th>Customer</th>
-                      <th>Invoice</th>
-                      <th>Account</th>
+                      <th>Received From</th>
+                      <th>Name</th>
+                      <th>Receipt To (Debit)</th>
+                      <th>Credit Account</th>
                       <th class="text-right">Amount</th>
                       <th>Date</th>
                       <th>Type</th>
@@ -1455,19 +1812,40 @@ function dt_view_list(): void
 }
 
 /**
- * Add / edit receipt modal.
- *
- * @param array<int,array<string,mixed>> $customers Customers.
- * @param array<int,array<string,mixed>> $accounts  Receiving accounts.
- * @param string                         $today     Today (Y-m-d).
+ * Setup card shown while the receipts table still has the old structure.
  *
  * @return void
  */
-function dt_modal_receipt(array $customers, array $accounts, string $today): void
+function dt_view_setup(): void
+{
+    ?>
+        <div class="row">
+          <div class="col-12 mb-4">
+            <div class="card">
+              <div class="card-body">
+                <h2 class="header-title mb-2">Database update needed</h2>
+                <p class="mb-0">Receipts now support customers, suppliers and lenders with double entry. Run this SQL once in phpMyAdmin (database <b>bushrafarmingandlivestock</b>), then refresh this page.</p>
+                <pre class="setup-sql"><?= dt_e(DT_SETUP_SQL) ?></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+<?php
+}
+
+/**
+ * Add / edit receipt modal.
+ *
+ * @param array<int,array{id:int,label:string}> $accounts Receipt To accounts.
+ * @param string                                $today    Today (Y-m-d).
+ *
+ * @return void
+ */
+function dt_modal_receipt(array $accounts, string $today): void
 {
     ?>
   <div class="modal fade" id="receiptModal" tabindex="-1" role="dialog" aria-labelledby="receiptModalTitle" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-dialog modal-lg modal-dialog-centered" role="document">
       <form class="modal-content" id="receiptForm" novalidate autocomplete="off">
         <div class="modal-header">
           <h5 class="modal-title" id="receiptModalTitle">Add Receipt</h5>
@@ -1475,38 +1853,50 @@ function dt_modal_receipt(array $customers, array $accounts, string $today): voi
         </div>
         <div class="modal-body">
           <input type="hidden" id="rId" value="0">
-          <div class="form-group">
-            <label for="rCustomer">Customer <span class="req">*</span></label>
-            <select class="form-control" id="rCustomer" required>
-              <option value="">Select customer</option>
-              <?php foreach ($customers as $c): ?>
-                <option value="<?= (int)$c['customerid'] ?>"><?= dt_e($c['name']) ?></option>
-              <?php endforeach; ?>
-            </select>
-            <div class="invalid-feedback" id="rCustomerFb">Customer is required.</div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="rFrom">Received From <span class="req">*</span></label>
+              <select class="form-control" id="rFrom" required>
+                <?php foreach (DT_PARTY_TYPES as $t): ?>
+                  <option value="<?= dt_e($t) ?>"><?= dt_e($t) ?></option>
+                <?php endforeach; ?>
+              </select>
+              <div class="invalid-feedback" id="rFromFb">Select who the money was received from.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="rParty"><span id="rPartyName">Customer</span> <span class="req">*</span></label>
+              <select class="form-control" id="rParty" required>
+                <option value="">Select customer</option>
+              </select>
+              <div class="invalid-feedback" id="rPartyFb">Customer is required.</div>
+              <div class="helper-line" id="rBalance" aria-live="polite"></div>
+            </div>
           </div>
-          <div class="form-group">
-            <label for="rInvoice">Invoice</label>
-            <select class="form-control" id="rInvoice">
-              <option value="">No invoice</option>
-            </select>
-            <div class="invalid-feedback" id="rInvoiceFb">The selected invoice does not belong to this customer.</div>
-          </div>
-          <div class="form-group">
-            <label for="rAccount">Account <span class="req">*</span></label>
-            <select class="form-control" id="rAccount" required>
-              <option value="">Select account</option>
-              <?php foreach ($accounts as $a): ?>
-                <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
-              <?php endforeach; ?>
-            </select>
-            <div class="invalid-feedback" id="rAccountFb">Account is required.</div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="rAccount">Receipt To Account (Debit) <span class="req">*</span></label>
+              <select class="form-control" id="rAccount" required>
+                <option value="">Select account</option>
+                <?php foreach ($accounts as $a): ?>
+                  <option value="<?= (int)$a['id'] ?>"><?= dt_e($a['label']) ?></option>
+                <?php endforeach; ?>
+              </select>
+              <div class="invalid-feedback" id="rAccountFb">Receipt To account is required.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="rCredit">Credit Account <span class="req">*</span></label>
+              <select class="form-control" id="rCredit" required>
+                <option value="">Select account</option>
+              </select>
+              <div class="helper-line" id="rCreditHelp"></div>
+              <div class="invalid-feedback" id="rCreditFb">Credit account is required.</div>
+            </div>
           </div>
           <div class="form-row">
             <div class="form-group col-md-6">
               <label for="rAmount">Amount <span class="req">*</span></label>
-              <input type="number" class="form-control" id="rAmount" step="0.01" min="0.01" required>
-              <div class="invalid-feedback" id="rAmountFb">Enter an amount greater than 0.</div>
+              <input type="number" class="form-control" id="rAmount" step="0.01" min="0.01" max="999999999.99" inputmode="decimal" required>
+              <div class="invalid-feedback" id="rAmountFb">Enter an amount greater than 0, with up to 2 decimals.</div>
             </div>
             <div class="form-group col-md-6">
               <label for="rDate">Date <span class="req">*</span></label>
@@ -1514,7 +1904,7 @@ function dt_modal_receipt(array $customers, array $accounts, string $today): voi
               <div class="invalid-feedback" id="rDateFb">Date is required.</div>
             </div>
           </div>
-          <div class="form-group mb-0">
+          <div class="form-group">
             <label for="rNote">Note</label>
             <input type="text" class="form-control" id="rNote" maxlength="<?= DT_MAX_NOTE ?>">
             <div class="invalid-feedback" id="rNoteFb">The note is too long.</div>
@@ -1561,7 +1951,8 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission). WRONG NOW: dt_require_login() and dt_require_permission(7, 2) below DO check.
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (Accounting > Receipts = menu 7, submenu 2) = 403 page (POST = JSON 403).
  * ============================================================== */
 
 dt_security_headers();
@@ -1586,17 +1977,22 @@ $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
 $userName   = trim((string)($_SESSION['name'] ?? ''));
 $userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
-$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $today      = date('Y-m-d');
 
-$customers = [];
-$accounts  = [];
+$ready   = false;
+$parties = [];
+$choices = ['accounts' => [], 'credits' => ['Customer' => [], 'Supplier' => [], 'Lender' => []]];
 try {
-    $customers = dt_load_customers(dt_pdo());
-    $accounts  = dt_load_accounts(dt_pdo());
+    $pdo   = dt_pdo();
+    $ready = dt_schema_ready($pdo);
+    if ($ready) {
+        $parties = dt_load_parties($pdo);
+        $choices = dt_load_account_choices($pdo);
+    }
 } catch (Throwable $e) {
     dt_log_error('[receipts view] ' . dt_describe_throwable($e));
     if (session_status() === PHP_SESSION_ACTIVE) {
@@ -1607,163 +2003,105 @@ try {
     echo 'Server error. Please try again.';
     exit;
 }
-if (session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
+ * Sidebar (same definition and permission ids as pages/dashboard.php).
+ * ALL pages live flat in pages/, so every link is just a file name.
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @var list<array<string,mixed>> $allNavigation
  */
-$bfMenu = [
-    ['dashboard', 'Dashboard', 'home', 1, 'dashboard.php', []],
-    ['livestock', 'Livestock', 'livestock', 3, 'livestock.php', []],
-    ['products', 'Products', 'products', 4, 'products.php', []],
-    ['people', 'People', 'people', 6, 'customers.php', [
-        ['Customers', 'customers.php', 1],
-        ['Suppliers', 'suppliers.php', 2],
-        ['Shareholders', 'shareholders.php', 3],
-        ['Employees', 'employees.php', 4],
-        ['Lenders', 'lenders.php', 5],
+$allNavigation = [
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
+        ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
+        ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
+        ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
+        ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
+        ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
     ]],
-    ['accounting', 'Accounting', 'accounting', 7, 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php', 1],
-        ['Receipts', 'receipts.php', 2],
-        ['Customer Deposit', 'customerdeposit.php', 9],
-        ['Payments', 'payments.php', 3],
-        ['Expenses', 'expenses.php', 4],
-        ['Account Transfer', 'accounttransfer.php', 5],
-        ["Owner's Equity", 'equity.php', 6],
-        ['Payrolls', 'payrolls.php', 7],
-        ['Assets', 'assets.php', 8],
-        ['General Journal', 'generaljournal.php', 10],
+    ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
+        ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
+        ['label' => 'Customer Deposit',  'page' => 'customerdeposit.php', 'submenu' => 9],
+        ['label' => 'Payments',          'page' => 'payments.php',        'submenu' => 3],
+        ['label' => 'Expenses',          'page' => 'expenses.php',        'submenu' => 4],
+        ['label' => 'Account Transfer',  'page' => 'accounttransfer.php', 'submenu' => 5],
+        ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
+        ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
+        ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
+        ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
     ]],
-    ['reports', 'Reports', 'reports', 8, 'salesreport.php', [
-        ['Sales Report', 'salesreport.php', 1],
-        ['Purchase Report', 'purchasesreport.php', 2],
-        ['Products Report', 'productsreport.php', 23],
-        ['Livestock', 'livestockreport.php', 3],
-        ['Customers', 'customersreport.php', 4],
-        ['Suppliers', 'suppliersreport.php', 5],
-        ['Employees', 'employeesreport.php', 6],
-        ['Shareholders', 'shareholdersreport.php', 7],
-        ['Users', 'usersreport.php', 8],
-        ['Chart of Accounts', 'chartofaccountsreport.php', 9],
-        ['Receipts', 'receiptsreport.php', 10],
-        ['Deposit Report', 'depositreport.php', 21],
-        ['Payments', 'paymentsreport.php', 11],
-        ['Cash Report', 'cashreport.php', 12],
-        ['Expenses', 'expensesreport.php', 13],
-        ['Account Transfer', 'accounttransferreport.php', 14],
-        ['Payrolls', 'payrollsreport.php', 15],
-        ['Assets', 'assetsreport.php', 16],
-        ['Trial Balance', 'trialbalance.php', 22],
-        ['Income Statement', 'incomestatement.php', 17],
-        ['Equity Statement', 'equitystatement.php', 18],
-        ['Balance Sheet', 'balancesheet.php', 19],
-        ['Cash Flow', 'cashflow.php', 20],
+    ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
+        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
+        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
+        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
     ]],
-    ['settings', 'Settings', 'settings', 9, 'settings.php', []],
+    ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
-dt_session_start(); // dt_has_permission() needs an active session
-$navigation = [];
-foreach ($bfMenu as [$bfKey, $bfLabel, $bfIcon, $bfMenuId, $bfPage, $bfSubs]) {
-    if ($bfSubs === []) {
-        if (dt_has_permission($bfMenuId, 1)) {
-            $navigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, []];
-        }
-        continue;
-    }
-    $bfAllowed = [];
-    foreach ($bfSubs as [$bfSubLabel, $bfSubPage, $bfSubId]) {
-        if (dt_has_permission($bfMenuId, $bfSubId)) {
-            $bfAllowed[] = [$bfSubLabel, $bfSubPage];
-        }
-    }
-    if ($bfAllowed !== []) {
-        $navigation[] = [$bfKey, $bfLabel, $bfIcon, $bfPage, $bfAllowed];
-    }
-}
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
+$navigation = dt_filter_navigation($allNavigation);
 
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = [];
-if (dt_has_permission(10, 1)) {
-    $userMenu[] = ['Users', 'users.php', 'users'];
-}
-if (dt_has_permission(10, 2)) {
-    $userMenu[] = ['Activities', 'activities.php', 'activities'];
-}
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
+];
+$userMenu = array_values(array_filter(
+    $allUserMenu,
+    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+));
+
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Receipts', 'heading' => 'Receipts',
-    'sub' => 'Record money received from customers.',
+    'sub' => 'Record money received from customers, suppliers and lenders.',
 ];
 
 /* ---------- Render ---------- */
 
 dt_render_open($page);
+if (!$ready) {
+    dt_view_setup();
+    dt_render_close();
+    echo "</body>\n</html>";
+    exit;
+}
 dt_view_list();
 dt_render_close();
-dt_modal_receipt($customers, $accounts, $today);
+dt_modal_receipt($choices['accounts'], $today);
 dt_modal_delete();
 
-$cfg       = ['csrf' => $csrf, 'self' => 'receipts.php', 'today' => $today, 'hasAccounts' => count($accounts) > 0];
+$cfg = [
+    'csrf' => $csrf, 'self' => 'receipts.php', 'today' => $today,
+    'hasAccounts' => count($choices['accounts']) > 0,
+    'parties' => $parties, 'credits' => $choices['credits'],
+];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
 
@@ -1885,6 +2223,8 @@ $n         = dt_n();
     var CSRF = CFG.csrf;
     var URL_SELF = CFG.self;
     var TODAY = CFG.today;
+    var PARTIES = CFG.parties;
+    var CREDITS = CFG.credits;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
@@ -1906,14 +2246,20 @@ $n         = dt_n();
       return Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    // A 401 means the session ended: go back to the login page.
+    function apiFail(xhr) {
+      if (xhr && xhr.status === 401) {
+        window.location.href = '../login.php';
+        return;
+      }
+      var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
+      toastr.error(msg);
+    }
+
     // POST helper: always sends CSRF, expects JSON
     function api(data) {
       data.csrf_token = CSRF;
-      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
-        .fail(function (xhr) {
-          var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
-          toastr.error(msg);
-        });
+      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' }).fail(apiFail);
     }
 </script>
 
@@ -1943,8 +2289,12 @@ $n         = dt_n();
       className: 'btn btn-secondary btn-sm',
       title: 'Receipts',
       filename: 'Receipts',
-      exportOptions: { columns: [1, 2, 3, 4, 5, 6] }
+      exportOptions: { columns: [1, 2, 3, 4, 5, 6, 7] }
     };
+
+    function fromBadge(t) {
+      return '<span class="badge badge-' + esc(String(t).toLowerCase()) + '">' + esc(t) + '</span>';
+    }
 
     /* ---------- DataTable (server-side) ---------- */
     var table = $('#receiptsTable').DataTable({
@@ -1956,29 +2306,34 @@ $n         = dt_n();
         type: 'POST',
         data: function (d) { d.action = 'list'; d.csrf_token = CSRF; },
         dataSrc: 'data',
-        error: function (xhr) { if (window.console) { console.warn('receipts list request failed (HTTP ' + (xhr && xhr.status) + ')'); } toastr.error('Could not load receipts.'); }
+        error: function (xhr) {
+          if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
+          if (window.console) { console.warn('receipts list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+          toastr.error('Could not load receipts.');
+        }
       },
       columns: [
         {
           data: null, orderable: false, searchable: false,
           render: function (d, type, row, meta) { return meta.row + meta.settings._iDisplayStart + 1; }
         },
-        { data: 'receiptid',    render: function (d) { return esc(d); } },
-        { data: 'customername', render: function (d) { return esc(d); } },
-        { data: 'invoiceid',    render: function (d) { return d ? '#' + esc(d) : '-'; } },
-        { data: 'accountname',  render: function (d) { return esc(d); } },
-        { data: 'amount',       className: 'text-right', render: function (d) { return esc(fmt(d)); } },
-        { data: 'receiptdate',  render: function (d) { return esc(d); } },
+        { data: 'receiptid',   render: function (d) { return esc(d); } },
+        { data: 'receivedfrom', render: function (d, type) { return type === 'display' ? fromBadge(d) : d; } },
+        { data: 'partyname',   render: function (d) { return esc(d); } },
+        { data: 'accountname', render: function (d) { return esc(d); } },
+        { data: 'creditname',  render: function (d, type) { return d ? esc(d) : (type === 'display' ? '-' : ''); } },
+        { data: 'amount',      className: 'text-right', render: function (d) { return esc(fmt(d)); } },
+        { data: 'receiptdate', render: function (d) { return esc(d); } },
         {
-          data: 'auto', orderable: false, searchable: false,
+          data: 'locked', orderable: false, searchable: false,
           render: function (d) {
-            return d ? '<span class="badge badge-auto">With invoice</span>' : '<span class="badge badge-manual">Manual</span>';
+            return d ? '<span class="badge badge-auto">With sale</span>' : '<span class="badge badge-manual">Manual</span>';
           }
         },
         {
           data: null, orderable: false, searchable: false, className: 'text-center',
           render: function (d, type, row) {
-            if (row.auto) {
+            if (row.locked) {
               return '<span class="lock-note"><i class="fas fa-lock" aria-hidden="true"></i> Change it in Sales</span>';
             }
             return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit receipt"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
@@ -1998,14 +2353,14 @@ $n         = dt_n();
         $.extend({}, exportBase, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel', action: exportAll('excelHtml5') }),
         $.extend({}, exportBase, {
           extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf"></i> PDF',
-          orientation: 'portrait', pageSize: 'A4',
+          orientation: 'landscape', pageSize: 'A4',
           action: exportAll('pdfHtml5'),
           customize: function (doc) {
             var tbl = null;
             $.each(doc.content, function (i, c) { if (c.table) { tbl = c.table; } });
             if (!tbl) { return; }
-            tbl.widths = [42, '*', 42, '*', 70, 62];
-            $.each(tbl.body, function (i, row) { if (row[4]) { row[4].alignment = 'right'; } });
+            tbl.widths = [42, 62, '*', '*', '*', 70, 62];
+            $.each(tbl.body, function (i, row) { if (row[5]) { row[5].alignment = 'right'; } });
           }
         }),
         $.extend({}, exportBase, { extend: 'print',      text: '<i class="fas fa-print"></i> Print',      action: exportAll('print') })
@@ -2016,13 +2371,14 @@ $n         = dt_n();
     function rowData(el) { return table.row($(el).closest('tr')).data(); }
 
     /* ---------- Select2 ---------- */
-    $('#rCustomer, #rInvoice, #rAccount').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#receiptModal') });
+    $('#rParty, #rAccount, #rCredit').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#receiptModal') });
 
     /* ---------- Fields: server field name => input selector (feedback element is selector + "Fb") ---------- */
     var FIELDS = {
-      customerid: '#rCustomer',
-      invoiceid: '#rInvoice',
+      receivedfrom: '#rFrom',
+      partyid: '#rParty',
       accountid: '#rAccount',
+      creditaccountid: '#rCredit',
       amount: '#rAmount',
       receiptdate: '#rDate',
       note: '#rNote'
@@ -2045,50 +2401,69 @@ $n         = dt_n();
     }
 
     function focusField(sel) {
-      if ($(sel).is('select')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
+      if ($(sel).is('select') && $(sel).data('select2')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
     }
 
-    $('#rCustomer, #rInvoice, #rAccount, #rAmount, #rDate, #rNote').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#rFrom, #rParty, #rAccount, #rCredit, #rAmount, #rDate, #rNote').on('input change', function () { $(this).removeClass('is-invalid'); });
 
-    /* ---------- Invoices of the chosen customer (late answers are ignored with a request counter) ---------- */
-    var invReq = 0;
-    var invBalance = {};
+    /* ---------- Party and credit account lists follow "Received From" ---------- */
+    function fromType() { return $('#rFrom').val() || 'Customer'; }
 
-    function resetInvoices() {
-      invReq++;
-      invBalance = {};
-      $('#rInvoice').html('<option value="">No invoice</option>').val('').trigger('change.select2');
-    }
-
-    function loadInvoices(customerId, selected, done) {
-      resetInvoices();
-      if (!customerId) { return; }
-      var req = ++invReq;
-      var $i  = $('#rInvoice');
-      api({ action: 'invoices', customerid: customerId, receiptid: $('#rId').val(), invoiceid: selected || 0 }).done(function (res) {
-        if (req !== invReq || !res.success) { return; }
-        $.each(res.data, function (k, r) {
-          invBalance[r.invoiceid] = r.balance;
-          $i.append($('<option>').val(r.invoiceid).text(r.label));
-        });
-        $i.val(selected ? String(selected) : '');
-        if ($i.val() === null) { $i.val(''); }
-        $i.trigger('change.select2');
-        if (done) { done(); }
-      });
-    }
-
-    $('#rCustomer').on('change', function () {
-      loadInvoices($(this).val(), 0);
-    });
-
-    // Choosing an invoice fills the amount with its balance when the amount is empty
-    $('#rInvoice').on('change', function () {
-      var id = $(this).val();
-      if (id && $.trim($('#rAmount').val()) === '' && invBalance[id] > 0) {
-        $('#rAmount').val(Number(invBalance[id]).toFixed(2));
+    // Add an option when the saved value is not in the list any more (inactive account, deleted-from-list party)
+    function ensureOption($sel, id, label) {
+      if (id && $sel.find('option[value="' + id + '"]').length === 0) {
+        $sel.append($('<option>').val(String(id)).text(label || ('#' + id)));
       }
+    }
+
+    function fillParty(type, selected, selectedName) {
+      var $p = $('#rParty');
+      $p.empty().append($('<option>').val('').text('Select ' + type.toLowerCase()));
+      $.each(PARTIES[type] || [], function (i, r) { $p.append($('<option>').val(String(r.id)).text(r.name)); });
+      ensureOption($p, selected, selectedName);
+      $p.val(selected ? String(selected) : '');
+      if ($p.val() === null) { $p.val(''); }
+      $p.trigger('change.select2');
+      $('#rPartyName').text(type);
+      $('#rPartyFb').text(type + ' is required.');
+      DEFAULT_FB.partyid = type + ' is required.';
+    }
+
+    function fillCredit(type, selected, selectedName) {
+      var $c = $('#rCredit'), list = CREDITS[type] || [];
+      $c.empty().append($('<option>').val('').text('Select account'));
+      $.each(list, function (i, r) { $c.append($('<option>').val(String(r.id)).text(r.label)); });
+      ensureOption($c, selected, selectedName);
+      if (selected) { $c.val(String(selected)); } else if (list.length) { $c.val(String(list[0].id)); } else { $c.val(''); }
+      if ($c.val() === null) { $c.val(''); }
+      $c.trigger('change.select2');
+      var help = { Customer: 'Accounts Receivable: the customer owes less after this receipt.',
+                   Supplier: 'Accounts Payable: money returned by the supplier.',
+                   Lender: 'Loan / liability account: money borrowed from the lender.' };
+      $('#rCreditHelp').text(list.length ? help[type] : 'No ' + (type === 'Customer' ? 'receivable' : (type === 'Supplier' ? 'payable' : 'liability')) + ' account found in the Chart of Accounts.');
+    }
+
+    function selText(sel) {
+      return $(sel).val() ? $.trim($(sel + ' option:selected').text()) : '';
+    }
+
+    function updateJournal() {
+      var d = selText('#rAccount'), c = selText('#rCredit'), $j = $('#rJournal');
+      if (!d && !c) { $j.prop('hidden', true).empty(); return; }
+      $j.empty().append(
+        document.createTextNode('Journal: '),
+        $('<strong>').text('Debit'), document.createTextNode(' ' + (d || '...') + '  \u2022  '),
+        $('<strong>').text('Credit'), document.createTextNode(' ' + (c || '...'))
+      ).prop('hidden', false);
+    }
+
+    $('#rFrom').on('change', function () {
+      var type = fromType();
+      fillParty(type, 0);
+      fillCredit(type, 0);
+      updateJournal();
     });
+    $('#rAccount, #rCredit').on('change', updateJournal);
 
     /* ---------- Add ---------- */
     $('#btnAdd').on('click', function () {
@@ -2100,9 +2475,11 @@ $n         = dt_n();
       clearInvalid();
       $('#rId').val(0);
       $('#rDate').val(TODAY);
-      $('#rCustomer').val('').trigger('change.select2');
+      $('#rFrom').val('Customer');
+      fillParty('Customer', 0);
+      fillCredit('Customer', 0);
       $('#rAccount').val('').trigger('change.select2');
-      resetInvoices();
+      updateJournal();
       $('#receiptModalTitle').text('Add Receipt');
       $('#receiptModal').modal('show');
     });
@@ -2110,22 +2487,22 @@ $n         = dt_n();
     /* ---------- Edit (manual receipts only) ---------- */
     $('#receiptsTable tbody').on('click', '.btn-edit', function () {
       var d = rowData(this);
-      if (!d || d.auto) { return; }
+      if (!d || d.locked) { return; }
 
       $('#receiptForm')[0].reset();
       clearInvalid();
       $('#rId').val(d.receiptid);
-      $('#rCustomer').val(String(d.customerid));
-      if ($('#rCustomer').val() === null) { $('#rCustomer').val(''); }
-      $('#rCustomer').trigger('change.select2');
+      $('#rFrom').val(d.receivedfrom);
+      fillParty(d.receivedfrom, d.partyid, d.partyname);
+      fillCredit(d.receivedfrom, d.creditaccountid, d.creditname);
+      ensureOption($('#rAccount'), d.accountid, d.accountname);
       $('#rAccount').val(d.accountid ? String(d.accountid) : '');
       if ($('#rAccount').val() === null) { $('#rAccount').val(''); }
       $('#rAccount').trigger('change.select2');
       $('#rAmount').val(Number(d.amount).toFixed(2));
       $('#rDate').val(d.receiptdate);
       $('#rNote').val(d.note || '');
-
-      loadInvoices(d.customerid, d.invoiceid || 0);
+      updateJournal();
 
       $('#receiptModalTitle').text('Edit Receipt');
       $('#receiptModal').modal('show');
@@ -2136,24 +2513,29 @@ $n         = dt_n();
       e.preventDefault();
       clearInvalid();
 
-      var customer = $('#rCustomer').val();
-      var account  = $('#rAccount').val();
-      var amount   = parseFloat($('#rAmount').val());
-      var date     = $('#rDate').val();
+      var from    = fromType();
+      var party   = $('#rParty').val();
+      var account = $('#rAccount').val();
+      var credit  = $('#rCredit').val();
+      var amount  = $.trim($('#rAmount').val());
+      var date    = $('#rDate').val();
 
-      if (!customer)                    { focusField(markInvalid('customerid')); return; }
-      if (!account)                     { focusField(markInvalid('accountid')); return; }
-      if (isNaN(amount) || amount <= 0) { focusField(markInvalid('amount')); return; }
-      if (!date)                        { focusField(markInvalid('receiptdate')); return; }
+      if (!party)   { focusField(markInvalid('partyid')); return; }
+      if (!account) { focusField(markInvalid('accountid')); return; }
+      if (!credit)  { focusField(markInvalid('creditaccountid')); return; }
+      if (account === credit) { focusField(markInvalid('creditaccountid', 'The credit account must be different from the Receipt To account.')); return; }
+      if (!/^\d{1,9}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) { focusField(markInvalid('amount')); return; }
+      if (!date) { focusField(markInvalid('receiptdate')); return; }
 
       var $btn = $('#btnSaveReceipt').prop('disabled', true);
       api({
         action: 'save',
         receiptid: $('#rId').val(),
-        customerid: customer,
-        invoiceid: $('#rInvoice').val() || 0,
+        receivedfrom: from,
+        partyid: party,
         accountid: account,
-        amount: $('#rAmount').val(),
+        creditaccountid: credit,
+        amount: amount,
         receiptdate: date,
         note: $.trim($('#rNote').val())
       }).done(function (res) {
@@ -2171,16 +2553,31 @@ $n         = dt_n();
     });
 
     /* ---------- Delete (manual receipts only) ---------- */
+    /* ---------- Balance of the selected person ---------- */
+    var balanceSeq = 0;
+    function showBalance() {
+      var seq = ++balanceSeq, type = fromType(), party = $('#rParty').val();
+      $('#rBalance').text('');
+      if (!party) { return; }
+      api({ action: 'balance', receivedfrom: type, partyid: party, receiptid: $('#rId').val() }).done(function (res) {
+        if (seq !== balanceSeq || !res.success) { return; }
+        var label = { Customer: 'Customer owes: ', Supplier: 'Supplier holds: ', Lender: 'Already received: ' };
+        $('#rBalance').text(label[type] + res.balance);
+      });
+    }
+    $('#rFrom, #rParty').on('change', showBalance);
+    $('#receiptModal').on('show.bs.modal', showBalance);
+
     var deleteId = 0;
 
     $('#receiptsTable tbody').on('click', '.btn-del', function () {
       var d = rowData(this);
-      if (!d || d.auto) { return; }
+      if (!d || d.locked) { return; }
       deleteId = d.receiptid;
       $('#delText').empty().append(
         document.createTextNode('Delete receipt '),
         $('<b>').text('#' + d.receiptid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.customername || '') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.partyname || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     });
@@ -2191,6 +2588,8 @@ $n         = dt_n();
         if (res.success) {
           toastr.success(res.message);
           table.ajax.reload(null, false);
+        } else if (res.blocked) {
+          toastr.warning(res.message);
         } else {
           toastr.error(res.message);
         }

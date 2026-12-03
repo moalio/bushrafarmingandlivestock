@@ -14,27 +14,30 @@ declare(strict_types=1);
  * One AJAX action (POST, JSON): report. The page is read-only: it performs no INSERT, UPDATE or DELETE
  * and writes no activity row.
  *
+ * CUSTOMER COLUMNS USED (customers table, same as pages/customers.php):
+ *   customerid, name, companycontact (shown as Telephone), address.
+ *   customertype, representativename and representativecontact are not shown in this report.
+ *
  * Balance of a customer (positive = the customer owes us), as of today:
  *   + invoices.totalamount            (invoicedate <= today)
- *   - receipts.amount                 (receiptdate <= today)
+ *   - receipts.amount                 (receiptdate <= today, receivedfrom = 'Customer')
  *   - salereturns.totalamount         (returndate <= today)   value of animals returned
  *   + salerefunds.amount              (refunddate <= today)   cash paid back to the customer
  *   - customerdepositusages.amount    (usagedate <= today)    deposit applied to invoices
  * Deposits (customerdeposits) and deposit refunds (customerdepositrefunds) are a separate liability and are
  * NOT part of the balance. Quotations never move money or stock and are not read.
  *
- * LOGIN REQUIRED: anonymous = login.php; needs Reports > Customers permission (8-4), also for the report action.
- * When login returns, call dt_require_permission for Reports > Customers (menu 8, submenu 3, key "8-3")
- * right after the "NO LOGIN" marker in the request flow below, for the page and for the report action.
+ * LOGIN REQUIRED: anonymous = redirect to login.php (a POST gets a JSON 401); a signed-in user needs the
+ * Reports > Customers permission (menu 8, submenu 4), for the page and for the report action.
  * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
 
-require_once __DIR__ . '/../db.php';
-
 if (!defined('DT_ALLOW_CDN')) {
     define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
 }
+
+require_once __DIR__ . '/../db.php';
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
@@ -42,6 +45,9 @@ if (!defined('DT_ALLOW_CDN')) {
 
 /** Maximum number of customer rows one report may return. */
 const DT_MAX_ROWS = 10000;
+
+const DT_PERM_MENU    = 8; // Reports
+const DT_PERM_SUBMENU = 4; // Customers
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -330,6 +336,39 @@ function dt_icon(string $name): string
 }
 
 /**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition (see $allNavigation below).
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
+}
+
+/**
  * Company block of the printed report (logo, name, address, phone), every value escaped.
  * The logo is printed only when a URL is given; the address and phone lines only when not empty.
  *
@@ -370,6 +409,9 @@ function dt_company_html(string $name, string $address, string $phone, string $l
  * One grouped query: one derived table per source, grouped by customerid, so no row is multiplied by a join
  * and there is no N+1. Dates are compared with named placeholders (each name used once per statement).
  *
+ * Telephone = customers.companycontact (the main contact of the customer; for a Corporate customer it is the
+ * company contact, the representative's own contact is not shown here).
+ *
  * Added Date = the earliest of MIN(invoicedate), MIN(receiptdate) and MIN(depositdate) of the customer
  * (customers has no date column). The sentinel 9999-12-31 stands for "no transaction" (sorted last, shown empty).
  *
@@ -383,7 +425,7 @@ function dt_act_report(PDO $pdo): array
 {
     $today = date('Y-m-d'); // everything is "as of today"
 
-    $sql = "SELECT c.customerid, c.name, c.primarycontact, c.address,
+    $sql = "SELECT c.customerid, c.name, c.companycontact, c.address,
                    COALESCE(i.total, 0)  AS inv,
                    COALESCE(r.total, 0)  AS rec,
                    COALESCE(sr.total, 0) AS ret,
@@ -399,7 +441,7 @@ function dt_act_report(PDO $pdo): array
                      GROUP BY customerid) i ON i.customerid = c.customerid
          LEFT JOIN (SELECT customerid, SUM(amount) AS total, MIN(receiptdate) AS firstdate
                       FROM receipts
-                     WHERE receiptdate <= :d2
+                     WHERE receiptdate <= :d2 AND receivedfrom = 'Customer' AND customerid IS NOT NULL
                      GROUP BY customerid) r ON r.customerid = c.customerid
          LEFT JOIN (SELECT customerid, SUM(totalamount) AS total
                       FROM salereturns
@@ -440,7 +482,7 @@ function dt_act_report(PDO $pdo): array
         $added   = substr((string)($r['sortdate'] ?? ''), 0, 10);
         $rows[]  = [
             'name'      => (string)($r['name'] ?? ''),
-            'telephone' => (string)($r['primarycontact'] ?? ''),
+            'telephone' => (string)($r['companycontact'] ?? ''),
             'address'   => (string)($r['address'] ?? ''),
             'addeddate' => $added === '9999-12-31' ? '' : $added,
             'balance'   => $balance,
@@ -459,6 +501,7 @@ function dt_act_report(PDO $pdo): array
 
 /**
  * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping.
+ * Login and permission are already checked by the request flow before this runs.
  *
  * @return never
  */
@@ -955,17 +998,18 @@ function dt_view_customer_report(): void
  * 6. REQUEST FLOW
  * ============================================================== */
 
-/* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
- * When login returns, call dt_require_permission for Reports > Customers
- * (menu 8, submenu 3, key "8-3") right here: it covers the page (GET) and
- * the report action (POST).
- * ============================================================== */
-
 dt_security_headers();
 
+/* ================================================================
+ * LOGIN REQUIRED: no anonymous access, no access without permission.
+ * dt_require_login()      -> anonymous = redirect to login.php (POST = JSON 401)
+ * dt_require_permission() -> no Reports > Customers permission (8-4) = 403 page
+ * Both run before anything is read from the database or printed, so they cover the page (GET)
+ * and the report action (POST).
+ * ============================================================== */
+
 dt_require_login();
-dt_require_permission(8, 4);
+dt_require_permission(DT_PERM_MENU, DT_PERM_SUBMENU);
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -978,7 +1022,7 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
     dt_json(dt_fail('Method not allowed.'), 405);
 }
 
-/* ---------- GET: collect everything the page needs, then release the session ---------- */
+/* ---------- GET: collect everything the page needs (session first), then release the session ---------- */
 
 $csrf        = dt_csrf_token();
 $csrfField   = dt_csrf_field();
@@ -989,49 +1033,15 @@ $agencyName  = 'Bushra Farming and Livestock';
 $logoutUrl   = '../index.php';
 $logoUrl     = dt_find_logo(DT_LOGO_FILE);
 $companyHtml = dt_company_html($agencyName, DT_COMPANY_ADDRESS, DT_COMPANY_PHONE, $logoUrl);
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/customers.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
+ * Sidebar: key, label, icon, menu id, page, submenu id (for items without submenus) and submenu links.
+ * Every link carries its permission ids (menu + submenu): the sidebar only shows what the user may open.
+ * ALL pages live flat in pages/, so every link is just a file name relative to this file.
+ * Identical to the sidebar of pages/customers.php and pages/dashboard.php (keep all in sync).
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @var list<array<string,mixed>> $allNavigation
  */
-if (!function_exists('dt_filter_navigation')) {
-    /**
-     * Keep only the sidebar entries the signed-in user may open (a group stays when one submenu link is allowed).
-     *
-     * @param list<array<string,mixed>> $menu Sidebar definition.
-     *
-     * @return list<array<string,mixed>> Allowed entries.
-     */
-    function dt_filter_navigation(array $menu): array
-    {
-        $allowed = [];
-        foreach ($menu as $item) {
-            if ($item['subs'] === []) {
-                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
-                    $allowed[] = $item;
-                }
-                continue;
-            }
-            $subs = array_values(array_filter(
-                $item['subs'],
-                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
-            ));
-            if ($subs !== []) {
-                $item['subs'] = $subs;
-                $allowed[]    = $item;
-            }
-        }
-
-        return $allowed;
-    }
-}
-
-/** Same menu and permission ids as pages/dashboard.php. */
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
@@ -1092,64 +1102,23 @@ $navigation = array_map(
     dt_filter_navigation($allNavigation)
 );
 
-/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
 ];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenuAll = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
-
-$userMenuIds = ['users.php' => 1, 'activities.php' => 2];
-$userMenu    = array_values(array_filter(
-    $userMenuAll,
-    static fn (array $m): bool => dt_has_permission(10, $userMenuIds[$m[1]] ?? 0)
+$userMenu = array_values(array_map(
+    static fn (array $m): array => [$m[0], $m[1], $m[2]],
+    array_filter(
+        $allUserMenu,
+        static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+    )
 ));
+
+// Everything that needs the session has been read: release the session lock before rendering.
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -1159,10 +1128,6 @@ $page = [
 ];
 
 /* ---------- Render ---------- */
-
-if (session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
 dt_render_open($page);
 dt_view_customer_report();
@@ -1304,11 +1269,21 @@ $n         = dt_n();
       return $('<div>').text(s == null ? '' : s).html();
     }
 
+    // Session expired (401): go back to the login page.
+    function authFailed(xhr) {
+      if (xhr && xhr.status === 401) {
+        window.location.href = 'login.php';
+        return true;
+      }
+      return false;
+    }
+
     // POST helper: always sends CSRF, expects JSON
     function api(data) {
       data.csrf_token = CSRF;
       return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
         .fail(function (xhr) {
+          if (authFailed(xhr)) { return; }
           var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
           toastr.error(msg);
         });

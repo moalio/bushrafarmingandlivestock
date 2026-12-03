@@ -7,9 +7,11 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Assets (sidebar > Accounting > Assets).
  *
- * Fixed assets and supplies of the farm (tractors, tools, feed stock...) and the adjustments that lower their value:
+ * Fixed assets and current assets of the farm (tractors, tools, feed stock...) and the adjustments that lower their value:
  *   Depreciation       -> Equipment assets
  *   Supply Adjustment  -> Supply assets
+ * Every asset has a TYPE (Equipment | Supply, decides which adjustment it can receive) and a CLASS
+ * (Current | Fixed, the accounting class used by the balance sheet). The two are independent.
  * Remaining value = assets.amount - SUM(assetadjustments.amount), never stored, never below 0, compared in integer cents.
  * This page NEVER touches the accounts table or any cash / bank balance. It writes ONLY to assets, assetadjustments and activitylogs.
  *
@@ -44,6 +46,9 @@ const DT_ADJ_TYPES = ['Depreciation' => 'Equipment', 'Supply Adjustment' => 'Sup
 
 /** Asset types. */
 const DT_ASSET_TYPES = ['Equipment', 'Supply'];
+
+/** Asset classes (accounting class). */
+const DT_ASSET_CLASSES = ['Current', 'Fixed'];
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -465,16 +470,17 @@ function dt_read_amount(mixed $raw): float
 /**
  * Read and validate the posted asset (used by save_asset, before the transaction).
  *
- * @return array{id:int,name:string,type:string,date:string,amount:float} Clean fields.
+ * @return array{id:int,name:string,type:string,class:string,date:string,amount:float} Clean fields.
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_asset_input(): array
 {
-    $id   = max(0, (int)($_POST['assetid'] ?? 0));
-    $name = trim((string)($_POST['name'] ?? ''));
-    $type = trim((string)($_POST['assettype'] ?? ''));
-    $date = trim((string)($_POST['assetdate'] ?? ''));
+    $id    = max(0, (int)($_POST['assetid'] ?? 0));
+    $name  = trim((string)($_POST['name'] ?? ''));
+    $type  = trim((string)($_POST['assettype'] ?? ''));
+    $class = trim((string)($_POST['assetclass'] ?? ''));
+    $date  = trim((string)($_POST['assetdate'] ?? ''));
 
     if ($name === '') {
         throw new DtFail('Asset name is required.', false, 'name');
@@ -485,12 +491,15 @@ function dt_read_asset_input(): array
     if (!in_array($type, DT_ASSET_TYPES, true)) {
         throw new DtFail('Select a valid type.', false, 'assettype');
     }
+    if (!in_array($class, DT_ASSET_CLASSES, true)) {
+        throw new DtFail('Select a valid class (Current or Fixed).', false, 'assetclass');
+    }
     if (!dt_valid_date($date)) {
         throw new DtFail('A valid date is required.', false, 'assetdate');
     }
     $amount = dt_read_amount($_POST['amount'] ?? '');
 
-    return ['id' => $id, 'name' => $name, 'type' => $type, 'date' => $date, 'amount' => $amount];
+    return ['id' => $id, 'name' => $name, 'type' => $type, 'class' => $class, 'date' => $date, 'amount' => $amount];
 }
 
 /**
@@ -534,13 +543,13 @@ function dt_read_adjustment_input(): array
  * @param PDO $pdo     Connection.
  * @param int $assetId Asset id.
  *
- * @return array<string,mixed>|null Row (assetid, name, assettype, amount, assetdate) or null when not found.
+ * @return array<string,mixed>|null Row (assetid, name, assettype, assetclass, amount, assetdate) or null when not found.
  */
 function dt_lock_asset(PDO $pdo, int $assetId): ?array
 {
     $row = dt_q(
         $pdo,
-        'SELECT assetid, name, assettype, amount, assetdate FROM assets WHERE assetid = :id FOR UPDATE',
+        'SELECT assetid, name, assettype, assetclass, amount, assetdate FROM assets WHERE assetid = :id FOR UPDATE',
         ['id' => $assetId]
     )->fetch();
 
@@ -663,8 +672,9 @@ function dt_list_assets(PDO $pdo, array $in): array
     // Remaining value as one SQL expression (no placeholders inside, so it can be repeated in the search and the order).
     $rem = 'GREATEST(a.amount - COALESCE((SELECT SUM(j.amount) FROM assetadjustments j WHERE j.assetid = a.assetid), 0), 0)';
 
+    // Column order of the table: 0 #, 1 id, 2 name, 3 type, 4 class, 5 date, 6 amount, 7 remaining, 8 action
     $orderMap = [
-        1 => 'a.assetid', 2 => 'a.name', 3 => 'a.assettype', 4 => 'a.assetdate', 5 => 'a.amount', 6 => 'remaining',
+        1 => 'a.assetid', 2 => 'a.name', 3 => 'a.assettype', 4 => 'a.assetclass', 5 => 'a.assetdate', 6 => 'a.amount', 7 => 'remaining',
     ];
     $orderSql = isset($orderMap[$in['col']]) ? $orderMap[$in['col']] . ' ' . $in['dir'] . ', a.assetid DESC' : 'a.assetid DESC';
 
@@ -678,17 +688,18 @@ function dt_list_assets(PDO $pdo, array $in): array
         $where   = " WHERE (CAST(a.assetid AS CHAR) LIKE :s1
                         OR a.name LIKE :s2
                         OR a.assettype LIKE :s3
+                        OR a.assetclass LIKE :s7
                         OR CAST(a.assetdate AS CHAR) LIKE :s4
                         OR CAST(ROUND(a.amount, 2) AS CHAR) LIKE :s5
                         OR CAST(ROUND({$rem}, 2) AS CHAR) LIKE :s6)";
-        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $likeNum];
+        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's7' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $likeNum];
     }
 
     $recordsFiltered = (int)dt_q($pdo, "SELECT COUNT(*) FROM assets a{$where}", $params)->fetchColumn();
 
     $rows = dt_q(
         $pdo,
-        "SELECT a.assetid, a.name, a.assettype, a.assetdate, a.amount, {$rem} AS remaining
+        "SELECT a.assetid, a.name, a.assettype, a.assetclass, a.assetdate, a.amount, {$rem} AS remaining
            FROM assets a{$where}
        ORDER BY {$orderSql}" . $in['limit'],
         $params
@@ -697,12 +708,13 @@ function dt_list_assets(PDO $pdo, array $in): array
     $data = [];
     foreach ($rows as $r) {
         $data[] = [
-            'assetid'   => (int)$r['assetid'],
-            'name'      => (string)($r['name'] ?? ''),
-            'assettype' => (string)($r['assettype'] ?? ''),
-            'assetdate' => (string)$r['assetdate'],
-            'amount'    => round((float)$r['amount'], 2),
-            'remaining' => round((float)$r['remaining'], 2),
+            'assetid'    => (int)$r['assetid'],
+            'name'       => (string)($r['name'] ?? ''),
+            'assettype'  => (string)($r['assettype'] ?? ''),
+            'assetclass' => (string)($r['assetclass'] ?? ''),
+            'assetdate'  => (string)$r['assetdate'],
+            'amount'     => round((float)$r['amount'], 2),
+            'remaining'  => round((float)$r['remaining'], 2),
         ];
     }
 
@@ -842,7 +854,7 @@ function dt_act_save_asset(PDO $pdo): array
     $d = dt_read_asset_input();
 
     return dt_transaction(static function (PDO $pdo) use ($d): array {
-        $text = $d['name'] . ' (' . $d['type'] . ') ' . dt_money($d['amount']);
+        $text = $d['name'] . ' (' . $d['class'] . ' ' . $d['type'] . ') ' . dt_money($d['amount']);
 
         if ($d['id'] > 0) {
             $old = dt_lock_asset($pdo, $d['id']);
@@ -871,8 +883,8 @@ function dt_act_save_asset(PDO $pdo): array
 
             dt_q(
                 $pdo,
-                'UPDATE assets SET name = :n, assettype = :t, amount = :m, assetdate = :dt WHERE assetid = :id',
-                ['n' => $d['name'], 't' => $d['type'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'id' => $d['id']]
+                'UPDATE assets SET name = :n, assettype = :t, assetclass = :c, amount = :m, assetdate = :dt WHERE assetid = :id',
+                ['n' => $d['name'], 't' => $d['type'], 'c' => $d['class'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'id' => $d['id']]
             );
             dt_log_asset($pdo, 'Update', 'Asset updated: ' . $text);
 
@@ -881,8 +893,8 @@ function dt_act_save_asset(PDO $pdo): array
 
         dt_q(
             $pdo,
-            'INSERT INTO assets (name, assettype, amount, assetdate) VALUES (:n, :t, :m, :dt)',
-            ['n' => $d['name'], 't' => $d['type'], 'm' => dt_f2($d['amount']), 'dt' => $d['date']]
+            'INSERT INTO assets (name, assettype, assetclass, amount, assetdate) VALUES (:n, :t, :c, :m, :dt)',
+            ['n' => $d['name'], 't' => $d['type'], 'c' => $d['class'], 'm' => dt_f2($d['amount']), 'dt' => $d['date']]
         );
         dt_log_asset($pdo, 'Add', 'Asset added: ' . $text);
 
@@ -921,7 +933,7 @@ function dt_act_delete_asset(PDO $pdo): array
         dt_log_asset(
             $pdo,
             'Delete',
-            'Asset deleted: ' . $asset['name'] . ' (' . $asset['assettype'] . ') ' . dt_money($asset['amount'])
+            'Asset deleted: ' . $asset['name'] . ' (' . $asset['assetclass'] . ' ' . $asset['assettype'] . ') ' . dt_money($asset['amount'])
         );
 
         return ['success' => true, 'message' => 'Asset deleted successfully.'];
@@ -1278,6 +1290,11 @@ textarea.form-control { height: auto; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 
+/* ===== Badges (asset class) ===== */
+.badge { display: inline-block; padding: 2px 8px; font-size: 12px; font-weight: 600; line-height: 1.5; color: #ffffff; border-radius: 0; }
+.badge-current { background: var(--brand-accent-dark); }
+.badge-fixed { background: var(--brand-primary); }
+
 /* ===== Modals ===== */
 .modal-content { border: 0; border-radius: 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
 .modal-header { background: var(--brand-primary); color: #ffffff; border-radius: 0; border-bottom: 0; padding: 10px 20px; }
@@ -1577,6 +1594,7 @@ function dt_view_list(): void
                           <th>Asset</th>
                           <th>Name</th>
                           <th>Type</th>
+                          <th>Class</th>
                           <th>Date</th>
                           <th class="text-right">Amount</th>
                           <th class="text-right">Remaining</th>
@@ -1624,14 +1642,25 @@ function dt_modal_asset(string $today): void
             <input type="text" class="form-control" id="aName" maxlength="<?= DT_MAX_NAME ?>" required aria-describedby="aNameFb">
             <div class="invalid-feedback" id="aNameFb">Asset name is required.</div>
           </div>
-          <div class="form-group">
-            <label for="aType">Type <span class="req">*</span></label>
-            <select class="form-control" id="aType" required aria-describedby="aTypeFb">
-              <option value="">Select type</option>
-              <option value="Equipment">Equipment</option>
-              <option value="Supply">Supply</option>
-            </select>
-            <div class="invalid-feedback" id="aTypeFb">Select a valid type.</div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="aClass">Class <span class="req">*</span></label>
+              <select class="form-control" id="aClass" required aria-describedby="aClassFb">
+                <option value="">Select class</option>
+                <option value="Current">Current Asset</option>
+                <option value="Fixed">Fixed Asset</option>
+              </select>
+              <div class="invalid-feedback" id="aClassFb">Select a valid class (Current or Fixed).</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="aType">Type <span class="req">*</span></label>
+              <select class="form-control" id="aType" required aria-describedby="aTypeFb">
+                <option value="">Select type</option>
+                <option value="Equipment">Equipment</option>
+                <option value="Supply">Supply</option>
+              </select>
+              <div class="invalid-feedback" id="aTypeFb">Select a valid type.</div>
+            </div>
           </div>
           <div class="form-group">
             <label for="aDate">Date <span class="req">*</span></label>
@@ -1901,53 +1930,6 @@ foreach (dt_filter_navigation($allNavigation) as $navItem) {
     $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
 }
 
-/* $navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-*/
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
 $userMenu = array_values(array_filter(
     [['Users', 'users.php', 'users', 10, 1], ['Activities', 'activities.php', 'activities', 10, 2]],
@@ -1967,7 +1949,7 @@ $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Assets', 'heading' => 'Assets',
-    'sub' => 'Track equipment and supplies, and record depreciation and supply adjustments.',
+    'sub' => 'Track current and fixed assets, and record depreciation and supply adjustments.',
 ];
 
 /* ---------- Render ---------- */
@@ -2175,10 +2157,11 @@ $n         = dt_n();
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
     /* ---------- Tabs and tables ---------- */
+    // Exported columns of the assets table: 1 id, 2 name, 3 type, 4 class, 5 date, 6 amount, 7 remaining
     var TABS = {
       assets: {
         sel: '#tblAssets', kind: 'assets', addText: 'New Asset', label: 'Assets', adj: false,
-        exportCols: [1, 2, 3, 4, 5, 6], widths: [40, '*', 60, 60, 70, 70], pdfRight: [4, 5],
+        exportCols: [1, 2, 3, 4, 5, 6, 7], widths: [40, '*', 60, 50, 60, 70, 70], pdfRight: [5, 6],
         search: 'Search asset...', empty: 'No assets found'
       },
       supply: {
@@ -2254,6 +2237,12 @@ $n         = dt_n();
              '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete ' + what + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
     }
 
+    // Class badge: the export (non display) value stays plain text
+    function classHtml(d, type) {
+      if (type !== 'display') { return d; }
+      return d === 'Fixed' ? '<span class="badge badge-fixed">Fixed</span>' : '<span class="badge badge-current">Current</span>';
+    }
+
     function makeTable(key) {
       var cfg = TABS[key];
       var act = { data: null, orderable: false, searchable: false, className: 'text-center', render: function () { return actionHtml(cfg.adj); } };
@@ -2263,12 +2252,13 @@ $n         = dt_n();
       if (!cfg.adj) {
         cols = [
           num,
-          { data: 'assetid',   render: function (d) { return esc(d); } },
-          { data: 'name',      render: function (d) { return esc(d); } },
-          { data: 'assettype', render: function (d) { return esc(d); } },
-          { data: 'assetdate', render: function (d) { return esc(d); } },
-          { data: 'amount',    className: 'text-right', render: function (d) { return esc(fmt(d)); } },
-          { data: 'remaining', className: 'text-right', render: function (d) { return esc(fmt(d)); } },
+          { data: 'assetid',    render: function (d) { return esc(d); } },
+          { data: 'name',       render: function (d) { return esc(d); } },
+          { data: 'assettype',  render: function (d) { return esc(d); } },
+          { data: 'assetclass', render: classHtml },
+          { data: 'assetdate',  render: function (d) { return esc(d); } },
+          { data: 'amount',     className: 'text-right', render: function (d) { return esc(fmt(d)); } },
+          { data: 'remaining',  className: 'text-right', render: function (d) { return esc(fmt(d)); } },
           act
         ];
       } else {
@@ -2345,10 +2335,17 @@ $n         = dt_n();
     }
 
     /* ---------- Asset add / edit ---------- */
-    var ASSET_FIELDS = { name: '#aName', assettype: '#aType', assetdate: '#aDate', amount: '#aAmount' };
+    var ASSET_FIELDS = { name: '#aName', assettype: '#aType', assetclass: '#aClass', assetdate: '#aDate', amount: '#aAmount' };
     var ASSET_FB = defaultFeedback(ASSET_FIELDS);
 
     $('#assetForm input, #assetForm select').on('input change', function () { $(this).removeClass('is-invalid'); });
+
+    // Suggest a class from the type while the class is still empty (Equipment = Fixed, Supply = Current); the user can change it
+    $('#aType').on('change', function () {
+      if ($('#aClass').val() !== '') { return; }
+      if ($(this).val() === 'Equipment') { $('#aClass').val('Fixed'); }
+      else if ($(this).val() === 'Supply') { $('#aClass').val('Current'); }
+    });
 
     function openAsset(d) {
       $('#assetForm')[0].reset();
@@ -2358,6 +2355,8 @@ $n         = dt_n();
         $('#aName').val(d.name);
         $('#aType').val(d.assettype);
         if ($('#aType').val() === null) { $('#aType').val(''); }
+        $('#aClass').val(d.assetclass);
+        if ($('#aClass').val() === null) { $('#aClass').val(''); }
         $('#aDate').val(d.assetdate);
         $('#aAmount').val(Number(d.amount).toFixed(2));
         $('#assetModalTitle').text('Edit Asset');
@@ -2377,10 +2376,12 @@ $n         = dt_n();
 
       var name   = $.trim($('#aName').val());
       var type   = $('#aType').val();
+      var klass  = $('#aClass').val();
       var date   = $('#aDate').val();
       var amount = parseFloat($('#aAmount').val());
 
       if (name === '')                  { focusField(markInvalid(ASSET_FIELDS, ASSET_FB, 'name')); return; }
+      if (!klass)                       { focusField(markInvalid(ASSET_FIELDS, ASSET_FB, 'assetclass')); return; }
       if (!type)                        { focusField(markInvalid(ASSET_FIELDS, ASSET_FB, 'assettype')); return; }
       if (!date)                        { focusField(markInvalid(ASSET_FIELDS, ASSET_FB, 'assetdate')); return; }
       if (isNaN(amount) || amount <= 0) { focusField(markInvalid(ASSET_FIELDS, ASSET_FB, 'amount')); return; }
@@ -2391,6 +2392,7 @@ $n         = dt_n();
         assetid: $('#aId').val(),
         name: name,
         assettype: type,
+        assetclass: klass,
         assetdate: date,
         amount: $('#aAmount').val()
       }).done(function (res) {

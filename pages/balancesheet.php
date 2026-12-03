@@ -494,7 +494,7 @@ function dt_act_report(PDO $pdo): array
         $pdo,
         'SELECT
            (SELECT COALESCE(SUM(currentstock * costeach), 0) FROM livestock) AS livestock,
-           (SELECT COALESCE(SUM(currentstock * unitcost), 0) FROM products) AS products'
+           (SELECT COALESCE(SUM(quantity * unitcost), 0) FROM products) AS products'
     )->fetch();
     $livestockInv = dt_cents($s['livestock']);
     $productInv   = dt_cents($s['products']);

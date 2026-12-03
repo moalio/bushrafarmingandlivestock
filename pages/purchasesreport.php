@@ -24,6 +24,9 @@ declare(strict_types=1);
  * Payments with purchaseid NULL (advance payments to a supplier) are NOT in this report.
  * There are no purchase return or refund tables, so the report has no Returned or Refunded columns.
  *
+ * UPDATE: the printed report and the exports now show the same 12 columns (Total Paid is on screen too).
+ * The report page shows the "None" supplier purchases under the name "None".
+ *
  * Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
@@ -857,7 +860,7 @@ function dt_report_css(): string
     return <<<'CSS'
 /* ===== Purchases report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 13px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 900px; }
+#dprint .rp-wrap { min-width: 980px; }
 #dprint .rp-head {
     display: flex; justify-content: space-between; align-items: flex-end; gap: 12px;
     border: 1px solid var(--line); padding: 8px 10px;
@@ -879,19 +882,20 @@ function dt_report_css(): string
 #dprint table.rp-table thead th { background: var(--surface); color: var(--heading); font-weight: 600; text-align: left; }
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.rp-total td { font-weight: 700; color: var(--heading); background: var(--surface); }
-/* 11 columns, widths sum to 100% */
+/* 12 columns, widths sum to 100% */
 #dprint table.rp-table th:nth-child(1) { width: 3%; }
-#dprint table.rp-table th:nth-child(2) { width: 9%; }
-#dprint table.rp-table th:nth-child(3) { width: 7%; }
-#dprint table.rp-table th:nth-child(4) { width: 11%; }
-#dprint table.rp-table th:nth-child(5) { width: 18%; }
+#dprint table.rp-table th:nth-child(2) { width: 8%; }
+#dprint table.rp-table th:nth-child(3) { width: 6%; }
+#dprint table.rp-table th:nth-child(4) { width: 10%; }
+#dprint table.rp-table th:nth-child(5) { width: 16%; }
 #dprint table.rp-table th:nth-child(6) { width: 5%; }
-#dprint table.rp-table th:nth-child(7) { width: 10%; }
-#dprint table.rp-table th:nth-child(8) { width: 10%; }
-#dprint table.rp-table th:nth-child(9) { width: 10%; }
-#dprint table.rp-table th:nth-child(10) { width: 10%; }
-#dprint table.rp-table th:nth-child(11) { width: 7%; }
-#dprint table.rp-table th:nth-child(n+6):nth-child(-n+10), #dprint table.rp-table td.rp-num { text-align: right; }
+#dprint table.rp-table th:nth-child(7) { width: 9%; }
+#dprint table.rp-table th:nth-child(8) { width: 9%; }
+#dprint table.rp-table th:nth-child(9) { width: 9%; }
+#dprint table.rp-table th:nth-child(10) { width: 9%; }
+#dprint table.rp-table th:nth-child(11) { width: 9%; }
+#dprint table.rp-table th:nth-child(12) { width: 7%; }
+#dprint table.rp-table th:nth-child(n+6):nth-child(-n+11), #dprint table.rp-table td.rp-num { text-align: right; }
 #dprint .rp-owe { color: var(--danger); font-weight: 600; }
 #dprint .rp-credit { color: var(--brand-accent-dark); font-weight: 600; }
 
@@ -1181,7 +1185,7 @@ $agencyName = BF_FARM_NAME;
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 
-/* Sidebar and user menu, same entries and permission ids as pages/livestock.php and pages/dashboard.php.
+/* Sidebar and user menu, same entries and permission ids as pages/livestock.php, pages/products.php and pages/dashboard.php.
  * Row: key, label, icon, menu id, page, submenu links (label, page, submenu id). */
 $bfMenu = [
     ['dashboard', 'Dashboard', 'home', 1, 'dashboard.php', []],
@@ -1283,11 +1287,6 @@ try {
     exit;
 }
 
-// Everything that needs the session has been read: release the session lock before rendering.
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
-
 $today    = date('Y-m-d');
 $firstDay = date('Y-m-01');
 
@@ -1300,6 +1299,7 @@ $page = [
 
 /* ---------- Render ---------- */
 
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
@@ -1529,9 +1529,8 @@ $n         = dt_n();
       });
     });
 
-    /* ---------- Report (printable block) ---------- */
-    var COLS = ['#', 'Date', 'Purchase', 'Reference', 'Supplier', 'Items', 'Total', 'Paid Now', 'Paid Later', 'Balance', 'Status'];
-    var EXPORT_COLS = ['#', 'Date', 'Purchase', 'Reference', 'Supplier', 'Items', 'Total', 'Paid Now', 'Paid Later', 'Total Paid', 'Balance', 'Status'];
+    /* ---------- Report (printable block): 12 columns, same as the exports ---------- */
+    var COLS = ['#', 'Date', 'Purchase', 'Reference', 'Supplier', 'Items', 'Total', 'Paid Now', 'Paid Later', 'Total Paid', 'Balance', 'Status'];
 
     function moneyCell(s) { return '<td class="rp-num">' + esc(moneyS(s)) + '</td>'; }
     function balanceCell(s) {
@@ -1571,7 +1570,7 @@ $n         = dt_n();
                '<td>' + esc(r.reference) + '</td>' +
                '<td>' + esc(r.supplier) + '</td>' +
                '<td class="rp-num">' + esc(r.items) + '</td>' +
-               moneyCell(r.total) + moneyCell(r.paidnow) + moneyCell(r.paidlater) +
+               moneyCell(r.total) + moneyCell(r.paidnow) + moneyCell(r.paidlater) + moneyCell(r.totalpaid) +
                balanceCell(r.balance) +
                '<td>' + esc(r.status) + '</td>' +
              '</tr>';
@@ -1580,7 +1579,7 @@ $n         = dt_n();
       h += '<tr class="rp-total">' +
              '<td colspan="5">Total</td>' +
              '<td></td>' +
-             moneyCell(t.total) + moneyCell(t.paidnow) + moneyCell(t.paidlater) +
+             moneyCell(t.total) + moneyCell(t.paidnow) + moneyCell(t.paidlater) + moneyCell(t.totalpaid) +
              balanceCell(t.balance) +
              '<td></td>' +
            '</tr>';
@@ -1595,7 +1594,7 @@ $n         = dt_n();
       $('#exportBar').empty();
 
       var t = '<table id="tblExport"><thead><tr>';
-      for (var c = 0; c < EXPORT_COLS.length; c++) { t += '<th>' + esc(EXPORT_COLS[c]) + '</th>'; }
+      for (var c = 0; c < COLS.length; c++) { t += '<th>' + esc(COLS[c]) + '</th>'; }
       t += '</tr></thead><tbody>';
       for (var i = 0; i < res.rows.length; i++) {
         var r = res.rows[i];

@@ -11,10 +11,24 @@ declare(strict_types=1);
  * One page, four AJAX actions (POST, JSON): list (server-side DataTable), balance, save, delete.
  * The transfer accounts are rendered by PHP on GET.
  *
+ * DOUBLE ENTRY (journalentries + journallines), posted in the same transaction as the transfer
+ * (sourcetype 'accounttransfer', sourceid = transferid):
+ *
+ *   Debit   To account    (Assets, cash / bank)   -> skipbalance = 1 (accounttransfers already counts it)
+ *   Credit  From account  (Assets, cash / bank)   -> skipbalance = 1 (accounttransfers already counts it)
+ *
+ * Both lines carry skipbalance = 1 because pages/chartofaccounts.php already adds every transfer to the To
+ * account and subtracts it from the From account through the accounttransfers table; skipbalance = 0 would
+ * count the movement twice. The lines still show in the Debit / Credit totals, the General Journal and the
+ * Trial Balance.
+ * Edit replaces the journal entry, Delete removes it. No schema change.
+ * Transfers saved before this version have no journal entry: editing one creates it, deleting one simply
+ * finds nothing to remove (see the optional backfill SQL in the notes of the answer).
+ *
  * Balance of an account = receipts + customer deposits + transfers in - payments - purchase paid amounts
  * - customer deposit refunds - sale refunds - expenses - transfers out (computed in one statement, in cents).
  *
- * This page writes ONLY to accounttransfers and activitylogs. It never writes to any other table.
+ * This page writes to accounttransfers, journalentries, journallines and activitylogs. Nothing else.
  *
  * LOGIN REQUIRED: an anonymous visitor is redirected to login.php (dt_require_login;
  * a POST gets a JSON 401), and a signed-in user needs the Account Transfer permission
@@ -40,6 +54,9 @@ const DT_MAX_PAGE   = 1000;
 
 const DT_PERM_MENU    = 7; // Accounting
 const DT_PERM_SUBMENU = 5; // Account Transfer
+
+/** journalentries.sourcetype (varchar(20)) of a transfer. */
+const DT_SOURCE = 'accounttransfer';
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -538,7 +555,7 @@ function dt_render_options(array $rows, string $idKey, Closure $label, ?Closure 
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, check, lock, balance, log)
+ * 3. SHARED BUSINESS RULES (read and validate, check, lock, balance, journal, log)
  * ============================================================== */
 
 /**
@@ -714,6 +731,76 @@ function dt_balance_cents(PDO $pdo, int $accountId, int $excludeTransferId): int
 }
 
 /**
+ * Remove the journal entry (and its lines) of a transfer. A missing journal table is logged and skipped.
+ * A transfer saved before double entry existed has no entry: nothing is deleted and that is fine.
+ *
+ * @param PDO $pdo        Connection.
+ * @param int $transferId Transfer id.
+ *
+ * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_journal_delete(PDO $pdo, int $transferId): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype = :t AND e.sourceid = :s',
+            ['t' => DT_SOURCE, 's' => $transferId]
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => DT_SOURCE, 's' => $transferId]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[transfers journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Post the balanced double entry of a transfer (inside the same transaction):
+ * Debit the To account, Credit the From account, same amount.
+ * Both lines get skipbalance = 1: the accounttransfers table already moves the money between the two accounts
+ * in the Chart of Accounts balance, so the journal lines must not be counted a second time.
+ *
+ * @param PDO    $pdo         Connection.
+ * @param int    $transferId  Transfer id.
+ * @param string $date        Entry date (Y-m-d).
+ * @param string $description Text.
+ * @param int    $debit       To account id (debited).
+ * @param int    $credit      From account id (credited).
+ * @param string $amount      Amount as a 2-decimal string.
+ *
+ * @return void
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_journal_post(PDO $pdo, int $transferId, string $date, string $description, int $debit, int $credit, string $amount): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => DT_SOURCE, 's' => $transferId, 'x' => mb_substr($description, 0, 255), 'a' => $amount]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => $amount, 'cr' => '0.00', 'sk' => 1]);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => $amount, 'sk' => 1]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[transfers journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
+}
+
+/**
  * Write a transfer activity row (call before commit) with the signed-in user id.
  *
  * @param PDO    $pdo      Connection.
@@ -852,8 +939,9 @@ function dt_act_balance(PDO $pdo): array
 }
 
 /**
- * Add (id = 0) or edit a transfer (one transaction).
+ * Add (id = 0) or edit a transfer with its double entry (one transaction).
  * Lock order: the transfer being edited, then the two accounts (lowest id first), then the balance is read.
+ * Edit: the old journal entry is deleted and a new one is posted.
  *
  * @param PDO $pdo Connection.
  *
@@ -900,17 +988,34 @@ function dt_act_save(PDO $pdo): array
                   WHERE transferid = :id',
                 $values + ['id' => $d['id']]
             );
+            $rowId = $d['id'];
+            dt_journal_delete($pdo, $rowId);
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO accounttransfers (fromaccountid, toaccountid, amount, transferdate, description)
+                 VALUES (:f, :t, :m, :dt, :d)',
+                $values
+            );
+            $rowId = (int)$pdo->lastInsertId();
+        }
+
+        // Double entry: Debit the To account, Credit the From account.
+        dt_journal_post(
+            $pdo,
+            $rowId,
+            $d['date'],
+            'Transfer #' . $rowId . ' from ' . $fromText . ' to ' . $toText,
+            $d['to'],
+            $d['from'],
+            dt_f2($d['amount'])
+        );
+
+        if ($d['id'] > 0) {
             dt_log_transfer($pdo, 'Update', 'updated', $d['amount'], $fromText, $toText);
 
             return ['success' => true, 'message' => 'Transfer updated successfully.'];
         }
-
-        dt_q(
-            $pdo,
-            'INSERT INTO accounttransfers (fromaccountid, toaccountid, amount, transferdate, description)
-             VALUES (:f, :t, :m, :dt, :d)',
-            $values
-        );
         dt_log_transfer($pdo, 'Add', 'added', $d['amount'], $fromText, $toText);
 
         return ['success' => true, 'message' => 'Transfer added successfully.'];
@@ -918,7 +1023,7 @@ function dt_act_save(PDO $pdo): array
 }
 
 /**
- * Delete a transfer (one transaction). Always allowed.
+ * Delete a transfer with its journal entry (one transaction). Always allowed.
  *
  * @param PDO $pdo Connection.
  *
@@ -935,6 +1040,7 @@ function dt_act_delete(PDO $pdo): array
         $fromText = dt_account_text($pdo, (int)$t['fromaccountid']);
         $toText   = dt_account_text($pdo, (int)$t['toaccountid']);
 
+        dt_journal_delete($pdo, $transferId);
         dt_q($pdo, 'DELETE FROM accounttransfers WHERE transferid = :id', ['id' => $transferId]);
         dt_log_transfer($pdo, 'Delete', 'deleted', $t['amount'], $fromText, $toText);
 
@@ -1457,8 +1563,8 @@ function dt_view_list(): void
                     <tr>
                       <th class="px60">#</th>
                       <th>Transfer</th>
-                      <th>From Account</th>
-                      <th>To Account</th>
+                      <th>From Account (Credit)</th>
+                      <th>To Account (Debit)</th>
                       <th>Description</th>
                       <th class="text-right">Amount</th>
                       <th>Date</th>
@@ -1499,7 +1605,7 @@ function dt_modal_transfer(array $accounts, string $today): void
           <div class="form-row">
             <div class="col-md-6">
               <div class="form-group">
-                <label for="tFrom">From Account <span class="req">*</span></label>
+                <label for="tFrom">From Account (Credit) <span class="req">*</span></label>
                 <select class="form-control" id="tFrom" required>
                   <option value="">Select account</option>
                   <?php dt_render_options($accounts, 'accountid', $label, $attrs); ?>
@@ -1512,7 +1618,7 @@ function dt_modal_transfer(array $accounts, string $today): void
                 <input type="number" class="form-control" id="tBalance" step="0.01" readonly tabindex="-1">
               </div>
               <div class="form-group">
-                <label for="tTo">To Account <span class="req">*</span></label>
+                <label for="tTo">To Account (Debit) <span class="req">*</span></label>
                 <select class="form-control" id="tTo" required>
                   <option value="">Select account</option>
                   <?php dt_render_options($accounts, 'accountid', $label, $attrs); ?>
@@ -1870,10 +1976,10 @@ $n         = dt_n();
       return Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
-    // Session expired (401) or permission removed (403): go back to the login page.
+    // Session expired (401): go back to the login page (it lives next to index.php, one folder up).
     function authFailed(xhr) {
       if (xhr && xhr.status === 401) {
-        window.location.href = 'login.php';
+        window.location.href = '../login.php';
         return true;
       }
       return false;
@@ -2166,7 +2272,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete transfer '),
         $('<b>').text('#' + d.transferid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.fromname || '') + ' to ' + (d.toname || '') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.fromname || '') + ' to ' + (d.toname || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     });

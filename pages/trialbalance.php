@@ -10,27 +10,32 @@ declare(strict_types=1);
  * One list of every account with its debit or credit balance as of a date.
  * One AJAX action (POST, JSON): report. Read only: this page never writes to the database.
  *
- * The ledger is built from the source tables (not from the journal, which can be empty), all in integer cents:
+ * The ledger is built from the source tables and the journal, all in integer cents:
  *   purchases + purchaseitems      Dr inventory (line account)          Cr paid-from account / Accounts Payable
- *   payments                       Dr Accounts Payable                  Cr paid-from account
+ *   payments (not the automatic    Dr debit account / Accounts Payable  Cr paid-from account
+ *     "Paid with purchase" row: the purchase already credits the paid part)
  *   invoices                       Dr Accounts Receivable               Cr Sales Revenue
  *   invoiceitems (cost snapshot)   Dr Cost of Goods Sold                Cr inventory
- *   receipts                       Dr received-in account               Cr Accounts Receivable
+ *   receipts                       Dr received-in account               Cr credit account / Accounts Receivable
  *   customerdepositusages          Dr Customer Deposits                 Cr Accounts Receivable
  *   salereturns (+ items)          Dr Sales Revenue + Dr inventory      Cr Accounts Receivable + Cr COGS
  *   salerefunds                    Dr Accounts Receivable               Cr paid-from account
  *   customerdeposits / refunds     Dr account / Dr Customer Deposits    Cr Customer Deposits / Cr account
  *   expenses, accounttransfers, equity, payrollbills, payrollpayments, opening stock (livestock, products)
- *   journalentries                 only entries whose source is NOT one of the sources above
- * The page balances by construction: every posting above has a debit and a credit of the same amount.
+ *   journalentries                 every entry whose source is NOT purchase, sale, salereturn or salerefund
  *
- * Accounts that the chart does not have yet (customer deposits, salaries, owner's capital and drawings) are
- * looked up by name and shown as "not in Chart of Accounts" when missing, so the report still balances.
+ * No double counting: a source row (deposit, payroll bill, opening stock, ...) that already has a journal entry
+ * (see DT_JOURNAL_SOURCES) is read from the journal only, because the journal holds the accounts the user chose.
+ * Source rows without a journal entry are rebuilt from their table.
+ * The page balances by construction: every posting has a debit and a credit of the same amount.
+ *
+ * Accounts are found by account role first, then by name and type (the chart may have no roles set).
+ * Accounts that the chart does not have (customer deposits, salaries, owner's capital and drawings, opening balance)
+ * are shown as "not in Chart of Accounts" when missing, so the report still balances.
+ * A source whose table or column is missing is skipped and reported in the warnings box (logged in the error log).
  *
  * LOGIN REQUIRED: anonymous = login.php; needs Reports > Trial Balance permission (8-22), also for the report action.
- * (The two comment lines below, "When login returns...", are old history: the check now runs in the request flow.)
- * When login returns, call the auth helpers of ../db.php right after the "NO LOGIN" marker
- * in the request flow below. Single tenant: no agency id in any query.
+ * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
 
@@ -47,11 +52,34 @@ if (!defined('DT_ALLOW_CDN')) {
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
 
-/** Code of the Products inventory account (used when a product line has no account of its own). */
+/** Code of the Products inventory account (used when no role or name match exists). */
 const DT_PRODUCTS_CODE = '1300';
 
-/** Journal sources already rebuilt from the source tables: their journal lines are NOT read (no double counting). */
+/** Journal sources always rebuilt from the source tables: their journal lines are NOT read (no double counting). */
 const DT_JOURNAL_DERIVED = ['purchase', 'sale', 'salereturn', 'salerefund'];
+
+/**
+ * Journal source types per source table. A row of the table that has a journal entry with one of these source types
+ * (journalentries.sourceid = row id) is NOT rebuilt: the journal entry is used instead.
+ * If another page posts with a different source type, add it here.
+ */
+const DT_JOURNAL_SOURCES = [
+    'payrollbills'           => ['payrollbill', 'payroll'],
+    'payrollpayments'        => ['payrollpayment', 'payrollpay', 'salarypayment'],
+    'customerdeposits'       => ['customerdeposit', 'deposit'],
+    'customerdepositrefunds' => ['customerdepositrefund', 'depositrefund'],
+    'customerdepositusages'  => ['customerdepositusage', 'depositusage'],
+    'receipts'               => ['receipt'],
+    'payments'               => ['payment'],
+    'expenses'               => ['expense'],
+    'accounttransfers'       => ['accounttransfer', 'transfer'],
+    'equity'                 => ['equity', 'capital', 'drawing'],
+    'livestock'              => ['livestockopening'],
+    'products'               => ['productopening', 'productsopening'],
+];
+
+/** Note of the automatic payment row written with a purchase (the purchase already credits the paid part). */
+const DT_PAYMENT_AUTO_NOTE = 'Paid with purchase';
 
 /** Account id used for postings that have no account at all. */
 const DT_UNASSIGNED = -9;
@@ -63,6 +91,7 @@ const DT_VIRTUAL = [
     -3 => ['Salaries Payable', 'Liability'],
     -4 => ["Owner's Capital", 'Equity'],
     -5 => ["Owner's Drawings", 'Equity'],
+    -6 => ['Opening Balance Equity', 'Equity'],
     -9 => ['Unassigned (no account on record)', 'Other'],
 ];
 
@@ -386,17 +415,68 @@ function dt_icon(string $name): string
  * ============================================================== */
 
 /**
- * Run a report query: every "?" is bound to the as-of date.
+ * Collect a warning for the report (missing tables or columns). Pass null to read the list.
  *
- * @param PDO    $pdo  Connection.
- * @param string $sql  SQL with positional placeholders only.
- * @param string $asOf Date Y-m-d.
+ * @param string|null $add Warning to add, or null.
+ *
+ * @return list<string> Warnings collected so far.
+ */
+function dt_note(?string $add = null): array
+{
+    static $notes = [];
+    if ($add !== null) {
+        $notes[$add] = true;
+    }
+
+    return array_keys($notes);
+}
+
+/**
+ * Run a report query: every "?" is bound to the as-of date.
+ * A missing table or column (SQLSTATE 42S02 / 42S22) skips this source with a warning; other errors are rethrown.
+ *
+ * @param PDO    $pdo   Connection.
+ * @param string $sql   SQL with positional placeholders only.
+ * @param string $asOf  Date Y-m-d.
+ * @param string $label Source name for the warning.
  *
  * @return list<array<string,mixed>> Rows.
+ *
+ * @throws PDOException On a database error other than a missing table or column.
  */
-function dt_rows(PDO $pdo, string $sql, string $asOf): array
+function dt_rows(PDO $pdo, string $sql, string $asOf, string $label = 'A source'): array
 {
-    return dt_q($pdo, $sql, array_fill(0, substr_count($sql, '?'), $asOf))->fetchAll();
+    try {
+        return dt_q($pdo, $sql, array_fill(0, substr_count($sql, '?'), $asOf))->fetchAll();
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[trialbalance] skipped ' . $label . ': ' . dt_describe_throwable($e));
+            dt_note($label . ' was skipped: a table or column it needs is missing (see the error log). The totals may be out of balance.');
+
+            return [];
+        }
+        throw $e;
+    }
+}
+
+/**
+ * SQL condition: the row has NO journal entry of its source types (see DT_JOURNAL_SOURCES), so it is rebuilt here.
+ *
+ * @param PDO    $pdo    Connection (used only to quote fixed strings).
+ * @param string $source Key of DT_JOURNAL_SOURCES.
+ * @param string $idExpr SQL expression of the row id (fixed text, never user input).
+ *
+ * @return string SQL condition.
+ */
+function dt_no_journal(PDO $pdo, string $source, string $idExpr): string
+{
+    $types = DT_JOURNAL_SOURCES[$source] ?? [];
+    if ($types === []) {
+        return '1 = 1';
+    }
+    $in = implode(', ', array_map(static fn (string $t): string => $pdo->quote($t), $types));
+
+    return "NOT EXISTS (SELECT 1 FROM journalentries je WHERE je.sourceid = {$idExpr} AND je.sourcetype IN ({$in}))";
 }
 
 /**
@@ -482,7 +562,7 @@ function dt_load_chart(PDO $pdo): array
             'code'   => (string)$r['code'],
             'name'   => (string)$r['accountname'],
             'type'   => (string)$r['accounttype'],
-            'role'   => $r['accountrole'] === null ? null : (string)$r['accountrole'],
+            'role'   => $r['accountrole'] === null || $r['accountrole'] === '' ? null : (string)$r['accountrole'],
         ];
     }
 
@@ -490,8 +570,8 @@ function dt_load_chart(PDO $pdo): array
 }
 
 /**
- * Decide which account each kind of posting goes to: by account role, by the products code,
- * or by name (type and words); an account that does not exist becomes a negative virtual id.
+ * Decide which account each kind of posting goes to: by account role first, then by name and type,
+ * then by the products code; an account that does not exist becomes a negative virtual id.
  *
  * @param array<int,array{parent:?int,code:string,name:string,type:string,role:?string}> $chart Chart of accounts.
  *
@@ -515,6 +595,7 @@ function dt_resolve_accounts(array $chart): array
     $ids = array_keys($chart);
     usort($ids, static fn (int $x, int $y): int => strnatcmp($chart[$x]['code'], $chart[$y]['code']) ?: $x <=> $y);
 
+    /* First account of a type whose name contains one of the words (posting accounts before groups); 0 when none. */
     $find = static function (string $type, array $words) use ($chart, $ids, $hasKids): int {
         $first = 0;
         foreach ($ids as $id) {
@@ -536,16 +617,28 @@ function dt_resolve_accounts(array $chart): array
         return $first;
     };
 
-    $inventory = $role['inventory'] ?? DT_UNASSIGNED;
+    /* First non-zero id of the list; DT_UNASSIGNED when every one is 0. */
+    $first = static function (int ...$candidates): int {
+        foreach ($candidates as $c) {
+            if ($c !== 0) {
+                return $c;
+            }
+        }
+
+        return DT_UNASSIGNED;
+    };
+    $r = static fn (string $k): int => $role[$k] ?? 0;
+
+    $inventory = $first($r('livestockinventory'), $r('inventory'), $find('Assets', ['livestock']), $find('Assets', ['inventory']));
 
     return [
-        'receivable'  => $role['receivable'] ?? DT_UNASSIGNED,
-        'payable'     => $role['payable'] ?? DT_UNASSIGNED,
-        'revenue'     => $role['sales_revenue'] ?? DT_UNASSIGNED,
-        'cogs'        => $role['cogs'] ?? DT_UNASSIGNED,
+        'receivable'  => $first($r('receivable'), $find('Assets', ['receivable'])),
+        'payable'     => $first($r('payable'), $find('Liability', ['payable'])),
+        'revenue'     => $first($r('sales_revenue'), $find('Revenue', ['sales', 'revenue']), $find('Revenue', [''])),
+        'cogs'        => $first($r('cogs'), $find('Expense', ['cost of goods', 'cogs', 'cost of sales'])),
         'inventory'   => $inventory,
-        'openequity'  => $role['opening_equity'] ?? DT_UNASSIGNED,
-        'products'    => $byCode[DT_PRODUCTS_CODE] ?? $inventory,
+        'openequity'  => $first($r('opening_equity'), $r('opening_revenue'), $find('Equity', ['opening']), $find('Revenue', ['opening']), -6),
+        'products'    => $first($r('productinventory'), $byCode[DT_PRODUCTS_CODE] ?? 0, $find('Assets', ['product']), $inventory),
         'deposits'    => $find('Liability', ['deposit']) ?: -1,
         'salaryexp'   => $find('Expense', ['salar', 'payroll', 'wage']) ?: -2,
         'salarypay'   => $find('Liability', ['salar', 'payroll', 'wage']) ?: -3,
@@ -568,13 +661,14 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
     $L = [];
     $U = DT_UNASSIGNED;
 
-    /* ----- Purchases: inventory debited by each line ----- */
+    /* ----- Purchases: inventory debited by each line (column totalcost) ----- */
     foreach (dt_rows(
         $pdo,
-        'SELECT COALESCE(pi.debitaccountid, 0) AS acc, pi.itemtype AS itype, CAST(ROUND(SUM(pi.purchasecost) * 100) AS SIGNED) AS cents
+        'SELECT COALESCE(pi.debitaccountid, 0) AS acc, pi.itemtype AS itype, CAST(ROUND(SUM(pi.totalcost) * 100) AS SIGNED) AS cents
            FROM purchaseitems pi JOIN purchases p ON p.purchaseid = pi.purchaseid
           WHERE p.purchasedate <= ? GROUP BY COALESCE(pi.debitaccountid, 0), pi.itemtype',
-        $asOf
+        $asOf,
+        'Purchase lines'
     ) as $r) {
         dt_dr($L, dt_pick($r['acc'], $r['itype'] === 'Product' ? $A['products'] : $A['inventory']), (int)$r['cents']);
     }
@@ -586,25 +680,31 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
                 CAST(ROUND(SUM(p.paidamount) * 100) AS SIGNED) AS paid,
                 CAST(ROUND(SUM(COALESCE(l.total, 0)) * 100) AS SIGNED) AS total
            FROM purchases p
-      LEFT JOIN (SELECT purchaseid, SUM(purchasecost) AS total FROM purchaseitems GROUP BY purchaseid) l ON l.purchaseid = p.purchaseid
+      LEFT JOIN (SELECT purchaseid, SUM(totalcost) AS total FROM purchaseitems GROUP BY purchaseid) l ON l.purchaseid = p.purchaseid
           WHERE p.purchasedate <= ?
        GROUP BY COALESCE(p.paidfromaccountid, 0), COALESCE(p.payableaccountid, 0)',
-        $asOf
+        $asOf,
+        'Purchases'
     ) as $r) {
         $paid = (int)$r['paid'];
         dt_cr($L, dt_pick($r['paidacc'], $U), $paid);
         dt_cr($L, dt_pick($r['payacc'], $A['payable']), (int)$r['total'] - $paid);
     }
 
-    /* ----- Supplier payments ----- */
+    /* ----- Payments (the automatic "Paid with purchase" row is already in the purchase) ----- */
+    $autoNote = $pdo->quote(DT_PAYMENT_AUTO_NOTE);
     foreach (dt_rows(
         $pdo,
-        'SELECT p.accountid AS acc, COALESCE(pu.payableaccountid, 0) AS payacc, CAST(ROUND(SUM(p.amount) * 100) AS SIGNED) AS cents
+        'SELECT p.accountid AS acc, COALESCE(p.debitaccountid, 0) AS debacc, COALESCE(pu.payableaccountid, 0) AS payacc,
+                CAST(ROUND(SUM(p.amount) * 100) AS SIGNED) AS cents
            FROM payments p LEFT JOIN purchases pu ON pu.purchaseid = p.purchaseid
-          WHERE p.paymentdate <= ? GROUP BY p.accountid, COALESCE(pu.payableaccountid, 0)',
-        $asOf
+          WHERE p.paymentdate <= ? AND (p.note IS NULL OR p.note <> ' . $autoNote . ')
+            AND ' . dt_no_journal($pdo, 'payments', 'p.paymentid') . '
+       GROUP BY p.accountid, COALESCE(p.debitaccountid, 0), COALESCE(pu.payableaccountid, 0)',
+        $asOf,
+        'Payments'
     ) as $r) {
-        dt_dr($L, dt_pick($r['payacc'], $A['payable']), (int)$r['cents']);
+        dt_dr($L, dt_pick($r['debacc'], dt_pick($r['payacc'], $A['payable'])), (int)$r['cents']);
         dt_cr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
     }
 
@@ -614,7 +714,8 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
         'SELECT COALESCE(revenueaccountid, 0) AS revacc, COALESCE(receivableaccountid, 0) AS recacc,
                 CAST(ROUND(SUM(totalamount) * 100) AS SIGNED) AS cents
            FROM invoices WHERE invoicedate <= ? GROUP BY COALESCE(revenueaccountid, 0), COALESCE(receivableaccountid, 0)',
-        $asOf
+        $asOf,
+        'Invoices'
     ) as $r) {
         dt_dr($L, dt_pick($r['recacc'], $A['receivable']), (int)$r['cents']);
         dt_cr($L, dt_pick($r['revacc'], $A['revenue']), (int)$r['cents']);
@@ -628,22 +729,26 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
            FROM invoiceitems ii JOIN invoices i ON i.invoiceid = ii.invoiceid
           WHERE i.invoicedate <= ?
        GROUP BY COALESCE(ii.inventoryaccountid, 0), ii.itemtype, COALESCE(i.cogsaccountid, 0)',
-        $asOf
+        $asOf,
+        'Invoice lines (cost)'
     ) as $r) {
         dt_dr($L, dt_pick($r['cogsacc'], $A['cogs']), (int)$r['cents']);
         dt_cr($L, dt_pick($r['invacc'], $r['itype'] === 'Product' ? $A['products'] : $A['inventory']), (int)$r['cents']);
     }
 
-    /* ----- Receipts: money in, receivable down ----- */
+    /* ----- Receipts: money in, credit account (or receivable) down ----- */
     foreach (dt_rows(
         $pdo,
-        'SELECT r.accountid AS acc, COALESCE(i.receivableaccountid, 0) AS recacc, CAST(ROUND(SUM(r.amount) * 100) AS SIGNED) AS cents
+        'SELECT r.accountid AS acc, COALESCE(r.creditaccountid, 0) AS credacc, COALESCE(i.receivableaccountid, 0) AS recacc,
+                CAST(ROUND(SUM(r.amount) * 100) AS SIGNED) AS cents
            FROM receipts r LEFT JOIN invoices i ON i.invoiceid = r.invoiceid
-          WHERE r.receiptdate <= ? GROUP BY r.accountid, COALESCE(i.receivableaccountid, 0)',
-        $asOf
+          WHERE r.receiptdate <= ? AND ' . dt_no_journal($pdo, 'receipts', 'r.receiptid') . '
+       GROUP BY r.accountid, COALESCE(r.creditaccountid, 0), COALESCE(i.receivableaccountid, 0)',
+        $asOf,
+        'Receipts'
     ) as $r) {
         dt_dr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
-        dt_cr($L, dt_pick($r['recacc'], $A['receivable']), (int)$r['cents']);
+        dt_cr($L, dt_pick($r['credacc'], dt_pick($r['recacc'], $A['receivable'])), (int)$r['cents']);
     }
 
     /* ----- Customer deposit used on an invoice: deposits liability down, receivable down ----- */
@@ -651,8 +756,10 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
         $pdo,
         'SELECT COALESCE(i.receivableaccountid, 0) AS recacc, CAST(ROUND(SUM(u.amount) * 100) AS SIGNED) AS cents
            FROM customerdepositusages u JOIN invoices i ON i.invoiceid = u.invoiceid
-          WHERE u.usagedate <= ? GROUP BY COALESCE(i.receivableaccountid, 0)',
-        $asOf
+          WHERE u.usagedate <= ? AND ' . dt_no_journal($pdo, 'customerdepositusages', 'u.usageid') . '
+       GROUP BY COALESCE(i.receivableaccountid, 0)',
+        $asOf,
+        'Deposit usages'
     ) as $r) {
         dt_dr($L, $A['deposits'], (int)$r['cents']);
         dt_cr($L, dt_pick($r['recacc'], $A['receivable']), (int)$r['cents']);
@@ -665,7 +772,8 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
                 CAST(ROUND(SUM(ri.linetotal) * 100) AS SIGNED) AS cents
            FROM salereturnitems ri JOIN salereturns r ON r.returnid = ri.returnid JOIN invoices i ON i.invoiceid = r.invoiceid
           WHERE r.returndate <= ? GROUP BY COALESCE(i.revenueaccountid, 0), COALESCE(i.receivableaccountid, 0)',
-        $asOf
+        $asOf,
+        'Sale returns'
     ) as $r) {
         dt_dr($L, dt_pick($r['revacc'], $A['revenue']), (int)$r['cents']);
         dt_cr($L, dt_pick($r['recacc'], $A['receivable']), (int)$r['cents']);
@@ -680,7 +788,8 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
            JOIN invoices i ON i.invoiceid = r.invoiceid
           WHERE r.returndate <= ?
        GROUP BY COALESCE(ii.inventoryaccountid, 0), ii.itemtype, COALESCE(i.cogsaccountid, 0)',
-        $asOf
+        $asOf,
+        'Sale returns (cost)'
     ) as $r) {
         dt_dr($L, dt_pick($r['invacc'], $r['itype'] === 'Product' ? $A['products'] : $A['inventory']), (int)$r['cents']);
         dt_cr($L, dt_pick($r['cogsacc'], $A['cogs']), (int)$r['cents']);
@@ -692,27 +801,32 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
         'SELECT f.accountid AS acc, COALESCE(i.receivableaccountid, 0) AS recacc, CAST(ROUND(SUM(f.amount) * 100) AS SIGNED) AS cents
            FROM salerefunds f JOIN invoices i ON i.invoiceid = f.invoiceid
           WHERE f.refunddate <= ? GROUP BY f.accountid, COALESCE(i.receivableaccountid, 0)',
-        $asOf
+        $asOf,
+        'Sale refunds'
     ) as $r) {
         dt_dr($L, dt_pick($r['recacc'], $A['receivable']), (int)$r['cents']);
         dt_cr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
     }
 
-    /* ----- Customer deposits and their refunds ----- */
+    /* ----- Customer deposits and their refunds (rows without a journal entry) ----- */
     foreach (dt_rows(
         $pdo,
-        'SELECT accountid AS acc, CAST(ROUND(SUM(amount) * 100) AS SIGNED) AS cents
-           FROM customerdeposits WHERE depositdate <= ? GROUP BY accountid',
-        $asOf
+        'SELECT d.accountid AS acc, CAST(ROUND(SUM(d.amount) * 100) AS SIGNED) AS cents
+           FROM customerdeposits d WHERE d.depositdate <= ? AND ' . dt_no_journal($pdo, 'customerdeposits', 'd.depositid') . '
+       GROUP BY d.accountid',
+        $asOf,
+        'Customer deposits'
     ) as $r) {
         dt_dr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
         dt_cr($L, $A['deposits'], (int)$r['cents']);
     }
     foreach (dt_rows(
         $pdo,
-        'SELECT accountid AS acc, CAST(ROUND(SUM(amount) * 100) AS SIGNED) AS cents
-           FROM customerdepositrefunds WHERE refunddate <= ? GROUP BY accountid',
-        $asOf
+        'SELECT f.accountid AS acc, CAST(ROUND(SUM(f.amount) * 100) AS SIGNED) AS cents
+           FROM customerdepositrefunds f WHERE f.refunddate <= ? AND ' . dt_no_journal($pdo, 'customerdepositrefunds', 'f.depositrefundid') . '
+       GROUP BY f.accountid',
+        $asOf,
+        'Deposit refunds'
     ) as $r) {
         dt_dr($L, $A['deposits'], (int)$r['cents']);
         dt_cr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
@@ -721,9 +835,11 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
     /* ----- Expenses ----- */
     foreach (dt_rows(
         $pdo,
-        'SELECT expenseaccountid AS expacc, paidfromaccountid AS acc, CAST(ROUND(SUM(amount) * 100) AS SIGNED) AS cents
-           FROM expenses WHERE expensedate <= ? GROUP BY expenseaccountid, paidfromaccountid',
-        $asOf
+        'SELECT x.expenseaccountid AS expacc, x.paidfromaccountid AS acc, CAST(ROUND(SUM(x.amount) * 100) AS SIGNED) AS cents
+           FROM expenses x WHERE x.expensedate <= ? AND ' . dt_no_journal($pdo, 'expenses', 'x.expenseid') . '
+       GROUP BY x.expenseaccountid, x.paidfromaccountid',
+        $asOf,
+        'Expenses'
     ) as $r) {
         dt_dr($L, dt_pick($r['expacc'], $U), (int)$r['cents']);
         dt_cr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
@@ -732,9 +848,11 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
     /* ----- Account transfers ----- */
     foreach (dt_rows(
         $pdo,
-        'SELECT fromaccountid AS fromacc, toaccountid AS toacc, CAST(ROUND(SUM(amount) * 100) AS SIGNED) AS cents
-           FROM accounttransfers WHERE transferdate <= ? GROUP BY fromaccountid, toaccountid',
-        $asOf
+        'SELECT t.fromaccountid AS fromacc, t.toaccountid AS toacc, CAST(ROUND(SUM(t.amount) * 100) AS SIGNED) AS cents
+           FROM accounttransfers t WHERE t.transferdate <= ? AND ' . dt_no_journal($pdo, 'accounttransfers', 't.transferid') . '
+       GROUP BY t.fromaccountid, t.toaccountid',
+        $asOf,
+        'Account transfers'
     ) as $r) {
         dt_dr($L, dt_pick($r['toacc'], $U), (int)$r['cents']);
         dt_cr($L, dt_pick($r['fromacc'], $U), (int)$r['cents']);
@@ -743,9 +861,11 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
     /* ----- Owner's equity: capital in, drawings out ----- */
     foreach (dt_rows(
         $pdo,
-        'SELECT accountid AS acc, equitytype AS etype, CAST(ROUND(SUM(amount) * 100) AS SIGNED) AS cents
-           FROM equity WHERE equitydate <= ? GROUP BY accountid, equitytype',
-        $asOf
+        'SELECT q.accountid AS acc, q.equitytype AS etype, CAST(ROUND(SUM(q.amount) * 100) AS SIGNED) AS cents
+           FROM equity q WHERE q.equitydate <= ? AND ' . dt_no_journal($pdo, 'equity', 'q.equityid') . '
+       GROUP BY q.accountid, q.equitytype',
+        $asOf,
+        "Owner's equity"
     ) as $r) {
         if ($r['etype'] === 'Capital') {
             dt_dr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
@@ -756,56 +876,79 @@ function dt_build_ledger(PDO $pdo, string $asOf, array $A): array
         }
     }
 
-    /* ----- Payroll: salaries charged, then paid ----- */
+    /* ----- Payroll: bills without a journal entry, then payments ----- */
     foreach (dt_rows(
         $pdo,
         'SELECT CAST(ROUND(COALESCE(SUM(i.amount), 0) * 100) AS SIGNED) AS cents
            FROM payrollbillitems i JOIN payrollbills b ON b.payrollbillid = i.payrollbillid
-          WHERE b.billdate <= ?',
-        $asOf
+          WHERE b.billdate <= ? AND ' . dt_no_journal($pdo, 'payrollbills', 'b.payrollbillid'),
+        $asOf,
+        'Payroll bills'
     ) as $r) {
         dt_dr($L, $A['salaryexp'], (int)$r['cents']);
         dt_cr($L, $A['salarypay'], (int)$r['cents']);
     }
+
+    /* Liability credited by the journal entry of each payroll bill: the payment of that bill debits the same account. */
+    $billLiab = [];
+    $billIn   = implode(', ', array_map(static fn (string $t): string => $pdo->quote($t), DT_JOURNAL_SOURCES['payrollbills']));
     foreach (dt_rows(
         $pdo,
-        'SELECT accountid AS acc, CAST(ROUND(SUM(amount) * 100) AS SIGNED) AS cents
-           FROM payrollpayments WHERE paymentdate <= ? GROUP BY accountid',
-        $asOf
+        "SELECT e.sourceid AS bid, l.accountid AS acc
+           FROM journallines l JOIN journalentries e ON e.journalentryid = l.journalentryid
+          WHERE e.sourcetype IN ({$billIn}) AND l.credit > 0 ORDER BY l.journallineid ASC",
+        $asOf,
+        'Payroll journal'
     ) as $r) {
-        dt_dr($L, $A['salarypay'], (int)$r['cents']);
+        $billLiab[(int)$r['bid']] ??= (int)$r['acc'];
+    }
+    foreach (dt_rows(
+        $pdo,
+        'SELECT pp.accountid AS acc, bi.payrollbillid AS bid, CAST(ROUND(SUM(pp.amount) * 100) AS SIGNED) AS cents
+           FROM payrollpayments pp JOIN payrollbillitems bi ON bi.payrollbillitemid = pp.payrollbillitemid
+          WHERE pp.paymentdate <= ? AND ' . dt_no_journal($pdo, 'payrollpayments', 'pp.payrollpaymentid') . '
+       GROUP BY pp.accountid, bi.payrollbillid',
+        $asOf,
+        'Payroll payments'
+    ) as $r) {
+        dt_dr($L, $billLiab[(int)$r['bid']] ?? $A['salarypay'], (int)$r['cents']);
         dt_cr($L, dt_pick($r['acc'], $U), (int)$r['cents']);
     }
 
-    /* ----- Opening stock (livestock and products) against Opening Balance Equity ----- */
+    /* ----- Opening stock without a journal entry (livestock and products) against Opening Balance ----- */
     foreach (dt_rows(
         $pdo,
-        'SELECT CAST(ROUND(COALESCE(SUM(openingqty * openingcost), 0) * 100) AS SIGNED) AS cents
-           FROM livestock WHERE openingdate IS NOT NULL AND openingdate <= ?',
-        $asOf
+        'SELECT CAST(ROUND(COALESCE(SUM(v.openingqty * v.openingcost), 0) * 100) AS SIGNED) AS cents
+           FROM livestock v WHERE v.openingdate IS NOT NULL AND v.openingdate <= ?
+            AND ' . dt_no_journal($pdo, 'livestock', 'v.livestockid'),
+        $asOf,
+        'Livestock opening stock'
     ) as $r) {
         dt_dr($L, $A['inventory'], (int)$r['cents']);
         dt_cr($L, $A['openequity'], (int)$r['cents']);
     }
     foreach (dt_rows(
         $pdo,
-        'SELECT CAST(ROUND(COALESCE(SUM(openingqty * openingcost), 0) * 100) AS SIGNED) AS cents
-           FROM products WHERE openingdate IS NOT NULL AND openingdate <= ?',
-        $asOf
+        'SELECT CAST(ROUND(COALESCE(SUM(v.openingqty * v.openingcost), 0) * 100) AS SIGNED) AS cents
+           FROM products v WHERE v.openingdate IS NOT NULL AND v.openingdate <= ?
+            AND ' . dt_no_journal($pdo, 'products', 'v.productid'),
+        $asOf,
+        'Product opening stock'
     ) as $r) {
         dt_dr($L, $A['products'], (int)$r['cents']);
         dt_cr($L, $A['openequity'], (int)$r['cents']);
     }
 
-    /* ----- Other journal entries (manual or opening entries that no source table rebuilds) ----- */
-    $derived = "'" . implode("','", DT_JOURNAL_DERIVED) . "'";
+    /* ----- Journal entries (all except the sources rebuilt above: purchase, sale, salereturn, salerefund) ----- */
+    $derived = implode(', ', array_map(static fn (string $t): string => $pdo->quote($t), DT_JOURNAL_DERIVED));
     foreach (dt_rows(
         $pdo,
         "SELECT l.accountid AS acc, CAST(ROUND(SUM(l.debit) * 100) AS SIGNED) AS d, CAST(ROUND(SUM(l.credit) * 100) AS SIGNED) AS c
            FROM journallines l JOIN journalentries e ON e.journalentryid = l.journalentryid
-          WHERE e.entrydate <= ? AND e.sourcetype NOT IN ({$derived}) AND e.sourcetype NOT LIKE '%opening%'
+          WHERE e.entrydate <= ? AND e.sourcetype NOT IN ({$derived})
        GROUP BY l.accountid",
-        $asOf
+        $asOf,
+        'General journal'
     ) as $r) {
         dt_post($L, (int)$r['acc'], (int)$r['d'], (int)$r['c']);
     }
@@ -912,6 +1055,7 @@ function dt_act_report(PDO $pdo): array
             $emit[] = $row($id, '', $name, $type, 0, false, true, $net);
         }
     }
+    $warnings = array_merge($warnings, dt_note());
 
     $totalDebit  = 0;
     $totalCredit = 0;
@@ -964,7 +1108,7 @@ function dt_handle_post(): never
         dt_json($out);
     } catch (Throwable $e) {
         dt_log_error('[trialbalance ' . $action . '] ' . dt_describe_throwable($e));
-        dt_json(dt_fail('Server error. Please try again.'), 500);
+        dt_json(dt_fail('Server error while building the trial balance. Please try again.'), 500);
     }
 }
 
@@ -1159,6 +1303,7 @@ label .req { color: var(--danger); }
 .badge-ok { background: #3aaa55; }
 .badge-bad { background: #CC0000; }
 .warn-box { background: #fff8e6; border-left: 4px solid var(--warning); padding: 10px 14px; margin-bottom: 12px; font-size: 14px; color: var(--heading); }
+.warn-box ul { margin: 0; padding-left: 18px; }
 
 /* ===== Trial balance table ===== */
 #tbTable { width: 100% !important; font-size: 14px; }
@@ -1409,6 +1554,8 @@ function dt_view_report(string $today): void
                   <span class="badge badge-ok" id="sStatus" hidden>Balanced</span>
                 </p>
 
+                <div class="warn-box" id="tbWarnings" role="status" aria-live="polite" hidden></div>
+
                 <table id="tbTable" class="table table-hover table-bordered">
                   <thead>
                     <tr>
@@ -1441,7 +1588,7 @@ function dt_view_report(string $today): void
  * ============================================================== */
 
 /* ================================================================
- * LOGIN REQUIRED: dt_require_login() and dt_require_permission(8, 22) now run right below (the old note follows).
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(8, 22) run right below.
  * ============================================================== */
 
 dt_security_headers();
@@ -1471,16 +1618,7 @@ $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $today      = date('Y-m-d');
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
-/**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/chartofaccounts.php (duplicate Receipts entry removed), plus Trial Balance.
- * ALL pages live flat in pages/ (no sub-folders), so every link is just a file name.
- *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
- */
 if (!function_exists('dt_filter_navigation')) {
     /**
      * Keep only the sidebar entries the signed-in user may open (a group stays when one submenu link is allowed).
@@ -1513,7 +1651,7 @@ if (!function_exists('dt_filter_navigation')) {
     }
 }
 
-/** Same menu and permission ids as pages/dashboard.php. */
+/** Same menu and permission ids as pages/dashboard.php. All pages live flat in pages/. */
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
@@ -1574,55 +1712,7 @@ $navigation = array_map(
     dt_filter_navigation($allNavigation)
 );
 
-/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Trial Balance',     'trialbalance.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
+/** @var list<array{0:string,1:string,2:string}> $userMenuAll label, page, icon (top-right menu) */
 $userMenuAll = [
     ['Users',      'users.php',      'users'],
     ['Activities', 'activities.php', 'activities'],
@@ -1633,12 +1723,6 @@ $userMenu    = array_values(array_filter(
     $userMenuAll,
     static fn (array $m): bool => dt_has_permission(10, $userMenuIds[$m[1]] ?? 0)
 ));
-
-/* Old static user menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -1814,6 +1898,13 @@ $n         = dt_n();
       };
     }
 
+    // Warnings box above the table (empty list hides it)
+    function showWarnings(list) {
+      var $w = $('#tbWarnings');
+      if (!list || !list.length) { $w.empty().prop('hidden', true); return; }
+      $w.html('<ul>' + $.map(list, function (m) { return '<li>' + esc(m) + '</li>'; }).join('') + '</ul>').prop('hidden', false);
+    }
+
     // PDF (A4): the exported columns are Code, Account, Type, Debit, Credit
     function pdfCustomize(doc) {
       var tbl = null;
@@ -1865,13 +1956,15 @@ $n         = dt_n();
             .addClass(json.balanced ? 'badge-ok' : 'badge-bad')
             .text(json.balanced ? 'Balanced' : 'Out of balance by ' + json.difftext)
             .prop('hidden', false);
+          showWarnings(json.warnings);
 
           return json.data;
         },
         error: function (xhr) {
           $('#btnApply').prop('disabled', false);
           if (window.console) { console.warn('Trial balance request failed (HTTP ' + (xhr && xhr.status) + ')'); }
-          toastr.error('Could not load the trial balance.');
+          var msg = (xhr && xhr.responseJSON && xhr.responseJSON.message) || 'Could not load the trial balance.';
+          toastr.error(msg);
         }
       },
       columns: [

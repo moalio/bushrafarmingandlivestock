@@ -13,6 +13,13 @@ declare(strict_types=1);
  * customers.customertype is 'Individual' or 'Corporate' (whitelist DT_CUSTOMER_TYPES): a new customer
  * is saved with the type of the active tab, an edit never changes the stored type.
  *
+ * CONTACT COLUMNS (customers table):
+ *   companycontact        main phone / contact of the customer (the company contact for Corporate, the
+ *                         person's own contact for Individual)
+ *   representativename    Corporate only: the person who represents the company (empty when none)
+ *   representativecontact Corporate only: phone / contact of the representative (empty when unknown)
+ * An Individual customer never stores a representative (both columns stay NULL).
+ *
  * LOGIN REQUIRED: an anonymous visitor is redirected to login.php (dt_require_login;
  * a POST gets a JSON 401), and a signed-in user needs the Customers permission
  * (menu 6, submenu 1). The sidebar and the user menu only show pages the signed-in
@@ -31,9 +38,11 @@ require_once __DIR__ . '/../db.php';
  * 1. CONSTANTS AND CONFIG
  * ============================================================== */
 
-const DT_MAX_NAME    = 150;
-const DT_MAX_CONTACT = 50;
-const DT_MAX_ADDRESS = 255;
+const DT_MAX_NAME        = 150;
+const DT_MAX_CONTACT     = 50;
+const DT_MAX_REP_NAME    = 150;
+const DT_MAX_REP_CONTACT = 50;
+const DT_MAX_ADDRESS     = 255;
 
 const DT_PERM_MENU    = 6; // People
 const DT_PERM_SUBMENU = 1; // Customers
@@ -42,7 +51,16 @@ const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
 
 /** Table and column names of the customers table (fixed values, never user input). Fix a name here if your schema differs. */
-const BF_CUSTOMERS = ['table' => 'customers', 'id' => 'customerid', 'name' => 'name', 'type' => 'customertype', 'contact' => 'primarycontact', 'address' => 'address'];
+const BF_CUSTOMERS = [
+    'table'       => 'customers',
+    'id'          => 'customerid',
+    'name'        => 'name',
+    'type'        => 'customertype',
+    'contact'     => 'companycontact',
+    'repname'     => 'representativename',
+    'repcontact'  => 'representativecontact',
+    'address'     => 'address',
+];
 
 /** The only allowed customer types (whitelist: a posted type is never used unless it is in this list). */
 const DT_CUSTOMER_TYPES = ['Individual', 'Corporate'];
@@ -429,18 +447,22 @@ function dt_filter_navigation(array $menu): array
  * Read and validate the posted customer fields (used by save).
  * A NEW customer (id = 0) must carry a customertype from DT_CUSTOMER_TYPES. For an update the posted type is ignored
  * (the stored type stays), so 'type' is returned empty.
+ * The representative fields are validated here (length only); whether they are stored depends on the
+ * customer's type and is decided by dt_act_save (Corporate only).
  *
- * @return array{id:int,type:string,name:string,contact:?string,address:?string} Clean fields (empty contact/address become null).
+ * @return array{id:int,type:string,name:string,contact:?string,repname:?string,repcontact:?string,address:?string} Clean fields (empty optional fields become null).
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_customer_input(): array
 {
-    $id      = max(0, (int)($_POST['customerid'] ?? 0));
-    $type    = trim((string)($_POST['customertype'] ?? ''));
-    $name    = trim((string)($_POST['name'] ?? ''));
-    $contact = trim((string)($_POST['primarycontact'] ?? ''));
-    $address = trim((string)($_POST['address'] ?? ''));
+    $id         = max(0, (int)($_POST['customerid'] ?? 0));
+    $type       = trim((string)($_POST['customertype'] ?? ''));
+    $name       = trim((string)($_POST['name'] ?? ''));
+    $contact    = trim((string)($_POST['companycontact'] ?? ''));
+    $repName    = trim((string)($_POST['representativename'] ?? ''));
+    $repContact = trim((string)($_POST['representativecontact'] ?? ''));
+    $address    = trim((string)($_POST['address'] ?? ''));
 
     if ($id === 0 && !in_array($type, DT_CUSTOMER_TYPES, true)) {
         throw new DtFail('Select a valid customer type.', false, 'customertype');
@@ -454,18 +476,26 @@ function dt_read_customer_input(): array
         throw new DtFail('One of the fields is too long.', false, 'name');
     }
     if (mb_strlen($contact) > DT_MAX_CONTACT) {
-        throw new DtFail('One of the fields is too long.', false, 'primarycontact');
+        throw new DtFail('One of the fields is too long.', false, 'companycontact');
+    }
+    if (mb_strlen($repName) > DT_MAX_REP_NAME) {
+        throw new DtFail('One of the fields is too long.', false, 'representativename');
+    }
+    if (mb_strlen($repContact) > DT_MAX_REP_CONTACT) {
+        throw new DtFail('One of the fields is too long.', false, 'representativecontact');
     }
     if (mb_strlen($address) > DT_MAX_ADDRESS) {
         throw new DtFail('One of the fields is too long.', false, 'address');
     }
 
     return [
-        'id'      => $id,
-        'type'    => $id === 0 ? $type : '',
-        'name'    => $name,
-        'contact' => $contact === '' ? null : $contact,
-        'address' => $address === '' ? null : $address,
+        'id'         => $id,
+        'type'       => $id === 0 ? $type : '',
+        'name'       => $name,
+        'contact'    => $contact === '' ? null : $contact,
+        'repname'    => $repName === '' ? null : $repName,
+        'repcontact' => $repContact === '' ? null : $repContact,
+        'address'    => $address === '' ? null : $address,
     ];
 }
 
@@ -565,7 +595,9 @@ function dt_act_list(PDO $pdo): array
     $s    = BF_CUSTOMERS;
     $rows = dt_q(
         $pdo,
-        "SELECT `{$s['id']}` AS customerid, `{$s['name']}` AS name, `{$s['type']}` AS customertype, `{$s['contact']}` AS primarycontact, `{$s['address']}` AS address
+        "SELECT `{$s['id']}` AS customerid, `{$s['name']}` AS name, `{$s['type']}` AS customertype,
+                `{$s['contact']}` AS companycontact, `{$s['repname']}` AS representativename,
+                `{$s['repcontact']}` AS representativecontact, `{$s['address']}` AS address
            FROM `{$s['table']}` WHERE `{$s['type']}` = :t ORDER BY `{$s['id']}` ASC",
         ['t' => $type]
     )->fetchAll();
@@ -573,11 +605,13 @@ function dt_act_list(PDO $pdo): array
     $out = [];
     foreach ($rows as $r) {
         $out[] = [
-            'customerid'     => (int)$r['customerid'],
-            'name'           => (string)($r['name'] ?? ''),
-            'customertype'   => (string)($r['customertype'] ?? ''),
-            'primarycontact' => (string)($r['primarycontact'] ?? ''),
-            'address'        => (string)($r['address'] ?? ''),
+            'customerid'            => (int)$r['customerid'],
+            'name'                  => (string)($r['name'] ?? ''),
+            'customertype'          => (string)($r['customertype'] ?? ''),
+            'companycontact'        => (string)($r['companycontact'] ?? ''),
+            'representativename'    => (string)($r['representativename'] ?? ''),
+            'representativecontact' => (string)($r['representativecontact'] ?? ''),
+            'address'               => (string)($r['address'] ?? ''),
         ];
     }
 
@@ -586,6 +620,7 @@ function dt_act_list(PDO $pdo): array
 
 /**
  * Add (id = 0) or edit a customer (one transaction). An edit keeps the stored type.
+ * The representative columns are only written for a Corporate customer; an Individual keeps them NULL.
  *
  * @param PDO $pdo Connection.
  *
@@ -600,21 +635,37 @@ function dt_act_save(PDO $pdo): array
 
     return dt_transaction(static function (PDO $pdo) use ($d, $s): array {
         if ($d['id'] > 0) {
-            $old = dt_lock_customer($pdo, $d['id']);
+            $old    = dt_lock_customer($pdo, $d['id']);
+            $isCorp = (string)$old['customertype'] === 'Corporate';
             dt_q(
                 $pdo,
-                "UPDATE `{$s['table']}` SET `{$s['name']}` = :n, `{$s['contact']}` = :c, `{$s['address']}` = :a WHERE `{$s['id']}` = :id",
-                ['n' => $d['name'], 'c' => $d['contact'], 'a' => $d['address'], 'id' => $d['id']]
+                "UPDATE `{$s['table']}` SET `{$s['name']}` = :n, `{$s['contact']}` = :c, `{$s['repname']}` = :rn, `{$s['repcontact']}` = :rc, `{$s['address']}` = :a WHERE `{$s['id']}` = :id",
+                [
+                    'n'  => $d['name'],
+                    'c'  => $d['contact'],
+                    'rn' => $isCorp ? $d['repname'] : null,
+                    'rc' => $isCorp ? $d['repcontact'] : null,
+                    'a'  => $d['address'],
+                    'id' => $d['id'],
+                ]
             );
             dt_log_customer($pdo, 'Update', 'Customer updated: ' . $d['name'] . ' (' . (string)$old['customertype'] . ')');
 
             return ['success' => true, 'message' => 'Customer updated successfully.'];
         }
 
+        $isCorp = $d['type'] === 'Corporate';
         dt_q(
             $pdo,
-            "INSERT INTO `{$s['table']}` (`{$s['name']}`, `{$s['type']}`, `{$s['contact']}`, `{$s['address']}`) VALUES (:n, :t, :c, :a)",
-            ['n' => $d['name'], 't' => $d['type'], 'c' => $d['contact'], 'a' => $d['address']]
+            "INSERT INTO `{$s['table']}` (`{$s['name']}`, `{$s['type']}`, `{$s['contact']}`, `{$s['repname']}`, `{$s['repcontact']}`, `{$s['address']}`) VALUES (:n, :t, :c, :rn, :rc, :a)",
+            [
+                'n'  => $d['name'],
+                't'  => $d['type'],
+                'c'  => $d['contact'],
+                'rn' => $isCorp ? $d['repname'] : null,
+                'rc' => $isCorp ? $d['repcontact'] : null,
+                'a'  => $d['address'],
+            ]
         );
         dt_log_customer($pdo, 'Add', 'Customer added: ' . $d['name'] . ' (' . $d['type'] . ')');
 
@@ -878,6 +929,8 @@ body.enlarged .brand-text { display: none; }
 .invalid-feedback { color: var(--danger); font-size: 13px; font-weight: 500; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
+.rep-box { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
+.rep-title { font-size: 13px; font-weight: 600; color: var(--brand-primary); margin: 0 0 10px; text-transform: uppercase; letter-spacing: .03em; }
 
 /* ===== Modals ===== */
 .modal-content { border: 0; border-radius: 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
@@ -1107,19 +1160,25 @@ function dt_render_close(): void
 
 /**
  * Customer list card: header, two tabs (Individual, Corporate) and their tables.
+ * Individual table: #, Name, Contact, Address, Action.
+ * Corporate table: #, Company name, Company contact, Representative, Representative contact, Address, Action.
  *
  * @return void
  */
 function dt_view_list(): void
 {
-    $table = static function (string $id, string $key, string $nameHead): void {
+    $table = static function (string $id, string $key, bool $corporate): void {
         ?>
                     <table id="<?= dt_e($id) ?>" data-key="<?= dt_e($key) ?>" class="table table-hover table-bordered cu-table">
                       <thead>
                         <tr>
                           <th class="px60">#</th>
-                          <th><?= dt_e($nameHead) ?></th>
-                          <th>Contact</th>
+                          <th><?= $corporate ? 'Company name' : 'Name' ?></th>
+                          <th><?= $corporate ? 'Company contact' : 'Contact' ?></th>
+<?php if ($corporate): ?>
+                          <th>Representative</th>
+                          <th>Representative contact</th>
+<?php endif; ?>
                           <th>Address</th>
                           <th class="px120 text-center">Action</th>
                         </tr>
@@ -1149,10 +1208,10 @@ function dt_view_list(): void
 
                 <div class="tab-content" id="cuTabContent">
                   <div class="tab-pane fade show active" id="individual" role="tabpanel" aria-labelledby="tab-individual">
-<?php $table('tblIndividual', 'individual', 'Name'); ?>
+<?php $table('tblIndividual', 'individual', false); ?>
                   </div>
                   <div class="tab-pane fade" id="corporate" role="tabpanel" aria-labelledby="tab-corporate">
-<?php $table('tblCorporate', 'corporate', 'Company name'); ?>
+<?php $table('tblCorporate', 'corporate', true); ?>
                   </div>
                 </div>
               </div>
@@ -1163,7 +1222,7 @@ function dt_view_list(): void
 }
 
 /**
- * Add / edit customer modal.
+ * Add / edit customer modal. The Representative block is shown for Corporate customers only (JavaScript).
  *
  * @return void
  */
@@ -1186,14 +1245,28 @@ function dt_modal_customer(): void
             <div class="invalid-feedback" id="cNameFb">Customer name is required.</div>
           </div>
           <div class="form-group">
-            <label for="cContact">Contact</label>
+            <label for="cContact" id="cContactText">Contact</label>
             <input type="text" class="form-control" id="cContact" maxlength="<?= DT_MAX_CONTACT ?>" aria-describedby="cContactFb">
             <div class="invalid-feedback" id="cContactFb">One of the fields is too long.</div>
           </div>
-          <div class="form-group mb-0">
+          <div class="form-group">
             <label for="cAddress">Address</label>
             <input type="text" class="form-control" id="cAddress" maxlength="<?= DT_MAX_ADDRESS ?>" aria-describedby="cAddressFb">
             <div class="invalid-feedback" id="cAddressFb">One of the fields is too long.</div>
+          </div>
+
+          <div class="rep-box" id="repBox" hidden>
+            <p class="rep-title">Representative</p>
+            <div class="form-group">
+              <label for="cRepName">Representative name</label>
+              <input type="text" class="form-control" id="cRepName" maxlength="<?= DT_MAX_REP_NAME ?>" aria-describedby="cRepNameFb">
+              <div class="invalid-feedback" id="cRepNameFb">One of the fields is too long.</div>
+            </div>
+            <div class="form-group mb-0">
+              <label for="cRepContact">Representative contact</label>
+              <input type="text" class="form-control" id="cRepContact" maxlength="<?= DT_MAX_REP_CONTACT ?>" aria-describedby="cRepContactFb">
+              <div class="invalid-feedback" id="cRepContactFb">One of the fields is too long.</div>
+            </div>
           </div>
         </div>
         <div class="modal-footer">
@@ -1533,19 +1606,21 @@ $n         = dt_n();
     /* ---------- Tabs and tables ---------- */
     var TABS = {
       individual: {
-        sel: '#tblIndividual', type: 'Individual', label: 'Individual Customers',
-        nameLabel: 'Customer name', search: 'Search customer...', empty: 'No customers found'
+        sel: '#tblIndividual', type: 'Individual', label: 'Individual Customers', corporate: false,
+        nameLabel: 'Customer name', contactLabel: 'Contact', search: 'Search customer...', empty: 'No customers found',
+        exportCols: [0, 1, 2, 3]
       },
       corporate: {
-        sel: '#tblCorporate', type: 'Corporate', label: 'Corporate Customers',
-        nameLabel: 'Company name', search: 'Search company...', empty: 'No companies found'
+        sel: '#tblCorporate', type: 'Corporate', label: 'Corporate Customers', corporate: true,
+        nameLabel: 'Company name', contactLabel: 'Company contact', search: 'Search company...', empty: 'No companies found',
+        exportCols: [0, 1, 2, 3, 4, 5]
       }
     };
     var tables = {};
     var activeKey = 'individual';
 
     function buttonsFor(cfg) {
-      var exportCols = { columns: [0, 1, 2, 3] };
+      var exportCols = { columns: cfg.exportCols };
       return [
         { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        exportOptions: exportCols },
         { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     exportOptions: exportCols },
@@ -1553,6 +1628,31 @@ $n         = dt_n();
         { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: cfg.label, exportOptions: exportCols },
         { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: cfg.label, exportOptions: exportCols }
       ];
+    }
+
+    function actionColumn() {
+      return {
+        data: null, orderable: false, searchable: false, className: 'text-center',
+        render: function () {
+          return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit customer"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+                 '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete customer"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+        }
+      };
+    }
+
+    function columnsFor(cfg) {
+      var cols = [
+        { data: 'customerid' },
+        { data: 'name',           render: function (d) { return esc(d); } },
+        { data: 'companycontact', render: function (d) { return esc(d); } }
+      ];
+      if (cfg.corporate) {
+        cols.push({ data: 'representativename',    render: function (d) { return esc(d); } });
+        cols.push({ data: 'representativecontact', render: function (d) { return esc(d); } });
+      }
+      cols.push({ data: 'address', render: function (d) { return esc(d); } });
+      cols.push(actionColumn());
+      return cols;
     }
 
     function makeTable(key) {
@@ -1569,19 +1669,7 @@ $n         = dt_n();
             if (window.console) { console.warn('customers list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
           }
         },
-        columns: [
-          { data: 'customerid' },
-          { data: 'name',           render: function (d) { return esc(d); } },
-          { data: 'primarycontact', render: function (d) { return esc(d); } },
-          { data: 'address',        render: function (d) { return esc(d); } },
-          {
-            data: null, orderable: false, searchable: false, className: 'text-center',
-            render: function () {
-              return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit customer"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
-                     '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete customer"><i class="fas fa-trash" aria-hidden="true"></i></button>';
-            }
-          }
-        ],
+        columns: columnsFor(cfg),
         order: [[0, 'asc']],
         pageLength: 10,
         lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
@@ -1624,10 +1712,12 @@ $n         = dt_n();
     var modalKey = 'individual';   // tab whose type the modal works with
 
     function clearInvalid() {
-      $('#cName, #cContact, #cAddress').removeClass('is-invalid');
+      $('#cName, #cContact, #cAddress, #cRepName, #cRepContact').removeClass('is-invalid');
       $('#cNameFb').text(TABS[modalKey].nameLabel + ' is required.');
       $('#cContactFb').text(TOO_LONG);
       $('#cAddressFb').text(TOO_LONG);
+      $('#cRepNameFb').text(TOO_LONG);
+      $('#cRepContactFb').text(TOO_LONG);
     }
 
     // d = row data (edit) or null (new customer of the active tab)
@@ -1639,9 +1729,13 @@ $n         = dt_n();
       $('#cId').val(d ? d.customerid : 0);
       $('#cType').val(cfg.type);
       $('#cNameText').text(cfg.nameLabel);
+      $('#cContactText').text(cfg.contactLabel);
       $('#cName').val(d ? d.name : '');
-      $('#cContact').val(d ? d.primarycontact : '');
+      $('#cContact').val(d ? d.companycontact : '');
       $('#cAddress').val(d ? d.address : '');
+      $('#cRepName').val(d && cfg.corporate ? d.representativename : '');
+      $('#cRepContact').val(d && cfg.corporate ? d.representativecontact : '');
+      $('#repBox').prop('hidden', !cfg.corporate);
       $('#customerModalTitle').text((d ? 'Edit ' : 'Add ') + cfg.type + ' Customer');
       $('#customerModal').modal('show');
     }
@@ -1653,7 +1747,7 @@ $n         = dt_n();
       openCustomerModal(key, tables[key].row($(this).closest('tr')).data());
     });
     $('#customerModal').on('shown.bs.modal', function () { $('#cName').trigger('focus'); });
-    $('#cName, #cContact, #cAddress').on('input', function () { $(this).removeClass('is-invalid'); });
+    $('#cName, #cContact, #cAddress, #cRepName, #cRepContact').on('input', function () { $(this).removeClass('is-invalid'); });
 
     /* ---------- Save (add / edit) ---------- */
     $('#customerForm').on('submit', function (e) {
@@ -1666,13 +1760,16 @@ $n         = dt_n();
         return;
       }
 
+      var corporate = TABS[modalKey].corporate;
       var $btn = $('#btnSaveCustomer').prop('disabled', true);
       api({
         action: 'save',
         customerid: $('#cId').val(),
         customertype: $('#cType').val(),
         name: name,
-        primarycontact: $.trim($('#cContact').val()),
+        companycontact: $.trim($('#cContact').val()),
+        representativename: corporate ? $.trim($('#cRepName').val()) : '',
+        representativecontact: corporate ? $.trim($('#cRepContact').val()) : '',
         address: $.trim($('#cAddress').val())
       }).done(function (res) {
         if (res.success) {
@@ -1684,9 +1781,15 @@ $n         = dt_n();
         if (res.field === 'name') {
           $('#cNameFb').text(res.message);
           $('#cName').addClass('is-invalid').trigger('focus');
-        } else if (res.field === 'primarycontact') {
+        } else if (res.field === 'companycontact') {
           $('#cContactFb').text(res.message);
           $('#cContact').addClass('is-invalid').trigger('focus');
+        } else if (res.field === 'representativename') {
+          $('#cRepNameFb').text(res.message);
+          $('#cRepName').addClass('is-invalid').trigger('focus');
+        } else if (res.field === 'representativecontact') {
+          $('#cRepContactFb').text(res.message);
+          $('#cRepContact').addClass('is-invalid').trigger('focus');
         } else if (res.field === 'address') {
           $('#cAddressFb').text(res.message);
           $('#cAddress').addClass('is-invalid').trigger('focus');

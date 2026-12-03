@@ -14,13 +14,19 @@ declare(strict_types=1);
  * Every sum comes from a derived table grouped by livestockid (purchases, sales, returns), joined with LEFT JOIN
  * to livestock, so a detail row is never multiplied by another join. All money and quantities are integer
  * minor units / integers: no float is used anywhere.
- *   netqty    = soldqty - retqty
- *   netsales  = sold amount - returned amount
- *   netcost   = sold cost (invoiceitems.costeach snapshot) - cost of returned animals (same snapshot)
- *   profit    = netsales - netcost
+ *   boughtqty  = SUM(purchaseitems.stockadded)             (head count)
+ *   boughtcost = SUM(purchaseitems.totalcost)              (column "totalcost" in the database)
+ *   soldqty    = SUM(invoiceitems.quantity)
+ *   soldamount = SUM(invoiceitems.linetotal)               (quantity x price of the lines, before invoice discount and VAT)
+ *   retamount  = SUM(salereturnitems.quantity x priceeach) (same basis as soldamount: price of the original line)
+ *   netqty     = soldqty - retqty
+ *   netsales   = sold amount - returned amount
+ *   netcost    = sold cost (invoiceitems.costeach snapshot) - cost of returned animals (same snapshot)
+ *   profit     = netsales - netcost
  *   stockvalue = currentstock x livestock.costeach
  *
- * LOGIN REQUIRED: anonymous = login.php; needs Reports > Livestock permission (8-3), also for the report action. Single tenant: no agency id.
+ * LOGIN REQUIRED: anonymous = login.php; needs Reports > Livestock permission (8-3), also for the report action.
+ * Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
 
@@ -581,6 +587,11 @@ function dt_act_report(PDO $pdo): array
         $where[] = '(p.livestockid IS NOT NULL OR s.livestockid IS NOT NULL OR r.livestockid IS NOT NULL)';
     }
 
+    /*
+     * Bought cost: purchaseitems.totalcost (the database column; "purchasecost" is only a PHP name in the other pages).
+     * Returned amount: quantity x priceeach of the return line, so it uses the same basis as invoiceitems.linetotal
+     * (salereturnitems.linetotal is scaled by the invoice discount and VAT, so it must not be subtracted from the gross line total).
+     */
     $list = dt_q(
         $pdo,
         "SELECT l.livestockid, l.name, l.type, l.stage, l.currentstock, l.costeach,
@@ -588,7 +599,7 @@ function dt_act_report(PDO $pdo): array
                 COALESCE(s.soldqty, 0) AS soldqty, COALESCE(s.soldamount, 0) AS soldamount, COALESCE(s.soldcost, 0) AS soldcost,
                 COALESCE(r.retqty, 0) AS retqty, COALESCE(r.retamount, 0) AS retamount, COALESCE(r.retcost, 0) AS retcost
            FROM livestock l
-      LEFT JOIN (SELECT x.livestockid AS livestockid, SUM(x.stockadded) AS boughtqty, SUM(x.purchasecost) AS boughtcost
+      LEFT JOIN (SELECT x.livestockid AS livestockid, SUM(x.stockadded) AS boughtqty, SUM(x.totalcost) AS boughtcost
                    FROM purchaseitems x
              INNER JOIN purchases h ON h.purchaseid = x.purchaseid
                   WHERE x.itemtype = 'Livestock' AND h.purchasedate >= :f1 AND h.purchasedate < :t1
@@ -598,11 +609,11 @@ function dt_act_report(PDO $pdo): array
              INNER JOIN invoices h ON h.invoiceid = x.invoiceid
                   WHERE x.itemtype = 'Livestock' AND h.invoicedate >= :f2 AND h.invoicedate < :t2
                GROUP BY x.livestockid) s ON s.livestockid = l.livestockid
-      LEFT JOIN (SELECT q.livestockid AS livestockid, SUM(q.quantity) AS retqty, SUM(q.linetotal) AS retamount, SUM(q.quantity * x.costeach) AS retcost
+      LEFT JOIN (SELECT q.livestockid AS livestockid, SUM(q.quantity) AS retqty, SUM(q.quantity * q.priceeach) AS retamount, SUM(q.quantity * x.costeach) AS retcost
                    FROM salereturnitems q
              INNER JOIN salereturns h ON h.returnid = q.returnid
              INNER JOIN invoiceitems x ON x.invoiceitemid = q.invoiceitemid
-                  WHERE h.returndate >= :f3 AND h.returndate < :t3
+                  WHERE q.livestockid IS NOT NULL AND h.returndate >= :f3 AND h.returndate < :t3
                GROUP BY q.livestockid) r ON r.livestockid = l.livestockid"
         . ($where ? ' WHERE ' . implode(' AND ', $where) : '') .
         ' ORDER BY l.name ASC, l.livestockid ASC LIMIT ' . (DT_MAX_ROWS + 1),
@@ -1268,10 +1279,11 @@ function dt_view_report(string $today): void
 
 /* ================================================================
  * 6. REQUEST FLOW
- * ============================================================== */
-
-/* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
+ * ================================================================
+ * LOGIN REQUIRED (same as dashboard.php and livestock.php):
+ *   dt_require_login()      -> anonymous = redirect to login.php (POST = JSON 401)
+ *   dt_require_permission() -> no Reports > Livestock permission (8-3) = 403 page
+ * Both run before anything is read from the database or printed, so they also protect the report action.
  * ============================================================== */
 
 dt_security_headers();
@@ -1317,23 +1329,14 @@ try {
     exit;
 }
 
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
-
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
+ * Sidebar: keep only the entries the signed-in user may open (a group stays when one submenu link is allowed).
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @param list<array<string,mixed>> $menu Sidebar definition.
+ *
+ * @return list<array<string,mixed>> Allowed entries.
  */
 if (!function_exists('dt_filter_navigation')) {
-    /**
-     * Keep only the sidebar entries the signed-in user may open (a group stays when one submenu link is allowed).
-     *
-     * @param list<array<string,mixed>> $menu Sidebar definition.
-     *
-     * @return list<array<string,mixed>> Allowed entries.
-     */
     function dt_filter_navigation(array $menu): array
     {
         $allowed = [];
@@ -1419,54 +1422,7 @@ $navigation = array_map(
     dt_filter_navigation($allNavigation)
 );
 
-/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
+/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu, only what the user may open) */
 $userMenuAll = [
     ['Users',      'users.php',      'users'],
     ['Activities', 'activities.php', 'activities'],
@@ -1489,6 +1445,7 @@ $page = [
 
 /* ---------- Render ---------- */
 
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }

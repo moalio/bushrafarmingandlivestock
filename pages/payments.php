@@ -7,40 +7,101 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Payments (sidebar > Accounting > Payments).
  *
- * Money paid to SUPPLIERS after the purchase (the money paid at purchase time stays in purchases.paidamount).
- * One page, four AJAX actions (POST, JSON): list (server-side DataTable), purchases, save, delete.
- * Suppliers and paying accounts are rendered by PHP on GET.
+ * Money paid to a SUPPLIER (after the purchase; the money paid at purchase time stays in purchases.paidamount),
+ * a CUSTOMER (refund / credit returned) or a LENDER (loan repayment). Mirror of pages/receipts.php.
+ * A payment can be linked to a purchase only when it is paid to a Supplier. This page NEVER writes to the purchases table.
  *
- * Balance of a purchase = totalamount - paidamount - SUM(payments of that purchase, leaving out the payment being edited),
- * never below 0. This page NEVER writes to the purchases table.
+ * DOUBLE ENTRY (journalentries + journallines, sourcetype 'payment'), posted in the same transaction as the payment:
+ *   Debit  Debit account:
+ *            Supplier -> Accounts Payable (Liability)
+ *            Customer -> Accounts Receivable (Assets)
+ *            Lender   -> Loan / Liability account (Liability)   -> skipbalance = 0
+ *   Credit Paid From account (Assets, cash / bank)              -> skipbalance = 1 (payments already counts the cash)
+ * Edit replaces the entry, Delete removes it.
+ * Cash rule: a save that would make the Paid From account negative is refused (same formula as
+ * pages/chartofaccounts.php, see DT_BALANCE_SOURCES). Deleting a payment gives the money back, so it is always allowed.
  *
- * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 3) run first, same as dashboard.php.
- * The auth helpers of ../db.php run right after the
- * "LOGIN REQUIRED" marker in the request flow below (dt_log_payment() reads the user id from the session).
- * Single tenant: no agency id in any query.
+ * Limits:
+ *   Supplier + purchase : amount <= purchase balance (totalamount - paidamount - other payments of that purchase).
+ *   Customer            : amount <= what we owe the customer (credit balance).
+ *   Lender              : no limit (interest is possible); the outstanding loan is shown as a hint.
+ *
+ * REQUIRED SCHEMA CHANGE (run once in phpMyAdmin; the page shows this SQL when it is missing):
+ *
+ *   ALTER TABLE `payments`
+ *     MODIFY `supplierid` int(10) UNSIGNED NULL,
+ *     ADD COLUMN `paidto` enum('Supplier','Customer','Lender') NOT NULL DEFAULT 'Supplier' AFTER `paymentid`,
+ *     ADD COLUMN `customerid` int(10) UNSIGNED NULL AFTER `supplierid`,
+ *     ADD COLUMN `lenderid` int(10) UNSIGNED NULL AFTER `customerid`,
+ *     ADD COLUMN `debitaccountid` int(10) UNSIGNED NULL AFTER `accountid`,
+ *     ADD KEY `idxpaymentscustomerid` (`customerid`),
+ *     ADD KEY `idxpaymentslenderid` (`lenderid`),
+ *     ADD KEY `idxpaymentsdebitaccountid` (`debitaccountid`),
+ *     ADD CONSTRAINT `fkpaymentscustomerid` FOREIGN KEY (`customerid`) REFERENCES `customers` (`customerid`) ON UPDATE CASCADE,
+ *     ADD CONSTRAINT `fkpaymentslenderid` FOREIGN KEY (`lenderid`) REFERENCES `lenders` (`lenderid`) ON UPDATE CASCADE,
+ *     ADD CONSTRAINT `fkpaymentsdebitaccountid` FOREIGN KEY (`debitaccountid`) REFERENCES `accounts` (`accountid`) ON UPDATE CASCADE;
+ *
+ * Old payments keep working: they become "Supplier" payments and their Debit account is read back from the journal entry
+ * (the line with skipbalance = 0) until they are edited once.
+ *
+ * Tables used: payments, purchases, suppliers, customers, lenders, accounts, receipts, invoices, salereturns, salerefunds,
+ *              customerdepositusages, journalentries, journallines, activitylogs.
+ * One page, five AJAX actions (POST, JSON): list (server-side DataTable), purchases, balance, save, delete.
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 3). Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
 
 if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // must be set BEFORE db.php so its CSP allows the CDN hosts
+    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only (before db.php sends headers)
 }
 
 require_once __DIR__ . '/../db.php';
-
-if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
-}
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
  * ============================================================== */
 
-const DT_MAX_NOTE   = 255;
-const DT_MAX_AMOUNT = 1000000000;
-const DT_MAX_PAGE   = 1000;
+const DT_MAX_NOTE    = 255;
+const DT_MAX_PAGE    = 1000;
+const DT_PARTY_TYPES = ['Supplier', 'Customer', 'Lender'];
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
+
+const DT_JOURNAL_SOURCE = 'payment'; // journalentries.sourcetype (varchar(20))
+
+const BF_WALKIN_NAME      = 'Walk-in';
+const BF_NO_SUPPLIER_NAME = 'None';
+
+/**
+ * Amount sources of the cash / bank account balance (same formula as pages/chartofaccounts.php and pages/receipts.php,
+ * plus the two deposit tables): [table, account column, sign (1 adds, -1 subtracts)].
+ * A missing table or column is logged and skipped.
+ */
+const DT_BALANCE_SOURCES = [
+    ['receipts', 'accountid', 1],
+    ['payments', 'accountid', -1],
+    ['accounttransfers', 'toaccountid', 1],
+    ['accounttransfers', 'fromaccountid', -1],
+    ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
+    ['customerdeposits', 'accountid', 1],
+    ['customerdepositrefunds', 'accountid', -1],
+];
+
+/** SQL shown when the payments table still has the old structure. */
+const DT_SETUP_SQL = "ALTER TABLE `payments`
+  MODIFY `supplierid` int(10) UNSIGNED NULL,
+  ADD COLUMN `paidto` enum('Supplier','Customer','Lender') NOT NULL DEFAULT 'Supplier' AFTER `paymentid`,
+  ADD COLUMN `customerid` int(10) UNSIGNED NULL AFTER `supplierid`,
+  ADD COLUMN `lenderid` int(10) UNSIGNED NULL AFTER `customerid`,
+  ADD COLUMN `debitaccountid` int(10) UNSIGNED NULL AFTER `accountid`,
+  ADD KEY `idxpaymentscustomerid` (`customerid`),
+  ADD KEY `idxpaymentslenderid` (`lenderid`),
+  ADD KEY `idxpaymentsdebitaccountid` (`debitaccountid`),
+  ADD CONSTRAINT `fkpaymentscustomerid` FOREIGN KEY (`customerid`) REFERENCES `customers` (`customerid`) ON UPDATE CASCADE,
+  ADD CONSTRAINT `fkpaymentslenderid` FOREIGN KEY (`lenderid`) REFERENCES `lenders` (`lenderid`) ON UPDATE CASCADE,
+  ADD CONSTRAINT `fkpaymentsdebitaccountid` FOREIGN KEY (`debitaccountid`) REFERENCES `accounts` (`accountid`) ON UPDATE CASCADE;";
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
 final class DtFail extends RuntimeException
@@ -219,6 +280,26 @@ if (!function_exists('dt_csrf_field')) {
         return '<input type="hidden" name="csrf_token" value="' . dt_e(dt_csrf_token()) . '">';
     }
 }
+if (!function_exists('dt_current_user_id')) {
+    /**
+     * Signed-in user id for the activity log (null when unknown).
+     *
+     * @return int|null User id.
+     */
+    function dt_current_user_id(): ?int
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return null;
+        }
+        foreach (['userid', 'user_id', 'id'] as $key) {
+            if (isset($_SESSION[$key]) && (int)$_SESSION[$key] > 0) {
+                return (int)$_SESSION[$key];
+            }
+        }
+
+        return null;
+    }
+}
 
 /**
  * Run a prepared query. Placeholders are named, each name used once per statement.
@@ -355,6 +436,39 @@ function dt_icon(string $name): string
 }
 
 /**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition (see $allNavigation below).
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
+}
+
+/**
  * Whether a string is a real Y-m-d date.
  *
  * @param mixed $value Raw value.
@@ -370,82 +484,125 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Format an amount: 2 decimals, thousands separator, never "-0.00", no currency symbol.
+ * Convert a validated decimal string (digits, optional dot) to integer minor units (scale 2). No float involved.
  *
- * @param mixed $value Amount.
+ * @param string $raw Validated decimal string.
  *
- * @return string e.g. "1,234.50".
+ * @return int Minor units.
  */
-function dt_money(mixed $value): string
+function dt_decimal_to_minor(string $raw): int
 {
-    $value = round((float)$value, 2);
-    if ($value == 0) {
-        $value = 0.0;
+    $parts = explode('.', $raw, 2);
+    $frac  = str_pad($parts[1] ?? '', 2, '0');
+
+    return (int)$parts[0] * 100 + (int)substr($frac, 0, 2);
+}
+
+/**
+ * Convert minor units back to a 2-decimal string ("1250" gives "12.50").
+ *
+ * @param int $minor Minor units.
+ *
+ * @return string Decimal string.
+ */
+function dt_minor_to_decimal(int $minor): string
+{
+    return intdiv($minor, 100) . '.' . str_pad((string)($minor % 100), 2, '0', STR_PAD_LEFT);
+}
+
+/**
+ * Convert a database SUM text (optional sign, digits, optional dot) to signed minor units.
+ *
+ * @param string $raw SUM text such as "1234.50" or "-3.1".
+ *
+ * @return int Signed minor units.
+ */
+function dt_sum_to_minor(string $raw): int
+{
+    $raw = trim($raw);
+    if ($raw === '') {
+        return 0;
     }
+    $neg   = $raw[0] === '-';
+    $raw   = ltrim($raw, '+-');
+    $parts = explode('.', $raw, 2);
+    $int   = preg_match('/^\d+$/', $parts[0]) === 1 ? (int)$parts[0] : 0;
+    $frac  = substr(str_pad(preg_match('/^\d+$/', $parts[1] ?? '') === 1 ? $parts[1] : '', 2, '0'), 0, 2);
+    $minor = $int * 100 + (int)$frac;
 
-    return number_format($value, 2, '.', ',');
+    return $neg ? -$minor : $minor;
 }
 
 /**
- * Plain 2-decimal string for database writes.
+ * Format signed minor units for display and messages: "1,234.50" (a negative amount gives "-5.00"). No currency symbol.
  *
- * @param float $value Amount.
+ * @param int $minor Signed minor units.
  *
- * @return string e.g. "120.75".
+ * @return string Formatted amount.
  */
-function dt_f2(float $value): string
+function dt_money_minor(int $minor): string
 {
-    return number_format($value, 2, '.', '');
+    $abs = abs($minor);
+
+    return ($minor < 0 ? '-' : '') . number_format(intdiv($abs, 100)) . '.' . str_pad((string)($abs % 100), 2, '0', STR_PAD_LEFT);
 }
 
 /**
- * Convert an amount (number or decimal text) to integer cents, so balances are compared without float drift.
+ * Table and key column of a party type.
  *
- * @param mixed $value Amount.
+ * @param string $type Supplier | Customer | Lender.
  *
- * @return int Cents.
+ * @return array{0:string,1:string} [table, id column].
  */
-function dt_cents(mixed $value): int
+function dt_party_table(string $type): array
 {
-    return (int)round((float)$value * 100);
+    return match ($type) {
+        'Customer' => ['customers', 'customerid'],
+        'Lender'   => ['lenders', 'lenderid'],
+        default    => ['suppliers', 'supplierid'],
+    };
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, log)
+ * 3. SHARED BUSINESS RULES (read and validate, check, lock, balance, journal, log)
  * ============================================================== */
 
 /**
  * Read and validate the posted payment fields (used by save, before the transaction).
  *
- * @return array{id:int,supplier:int,purchase:int,account:int,amount:float,cents:int,date:string,note:?string} Clean fields (empty note becomes null).
+ * @return array{id:int,to:string,party:int,purchase:int,account:int,debit:int,minor:int,date:string,note:?string} Clean fields (amount in minor units, empty note becomes null, purchase is 0 unless the payment is to a Supplier).
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_payment_input(): array
 {
     $id        = max(0, (int)($_POST['paymentid'] ?? 0));
-    $supplier  = (int)($_POST['supplierid'] ?? 0);
+    $to        = trim((string)($_POST['paidto'] ?? ''));
+    $party     = (int)($_POST['partyid'] ?? 0);
     $purchase  = max(0, (int)($_POST['purchaseid'] ?? 0));
     $account   = (int)($_POST['accountid'] ?? 0);
+    $debit     = (int)($_POST['debitaccountid'] ?? 0);
     $rawAmount = trim((string)($_POST['amount'] ?? ''));
     $date      = trim((string)($_POST['paymentdate'] ?? ''));
     $note      = trim((string)($_POST['note'] ?? ''));
 
-    if ($supplier <= 0) {
-        throw new DtFail('Supplier is required.', false, 'supplierid');
+    if (!in_array($to, DT_PARTY_TYPES, true)) {
+        throw new DtFail('Select who the money was paid to.', false, 'paidto');
+    }
+    if ($party <= 0) {
+        throw new DtFail($to . ' is required.', false, 'partyid');
     }
     if ($account <= 0) {
-        throw new DtFail('Account is required.', false, 'accountid');
+        throw new DtFail('Paid From account is required.', false, 'accountid');
     }
-    if ($rawAmount === '' || !is_numeric($rawAmount)) {
-        throw new DtFail('Amount is required.', false, 'amount');
+    if ($debit <= 0) {
+        throw new DtFail('Debit account is required.', false, 'debitaccountid');
     }
-    $amount = round((float)$rawAmount, 2);
-    if ($amount <= 0) {
-        throw new DtFail('Amount must be greater than 0.', false, 'amount');
+    if ($account === $debit) {
+        throw new DtFail('The debit account must be different from the Paid From account.', false, 'debitaccountid');
     }
-    if ($amount >= DT_MAX_AMOUNT) {
-        throw new DtFail('Amount is too large.', false, 'amount');
+    if (preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $rawAmount) !== 1 || dt_decimal_to_minor($rawAmount) <= 0) {
+        throw new DtFail('Amount must be greater than 0, with up to 2 decimals (maximum 999,999,999.99).', false, 'amount');
     }
     if (!dt_valid_date($date)) {
         throw new DtFail('A valid date is required.', false, 'paymentdate');
@@ -455,47 +612,91 @@ function dt_read_payment_input(): array
     }
 
     return [
-        'id' => $id, 'supplier' => $supplier, 'purchase' => $purchase, 'account' => $account,
-        'amount' => $amount, 'cents' => dt_cents($amount), 'date' => $date, 'note' => $note === '' ? null : $note,
+        'id' => $id, 'to' => $to, 'party' => $party, 'purchase' => $to === 'Supplier' ? $purchase : 0,
+        'account' => $account, 'debit' => $debit,
+        'minor' => dt_decimal_to_minor($rawAmount), 'date' => $date, 'note' => $note === '' ? null : $note,
     ];
 }
 
 /**
- * Name of a supplier.
+ * Name of the supplier, customer or lender of a payment.
  *
- * @param PDO $pdo Connection.
- * @param int $id  Supplier id.
+ * @param PDO    $pdo  Connection.
+ * @param string $type Supplier | Customer | Lender.
+ * @param int    $id   Party id.
  *
- * @return string|null Name, or null when the supplier does not exist.
+ * @return string Name.
+ *
+ * @throws DtFail When the party does not exist.
  */
-function dt_supplier_name(PDO $pdo, int $id): ?string
+function dt_party_name(PDO $pdo, string $type, int $id): string
 {
-    $name = dt_q($pdo, 'SELECT name FROM suppliers WHERE supplierid = :id', ['id' => $id])->fetchColumn();
+    [$table, $col] = dt_party_table($type);
+    $name = dt_q($pdo, "SELECT name FROM `{$table}` WHERE `{$col}` = :id", ['id' => $id])->fetchColumn();
+    if ($name === false) {
+        throw new DtFail('The selected ' . strtolower($type) . ' does not exist.', false, 'partyid');
+    }
 
-    return $name === false ? null : (string)$name;
+    return (string)$name;
 }
 
 /**
- * Check that the account is an active Assets sub-account.
+ * Check that an account exists, is ON, is a posting (leaf) account of the wanted type.
  *
- * @param PDO $pdo       Connection.
- * @param int $accountId Account id.
+ * @param PDO    $pdo   Connection.
+ * @param int    $id    Account id.
+ * @param string $type  Assets | Liability.
+ * @param string $label Label for the message.
+ * @param string $field Field key for the browser.
  *
  * @return void
  *
  * @throws DtFail When the account is not valid.
  */
-function dt_check_account(PDO $pdo, int $accountId): void
+function dt_check_posting_account(PDO $pdo, int $id, string $type, string $label, string $field): void
 {
-    $found = dt_q(
+    $row = dt_q(
         $pdo,
-        "SELECT accountid FROM accounts
-          WHERE accountid = :a AND status = 'ON' AND accounttype = 'Assets' AND parentaccountid IS NOT NULL",
-        ['a' => $accountId]
-    )->fetchColumn();
-    if ($found === false) {
-        throw new DtFail('Select a valid active account.', false, 'accountid');
+        'SELECT a.accounttype, a.status, (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The selected ' . $label . ' does not exist.', false, $field);
     }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected ' . $label . ' is OFF in the Chart of Accounts.', false, $field);
+    }
+    if ((string)$row['accounttype'] !== $type) {
+        throw new DtFail('The ' . $label . ' must be ' . ($type === 'Assets' ? 'an Assets' : 'a Liability') . ' account.', false, $field);
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The ' . $label . ' is a group account. Select one of its sub-accounts.', false, $field);
+    }
+}
+
+/**
+ * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction.
+ *
+ * @param PDO       $pdo Connection.
+ * @param list<int> $ids Account ids (any order, duplicates allowed).
+ *
+ * @return void
+ */
+function dt_lock_accounts(PDO $pdo, array $ids): void
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $i): bool => $i > 0)));
+    if ($ids === []) {
+        return;
+    }
+    sort($ids);
+    $marks  = [];
+    $params = [];
+    foreach ($ids as $k => $id) {
+        $marks[]          = ':a' . $k;
+        $params['a' . $k] = $id;
+    }
+    dt_q($pdo, 'SELECT accountid FROM accounts WHERE accountid IN (' . implode(', ', $marks) . ') ORDER BY accountid ASC FOR UPDATE', $params)->fetchAll();
 }
 
 /**
@@ -504,7 +705,7 @@ function dt_check_account(PDO $pdo, int $accountId): void
  * @param PDO $pdo       Connection.
  * @param int $paymentId Payment id.
  *
- * @return array<string,mixed> Payment row (paymentid, supplierid, purchaseid, amount).
+ * @return array<string,mixed> Payment row.
  *
  * @throws DtFail When not found.
  */
@@ -512,7 +713,8 @@ function dt_lock_payment(PDO $pdo, int $paymentId): array
 {
     $row = dt_q(
         $pdo,
-        'SELECT paymentid, supplierid, purchaseid, amount FROM payments WHERE paymentid = :id FOR UPDATE',
+        'SELECT paymentid, paidto, supplierid, customerid, lenderid, purchaseid, accountid, debitaccountid, amount
+           FROM payments WHERE paymentid = :id FOR UPDATE',
         ['id' => $paymentId]
     )->fetch();
     if (!is_array($row)) {
@@ -520,6 +722,21 @@ function dt_lock_payment(PDO $pdo, int $paymentId): array
     }
 
     return $row;
+}
+
+/**
+ * Id of the party of a payment row, by its type.
+ *
+ * @param array<string,mixed> $row Payment row (paidto, supplierid, customerid, lenderid).
+ *
+ * @return int Party id (0 when none).
+ */
+function dt_row_party_id(array $row): int
+{
+    $type = (string)($row['paidto'] ?? 'Supplier');
+    $id   = $type === 'Customer' ? ($row['customerid'] ?? null) : ($type === 'Lender' ? ($row['lenderid'] ?? null) : ($row['supplierid'] ?? null));
+
+    return $id !== null ? (int)$id : 0;
 }
 
 /**
@@ -542,15 +759,15 @@ function dt_lock_purchase(PDO $pdo, int $purchaseId): ?array
 }
 
 /**
- * Balance of a locked purchase in cents: totalamount - paidamount - payments (one payment can be left out), never below 0.
+ * Balance of a locked purchase in minor units: totalamount - paidamount - payments (one payment can be left out), never below 0.
  *
  * @param PDO                 $pdo      Connection.
  * @param array<string,mixed> $purchase Locked purchase row of dt_lock_purchase().
  * @param int                 $exclude  Payment id left out of the sum (0 = none).
  *
- * @return int Balance in cents.
+ * @return int Balance in minor units.
  */
-function dt_purchase_balance_cents(PDO $pdo, array $purchase, int $exclude): int
+function dt_purchase_balance_minor(PDO $pdo, array $purchase, int $exclude): int
 {
     $paid = dt_q(
         $pdo,
@@ -558,7 +775,165 @@ function dt_purchase_balance_cents(PDO $pdo, array $purchase, int $exclude): int
         ['p' => (int)$purchase['purchaseid'], 'x' => $exclude]
     )->fetchColumn();
 
-    return max(0, dt_cents($purchase['totalamount']) - dt_cents($purchase['paidamount']) - dt_cents($paid));
+    return max(0, dt_sum_to_minor((string)$purchase['totalamount']) - dt_sum_to_minor((string)$purchase['paidamount']) - dt_sum_to_minor((string)$paid));
+}
+
+/**
+ * What we owe a person, in signed minor units (positive = we owe them, negative = they owe us). One payment can be left out.
+ *   Supplier: purchases (total - paid at purchase) - payments to the supplier + receipts from the supplier.
+ *   Customer: the opposite of what the customer owes us (invoices - receipts - returns + refunds - deposit usages + payments to the customer).
+ *   Lender:   money received from the lender - payments to the lender (the loan still outstanding).
+ *
+ * @param PDO    $pdo  Connection.
+ * @param string $type Supplier | Customer | Lender.
+ * @param int    $id   Party id.
+ * @param int    $skip Payment id left out (0 = none).
+ *
+ * @return int Signed minor units.
+ */
+function dt_we_owe(PDO $pdo, string $type, int $id, int $skip = 0): int
+{
+    $sum = static fn (string $sql, array $p): int => dt_sum_to_minor((string)dt_q($pdo, $sql, $p)->fetchColumn());
+
+    if ($type === 'Supplier') {
+        return $sum('SELECT COALESCE(SUM(totalamount - paidamount), 0) FROM purchases WHERE supplierid = :id', ['id' => $id])
+            - $sum("SELECT COALESCE(SUM(amount), 0) FROM payments WHERE paidto = 'Supplier' AND supplierid = :id AND paymentid <> :skip", ['id' => $id, 'skip' => $skip])
+            + $sum("SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE receivedfrom = 'Supplier' AND supplierid = :id", ['id' => $id]);
+    }
+    if ($type === 'Lender') {
+        return $sum("SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE receivedfrom = 'Lender' AND lenderid = :id", ['id' => $id])
+            - $sum("SELECT COALESCE(SUM(amount), 0) FROM payments WHERE paidto = 'Lender' AND lenderid = :id AND paymentid <> :skip", ['id' => $id, 'skip' => $skip]);
+    }
+
+    $owes = $sum('SELECT COALESCE(SUM(totalamount), 0) FROM invoices WHERE customerid = :id', ['id' => $id])
+        - $sum("SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE receivedfrom = 'Customer' AND customerid = :id", ['id' => $id])
+        - $sum('SELECT COALESCE(SUM(totalamount), 0) FROM salereturns WHERE customerid = :id', ['id' => $id])
+        + $sum('SELECT COALESCE(SUM(amount), 0) FROM salerefunds WHERE customerid = :id', ['id' => $id])
+        - $sum('SELECT COALESCE(SUM(amount), 0) FROM customerdepositusages WHERE customerid = :id', ['id' => $id])
+        + $sum("SELECT COALESCE(SUM(amount), 0) FROM payments WHERE paidto = 'Customer' AND customerid = :id AND paymentid <> :skip", ['id' => $id, 'skip' => $skip]);
+
+    return -$owes;
+}
+
+/**
+ * Balance of one cash / bank account in signed minor units (see DT_BALANCE_SOURCES).
+ * A missing table or column (SQLSTATE 42S02 / 42S22) is logged and skipped.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return int Balance in minor units.
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_account_balance(PDO $pdo, int $accountId): int
+{
+    $balance = 0;
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $raw = dt_q($pdo, "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $accountId])->fetchColumn();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[payments balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $balance += $sign * dt_sum_to_minor((string)$raw);
+    }
+
+    return $balance;
+}
+
+/**
+ * Refuse a save that would leave the Paid From account with a negative balance (call after the change, inside the transaction).
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return void
+ *
+ * @throws DtFail When the balance would be negative.
+ */
+function dt_assert_balance_ok(PDO $pdo, int $accountId): void
+{
+    if ($accountId <= 0) {
+        return;
+    }
+    $balance = dt_account_balance($pdo, $accountId);
+    if ($balance >= 0) {
+        return;
+    }
+    $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
+    $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $accountId;
+    throw new DtFail('Cannot save: the balance of ' . $label . ' would be ' . dt_money_minor($balance) . '. There is not enough money in the account.', false, 'accountid');
+}
+
+/**
+ * Remove the journal entry (and its lines) of a payment. A missing journal table is logged and skipped.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $paymentId Payment id.
+ *
+ * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_journal_delete(PDO $pdo, int $paymentId): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype = :t AND e.sourceid = :s',
+            ['t' => DT_JOURNAL_SOURCE, 's' => $paymentId]
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => DT_JOURNAL_SOURCE, 's' => $paymentId]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[payments journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Post the balanced double entry of a payment (inside the payment transaction):
+ * Debit the debit account (skipbalance = 0), Credit the Paid From account (skipbalance = 1, the payments table already counts the cash).
+ *
+ * @param PDO    $pdo         Connection.
+ * @param int    $paymentId   Payment id.
+ * @param string $date        Entry date (Y-m-d).
+ * @param string $description Text.
+ * @param int    $debit       Debit account id.
+ * @param int    $credit      Paid From account id.
+ * @param int    $minor       Amount in minor units.
+ *
+ * @return void
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_journal_post(PDO $pdo, int $paymentId, string $date, string $description, int $debit, int $credit, int $minor): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => DT_JOURNAL_SOURCE, 's' => $paymentId, 'x' => mb_substr($description, 0, 255), 'a' => dt_minor_to_decimal($minor)]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => dt_minor_to_decimal($minor), 'cr' => '0.00', 'sk' => 0]);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => dt_minor_to_decimal($minor), 'sk' => 1]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[payments journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
 }
 
 /**
@@ -567,17 +942,18 @@ function dt_purchase_balance_cents(PDO $pdo, array $purchase, int $exclude): int
  * @param string $verb       added | updated | deleted.
  * @param int    $paymentId  Payment id.
  * @param int    $purchaseId Purchase id (0 = none).
- * @param string $supplier   Supplier name.
+ * @param string $to         Supplier | Customer | Lender.
+ * @param string $party      Party name.
  *
  * @return string Description.
  */
-function dt_payment_text(string $verb, int $paymentId, int $purchaseId, string $supplier): string
+function dt_payment_text(string $verb, int $paymentId, int $purchaseId, string $to, string $party): string
 {
-    return 'Payment ' . $verb . ': #' . $paymentId . ($purchaseId > 0 ? ' for purchase #' . $purchaseId : '') . ' ' . $supplier;
+    return 'Payment ' . $verb . ': #' . $paymentId . ($purchaseId > 0 ? ' for purchase #' . $purchaseId : '') . ' to ' . strtolower($to) . ' ' . $party;
 }
 
 /**
- * Write a payment activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard).
+ * Write a payment activity row (call before commit) with the signed-in user.
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -587,20 +963,10 @@ function dt_payment_text(string $verb, int $paymentId, int $purchaseId, string $
  */
 function dt_log_payment(PDO $pdo, string $action, string $text): void
 {
-    $uid = (int)($_SESSION['userid'] ?? $_SESSION['user_id'] ?? 0);
     dt_q(
         $pdo,
         'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
-        ['u' => $uid > 0 ? $uid : null, 'a' => $action, 'd' => mb_substr($text, 0, 255)]
-    );
-}
-
-function dt_log_payment_old(PDO $pdo, string $action, string $text): void
-{
-    dt_q(
-        $pdo,
-        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (NULL, :a, :d, NOW())',
-        ['a' => $action, 'd' => mb_substr($text, 0, 255)]
+        ['u' => dt_current_user_id(), 'a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
 }
 
@@ -609,7 +975,7 @@ function dt_log_payment_old(PDO $pdo, string $action, string $text): void
  * ============================================================== */
 
 /**
- * List payments (DataTables server-side).
+ * List payments (DataTables server-side). The debit account is the saved one, or (old payments) the one read from the journal entry.
  *
  * @param PDO $pdo Connection.
  *
@@ -628,9 +994,11 @@ function dt_act_list(PDO $pdo): array
         $search = trim((string)($_POST['search']['value'] ?? ''));
     }
 
+    $party = "CASE p.paidto WHEN 'Customer' THEN c.name WHEN 'Lender' THEN l.name ELSE s.name END";
+
     $orderMap = [
-        1 => 'p.paymentid', 2 => 's.name', 3 => 'p.purchaseid',
-        4 => 'a.accountname', 5 => 'p.amount', 6 => 'p.paymentdate',
+        1 => 'p.paymentid', 2 => 'p.paidto', 3 => $party, 4 => 'p.purchaseid', 5 => 'a.accountname',
+        6 => 'da.accountname', 7 => 'p.amount', 8 => 'p.paymentdate',
     ];
     $colIdx = 1;
     $dir    = 'DESC';
@@ -640,9 +1008,14 @@ function dt_act_list(PDO $pdo): array
     }
     $orderCol = $orderMap[$colIdx] ?? 'p.paymentid';
 
-    $from = 'FROM payments p
-             JOIN suppliers s ON s.supplierid = p.supplierid
-             LEFT JOIN accounts a ON a.accountid = p.accountid';
+    $from = "FROM payments p
+             LEFT JOIN suppliers s ON s.supplierid = p.supplierid
+             LEFT JOIN customers c ON c.customerid = p.customerid
+             LEFT JOIN lenders l ON l.lenderid = p.lenderid
+             LEFT JOIN accounts a ON a.accountid = p.accountid
+             LEFT JOIN journalentries je ON je.sourcetype = '" . DT_JOURNAL_SOURCE . "' AND je.sourceid = p.paymentid
+             LEFT JOIN journallines jl ON jl.journalentryid = je.journalentryid AND jl.skipbalance = 0
+             LEFT JOIN accounts da ON da.accountid = COALESCE(p.debitaccountid, jl.accountid)";
 
     $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM payments')->fetchColumn();
 
@@ -651,14 +1024,16 @@ function dt_act_list(PDO $pdo): array
     if ($search !== '') {
         $like    = '%' . addcslashes($search, '\\%_') . '%';
         $likeNum = '%' . addcslashes(str_replace(',', '', $search), '\\%_') . '%';
-        $where   = 'WHERE (CAST(p.paymentid AS CHAR) LIKE :s1
-                      OR s.name LIKE :s2
-                      OR CAST(p.purchaseid AS CHAR) LIKE :s3
-                      OR CONCAT(COALESCE(a.code, \'\'), \' \', COALESCE(a.accountname, \'\')) LIKE :s4
-                      OR CAST(ROUND(p.amount, 2) AS CHAR) LIKE :s5
-                      OR CAST(p.paymentdate AS CHAR) LIKE :s6
-                      OR p.note LIKE :s7)';
-        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $like, 's7' => $like];
+        $where   = "WHERE (CAST(p.paymentid AS CHAR) LIKE :s1
+                      OR p.paidto LIKE :s2
+                      OR {$party} LIKE :s3
+                      OR CAST(p.purchaseid AS CHAR) LIKE :s4
+                      OR CONCAT(COALESCE(a.code, ''), ' ', COALESCE(a.accountname, '')) LIKE :s5
+                      OR CONCAT(COALESCE(da.code, ''), ' ', COALESCE(da.accountname, '')) LIKE :s6
+                      OR CAST(ROUND(p.amount, 2) AS CHAR) LIKE :s7
+                      OR CAST(p.paymentdate AS CHAR) LIKE :s8
+                      OR p.note LIKE :s9)";
+        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $like, 's6' => $like, 's7' => $likeNum, 's8' => $like, 's9' => $like];
     }
 
     $recordsFiltered = (int)dt_q($pdo, "SELECT COUNT(*) {$from} {$where}", $params)->fetchColumn();
@@ -666,8 +1041,10 @@ function dt_act_list(PDO $pdo): array
     $limit = $length > 0 ? ' LIMIT ' . $length . ' OFFSET ' . $start : '';
     $rows  = dt_q(
         $pdo,
-        "SELECT p.paymentid, p.supplierid, s.name AS suppliername, p.purchaseid, p.accountid,
-                a.code AS accountcode, a.accountname, p.amount, p.paymentdate, p.note
+        "SELECT p.paymentid, p.paidto, p.supplierid, p.customerid, p.lenderid, {$party} AS partyname, p.purchaseid,
+                p.accountid, a.code AS accountcode, a.accountname,
+                da.accountid AS debitaccountid, da.code AS debitcode, da.accountname AS debitaccountname,
+                p.amount, p.paymentdate, p.note
            {$from} {$where}
        ORDER BY {$orderCol} {$dir}, p.paymentid DESC" . $limit,
         $params
@@ -675,16 +1052,21 @@ function dt_act_list(PDO $pdo): array
 
     $data = [];
     foreach ($rows as $r) {
-        $data[] = [
-            'paymentid'    => (int)$r['paymentid'],
-            'supplierid'   => (int)$r['supplierid'],
-            'suppliername' => (string)($r['suppliername'] ?? ''),
-            'purchaseid'   => $r['purchaseid'] !== null ? (int)$r['purchaseid'] : null,
-            'accountid'    => $r['accountid'] !== null ? (int)$r['accountid'] : null,
-            'accountname'  => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
-            'amount'       => round((float)$r['amount'], 2),
-            'paymentdate'  => substr((string)$r['paymentdate'], 0, 10),
-            'note'         => (string)($r['note'] ?? ''),
+        $type    = (string)$r['paidto'];
+        $partyId = $type === 'Customer' ? $r['customerid'] : ($type === 'Lender' ? $r['lenderid'] : $r['supplierid']);
+        $data[]  = [
+            'paymentid'      => (int)$r['paymentid'],
+            'paidto'         => $type,
+            'partyid'        => $partyId !== null ? (int)$partyId : 0,
+            'partyname'      => (string)($r['partyname'] ?? ''),
+            'purchaseid'     => $r['purchaseid'] !== null ? (int)$r['purchaseid'] : null,
+            'accountid'      => $r['accountid'] !== null ? (int)$r['accountid'] : 0,
+            'accountname'    => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
+            'debitaccountid' => $r['debitaccountid'] !== null ? (int)$r['debitaccountid'] : 0,
+            'debitname'      => trim((string)($r['debitcode'] ?? '') . ' ' . (string)($r['debitaccountname'] ?? '')),
+            'amount'         => dt_minor_to_decimal(dt_sum_to_minor((string)$r['amount'])),
+            'paymentdate'    => substr((string)$r['paymentdate'], 0, 10),
+            'note'           => (string)($r['note'] ?? ''),
         ];
     }
 
@@ -712,24 +1094,24 @@ function dt_act_purchases(PDO $pdo): array
 
     $rows = dt_q(
         $pdo,
-        'SELECT t.purchaseid, t.purchasedate, t.balance
-           FROM (SELECT p.purchaseid, p.purchasedate,
-                        p.totalamount - p.paidamount - COALESCE((SELECT SUM(y.amount) FROM payments y
-                                                                  WHERE y.purchaseid = p.purchaseid AND y.paymentid <> :pid), 0) AS balance
-                   FROM purchases p
-                  WHERE p.supplierid = :sid) t
-          WHERE t.balance > 0.004 OR t.purchaseid = :cur
-       ORDER BY t.purchaseid DESC',
-        ['pid' => $paymentId, 'sid' => $supplierId, 'cur' => $current]
+        'SELECT p.purchaseid, p.purchasedate, p.totalamount, p.paidamount,
+                COALESCE((SELECT SUM(y.amount) FROM payments y WHERE y.purchaseid = p.purchaseid AND y.paymentid <> :pid), 0) AS paidlater
+           FROM purchases p
+          WHERE p.supplierid = :sid
+       ORDER BY p.purchaseid DESC',
+        ['pid' => $paymentId, 'sid' => $supplierId]
     )->fetchAll();
 
     $out = [];
     foreach ($rows as $r) {
-        $balance = max(0.0, round((float)$r['balance'], 2));
-        $out[]   = [
+        $balance = max(0, dt_sum_to_minor((string)$r['totalamount']) - dt_sum_to_minor((string)$r['paidamount']) - dt_sum_to_minor((string)$r['paidlater']));
+        if ($balance <= 0 && (int)$r['purchaseid'] !== $current) {
+            continue;
+        }
+        $out[] = [
             'purchaseid' => (int)$r['purchaseid'],
-            'balance'    => $balance,
-            'label'      => '#' . (int)$r['purchaseid'] . ' - ' . substr((string)$r['purchasedate'], 0, 10) . ' - balance ' . dt_money($balance),
+            'balance'    => round($balance / 100, 2),
+            'label'      => '#' . (int)$r['purchaseid'] . ' - ' . substr((string)$r['purchasedate'], 0, 10) . ' - balance ' . dt_money_minor($balance),
         ];
     }
 
@@ -737,8 +1119,33 @@ function dt_act_purchases(PDO $pdo): array
 }
 
 /**
- * Add (id = 0) or edit a payment (one transaction).
- * Lock order: the payment being edited first, then the chosen purchase (before its balance is read).
+ * AJAX: hint text with what we owe the selected person (the payment being edited is left out).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ */
+function dt_act_balance(PDO $pdo): array
+{
+    $type  = (string)($_POST['paidto'] ?? '');
+    $party = (int)($_POST['partyid'] ?? 0);
+    if (!in_array($type, DT_PARTY_TYPES, true) || $party <= 0) {
+        return dt_fail('Select a person first.');
+    }
+    $owe = dt_we_owe($pdo, $type, $party, max(0, (int)($_POST['paymentid'] ?? 0)));
+
+    $text = match ($type) {
+        'Customer' => $owe >= 0 ? 'We owe customer: ' . dt_money_minor($owe) : 'Customer owes us: ' . dt_money_minor(-$owe),
+        'Lender'   => $owe >= 0 ? 'Loan outstanding: ' . dt_money_minor($owe) : 'Paid more than borrowed: ' . dt_money_minor(-$owe),
+        default    => $owe >= 0 ? 'We owe supplier: ' . dt_money_minor($owe) : 'Supplier holds our advance: ' . dt_money_minor(-$owe),
+    };
+
+    return ['success' => true, 'text' => $text];
+}
+
+/**
+ * Add (id = 0) or edit a payment with its double entry (one transaction).
+ * Lock order: the payment being edited first, then the person, then the chosen purchase (before its balance is read), then the accounts.
  *
  * @param PDO $pdo Connection.
  *
@@ -751,67 +1158,117 @@ function dt_act_save(PDO $pdo): array
     $d = dt_read_payment_input();
 
     return dt_transaction(static function (PDO $pdo) use ($d): array {
+        $old = null;
         if ($d['id'] > 0) {
-            dt_lock_payment($pdo, $d['id']);
+            $old = dt_lock_payment($pdo, $d['id']);
         }
 
-        $supplierName = dt_supplier_name($pdo, $d['supplier']);
-        if ($supplierName === null) {
-            throw new DtFail('The selected supplier does not exist.', false, 'supplierid');
-        }
-        dt_check_account($pdo, $d['account']);
+        /* Lock the person first, so two payments cannot use the same balance. */
+        [$pTable, $pCol] = dt_party_table($d['to']);
+        dt_q($pdo, "SELECT `{$pCol}` FROM `{$pTable}` WHERE `{$pCol}` = :id FOR UPDATE", ['id' => $d['party']])->fetchAll();
+        $partyName = dt_party_name($pdo, $d['to'], $d['party']);
 
+        dt_check_posting_account($pdo, $d['account'], 'Assets', 'Paid From account', 'accountid');
+        dt_check_posting_account($pdo, $d['debit'], $d['to'] === 'Customer' ? 'Assets' : 'Liability', 'debit account', 'debitaccountid');
+
+        /* Supplier payment linked to a purchase: the amount cannot be higher than the purchase balance. */
         if ($d['purchase'] > 0) {
             $purchase = dt_lock_purchase($pdo, $d['purchase']);
-            if ($purchase === null || (int)$purchase['supplierid'] !== $d['supplier']) {
+            if ($purchase === null || (int)$purchase['supplierid'] !== $d['party']) {
                 throw new DtFail('The selected purchase does not belong to this supplier.', false, 'purchaseid');
             }
             if ($d['date'] < substr((string)$purchase['purchasedate'], 0, 10)) {
                 throw new DtFail('The payment date cannot be before the purchase date.', false, 'paymentdate');
             }
-            $balance = dt_purchase_balance_cents($pdo, $purchase, $d['id']);
-            if ($d['cents'] > $balance) {
-                throw new DtFail('Amount exceeds the purchase balance (' . dt_money($balance / 100) . ').', false, 'amount');
+            $balance = dt_purchase_balance_minor($pdo, $purchase, $d['id']);
+            if ($d['minor'] > $balance) {
+                throw new DtFail('Amount exceeds the purchase balance (' . dt_money_minor($balance) . ').', false, 'amount');
             }
         }
 
+        $oldMinor   = $old !== null ? dt_decimal_to_minor(dt_minor_to_decimal(dt_sum_to_minor((string)$old['amount']))) : 0;
+        $oldAccount = $old !== null ? (int)($old['accountid'] ?? 0) : 0;
+        $oldDebit   = $old !== null ? (int)($old['debitaccountid'] ?? 0) : 0;
+
+        /* Customer payment: not more than we owe the customer. An edit that keeps the same person and does not raise the amount is always allowed. */
+        if ($d['to'] === 'Customer') {
+            $notRaised = $old !== null
+                && (string)$old['paidto'] === $d['to']
+                && dt_row_party_id($old) === $d['party']
+                && $d['minor'] <= $oldMinor;
+            if (!$notRaised) {
+                $owe = dt_we_owe($pdo, 'Customer', $d['party'], $d['id']);
+                if ($d['minor'] > $owe) {
+                    throw new DtFail('Amount is higher than what we owe ' . $partyName . ' (' . dt_money_minor(max(0, $owe)) . ').', false, 'amount');
+                }
+            }
+        }
+
+        dt_lock_accounts($pdo, [$oldAccount, $oldDebit, $d['account'], $d['debit']]);
+
         $values = [
-            's' => $d['supplier'],
-            'p' => $d['purchase'] > 0 ? $d['purchase'] : null,
-            'a' => $d['account'],
-            'm' => dt_f2($d['amount']),
-            'd' => $d['date'],
-            'n' => $d['note'],
+            'f'  => $d['to'],
+            's'  => $d['to'] === 'Supplier' ? $d['party'] : null,
+            'c'  => $d['to'] === 'Customer' ? $d['party'] : null,
+            'l'  => $d['to'] === 'Lender' ? $d['party'] : null,
+            'p'  => $d['purchase'] > 0 ? $d['purchase'] : null,
+            'a'  => $d['account'],
+            'dx' => $d['debit'],
+            'm'  => dt_minor_to_decimal($d['minor']),
+            'd'  => $d['date'],
+            'n'  => $d['note'],
         ];
 
         if ($d['id'] > 0) {
             dt_q(
                 $pdo,
                 'UPDATE payments
-                    SET supplierid = :s, purchaseid = :p, accountid = :a, amount = :m, paymentdate = :d, note = :n
+                    SET paidto = :f, supplierid = :s, customerid = :c, lenderid = :l, purchaseid = :p,
+                        accountid = :a, debitaccountid = :dx, amount = :m, paymentdate = :d, note = :n
                   WHERE paymentid = :id',
                 $values + ['id' => $d['id']]
             );
-            dt_log_payment($pdo, 'Update', dt_payment_text('updated', $d['id'], $d['purchase'], $supplierName));
+            $paymentId = $d['id'];
+            dt_journal_delete($pdo, $paymentId);
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO payments (paidto, supplierid, customerid, lenderid, purchaseid, accountid, debitaccountid, amount, paymentdate, note)
+                 VALUES (:f, :s, :c, :l, :p, :a, :dx, :m, :d, :n)',
+                $values
+            );
+            $paymentId = (int)$pdo->lastInsertId();
+        }
+
+        // Double entry: Debit the debit account, Credit the Paid From account.
+        dt_journal_post(
+            $pdo,
+            $paymentId,
+            $d['date'],
+            'Payment #' . $paymentId . ' to ' . strtolower($d['to']) . ' ' . $partyName . ($d['purchase'] > 0 ? ' (purchase #' . $d['purchase'] . ')' : ''),
+            $d['debit'],
+            $d['account'],
+            $d['minor']
+        );
+
+        // Cash rule: money taken out of the Paid From account must not make it negative.
+        if ($old === null || $oldAccount !== $d['account'] || $d['minor'] > $oldMinor) {
+            dt_assert_balance_ok($pdo, $d['account']);
+        }
+
+        if ($d['id'] > 0) {
+            dt_log_payment($pdo, 'Update', dt_payment_text('updated', $paymentId, $d['purchase'], $d['to'], $partyName));
 
             return ['success' => true, 'message' => 'Payment updated successfully.'];
         }
-
-        dt_q(
-            $pdo,
-            'INSERT INTO payments (supplierid, purchaseid, accountid, amount, paymentdate, note)
-             VALUES (:s, :p, :a, :m, :d, :n)',
-            $values
-        );
-        $paymentId = (int)$pdo->lastInsertId();
-        dt_log_payment($pdo, 'Add', dt_payment_text('added', $paymentId, $d['purchase'], $supplierName));
+        dt_log_payment($pdo, 'Add', dt_payment_text('added', $paymentId, $d['purchase'], $d['to'], $partyName));
 
         return ['success' => true, 'message' => 'Payment added successfully.'];
     });
 }
 
 /**
- * Delete a payment (one transaction). Always allowed.
+ * Delete a payment and its journal entry (one transaction). Always allowed: the money goes back to the account.
  *
  * @param PDO $pdo Connection.
  *
@@ -826,11 +1283,20 @@ function dt_act_delete(PDO $pdo): array
     return dt_transaction(static function (PDO $pdo) use ($paymentId): array {
         $p = dt_lock_payment($pdo, $paymentId);
 
-        $purchaseId   = $p['purchaseid'] !== null ? (int)$p['purchaseid'] : 0;
-        $supplierName = dt_supplier_name($pdo, (int)$p['supplierid']) ?? '';
+        $type       = (string)($p['paidto'] ?? 'Supplier');
+        $purchaseId = $p['purchaseid'] !== null ? (int)$p['purchaseid'] : 0;
+        $partyId    = dt_row_party_id($p);
+        $partyName  = '';
+        try {
+            $partyName = $partyId > 0 ? dt_party_name($pdo, $type, $partyId) : '';
+        } catch (DtFail $e) {
+            $partyName = '';
+        }
+        dt_lock_accounts($pdo, [(int)($p['accountid'] ?? 0), (int)($p['debitaccountid'] ?? 0)]);
 
+        dt_journal_delete($pdo, $paymentId);
         dt_q($pdo, 'DELETE FROM payments WHERE paymentid = :id', ['id' => $paymentId]);
-        dt_log_payment($pdo, 'Delete', dt_payment_text('deleted', $paymentId, $purchaseId, $supplierName));
+        dt_log_payment($pdo, 'Delete', dt_payment_text('deleted', $paymentId, $purchaseId, $type, $partyName));
 
         return ['success' => true, 'message' => 'Payment deleted successfully.'];
     });
@@ -847,8 +1313,11 @@ function dt_handle_post(): never
         dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
     }
 
-    $handlers = ['list' => 'dt_act_list', 'purchases' => 'dt_act_purchases', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete'];
-    $action   = (string)($_POST['action'] ?? '');
+    $handlers = [
+        'list' => 'dt_act_list', 'purchases' => 'dt_act_purchases', 'balance' => 'dt_act_balance',
+        'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
+    ];
+    $action = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
         dt_json(dt_fail('Unknown action.'), 400);
     }
@@ -867,7 +1336,10 @@ function dt_handle_post(): never
     } catch (PDOException $e) {
         dt_log_error('[payments ' . $action . '] ' . dt_describe_throwable($e));
         if ($action === 'save' && $e->getCode() === '23000') {
-            dt_json(dt_fail('The selected supplier, purchase or account no longer exists.'));
+            dt_json(dt_fail('The selected person, purchase or account no longer exists.'));
+        }
+        if ($e->getCode() === '42S22') {
+            dt_json(dt_fail('The payments table is missing the new columns. Reload the page and run the shown SQL.'));
         }
         dt_json(dt_fail('Server error. Please try again.'), 500);
     } catch (Throwable $e) {
@@ -877,38 +1349,147 @@ function dt_handle_post(): never
 }
 
 /* ================================================================
- * 5. PAGE DATA (suppliers and paying accounts)
+ * 5. PAGE DATA (schema check, parties, account choices)
  * ============================================================== */
 
 /**
- * Suppliers for the select, ordered by name.
+ * Whether the payments table already has the columns of this page.
  *
  * @param PDO $pdo Connection.
  *
- * @return array<int,array<string,mixed>> Rows (supplierid, name).
+ * @return bool True when ready.
  */
-function dt_load_suppliers(PDO $pdo): array
+function dt_schema_ready(PDO $pdo): bool
 {
-    return dt_q($pdo, 'SELECT supplierid, name FROM suppliers ORDER BY name ASC')->fetchAll();
+    try {
+        dt_q($pdo, 'SELECT paidto, customerid, lenderid, debitaccountid FROM payments LIMIT 0');
+
+        return true;
+    } catch (PDOException $e) {
+        if ($e->getCode() === '42S22') {
+            return false;
+        }
+        throw $e;
+    }
 }
 
 /**
- * Paying accounts: active Assets sub-accounts, sorted naturally by code.
+ * Suppliers, customers and lenders for the party select (Walk-in and None excluded), ordered by name.
  *
  * @param PDO $pdo Connection.
  *
- * @return array<int,array<string,mixed>> Rows (accountid, code, accountname).
+ * @return array<string,list<array{id:int,name:string}>> Parties per type.
  */
-function dt_load_accounts(PDO $pdo): array
+function dt_load_parties(PDO $pdo): array
 {
-    $rows = dt_q(
-        $pdo,
-        "SELECT accountid, code, accountname FROM accounts
-          WHERE accounttype = 'Assets' AND parentaccountid IS NOT NULL AND status = 'ON'"
-    )->fetchAll();
+    $map = static function (array $rows): array {
+        $out = [];
+        foreach ($rows as $r) {
+            $out[] = ['id' => (int)$r['id'], 'name' => (string)$r['name']];
+        }
+
+        return $out;
+    };
+
+    return [
+        'Supplier' => $map(dt_q($pdo, 'SELECT supplierid AS id, name FROM suppliers WHERE LOWER(name) <> LOWER(:n) ORDER BY name ASC', ['n' => BF_NO_SUPPLIER_NAME])->fetchAll()),
+        'Customer' => $map(dt_q($pdo, 'SELECT customerid AS id, name FROM customers WHERE LOWER(name) <> LOWER(:w) ORDER BY name ASC', ['w' => BF_WALKIN_NAME])->fetchAll()),
+        'Lender'   => $map(dt_q($pdo, 'SELECT lenderid AS id, name FROM lenders ORDER BY name ASC')->fetchAll()),
+    ];
+}
+
+/**
+ * Active posting (leaf) accounts of the Chart of Accounts, sorted naturally by code.
+ * accountrole and dropdownroles are optional columns: a missing column counts as empty.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return list<array<string,mixed>> Rows (accountid, code, accountname, accounttype, accountrole, dropdownroles).
+ */
+function dt_load_leaf_accounts(PDO $pdo): array
+{
+    $sql = "SELECT a.accountid, a.code, a.accountname, a.accounttype, %s AS accountrole, %s AS dropdownroles
+              FROM accounts a
+             WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability')
+               AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)";
+    try {
+        $rows = dt_q($pdo, sprintf($sql, 'a.accountrole', 'a.dropdownroles'))->fetchAll();
+    } catch (PDOException $e) {
+        if ($e->getCode() !== '42S22') {
+            throw $e;
+        }
+        $rows = dt_q($pdo, sprintf($sql, 'NULL', 'NULL'))->fetchAll();
+    }
     usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
 
     return $rows;
+}
+
+/**
+ * Account choices for the modal.
+ *   accounts (Paid From, credit): Assets posting accounts; only the ones ticked "paidfrom" when any is ticked,
+ *                                 otherwise every Assets posting account that is not inventory or receivable.
+ *   debits   (debit): Supplier = payable accounts (Liability), or every Liability posting account when none is marked payable;
+ *                     Customer = receivable accounts (Assets); Lender = every Liability posting account (loan accounts).
+ *   defaults: preselected debit account per type (0 = none).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{accounts:list<array{id:int,label:string}>,debits:array<string,list<array{id:int,label:string}>>,defaults:array<string,int>} Choices.
+ */
+function dt_load_account_choices(PDO $pdo): array
+{
+    $tick = static fn (array $r, string $key): bool => in_array($key, array_map('trim', explode(',', strtolower((string)($r['dropdownroles'] ?? '')))), true);
+    $has  = static fn (array $r, string $word): bool => stripos((string)$r['accountname'], $word) !== false;
+    $role = static fn (array $r, string $key): bool => strtolower(trim((string)($r['accountrole'] ?? ''))) === $key;
+    $item = static fn (array $r): array => ['id' => (int)$r['accountid'], 'label' => trim((string)$r['code'] . ' ' . (string)$r['accountname'])];
+
+    $rows        = dt_load_leaf_accounts($pdo);
+    $assets      = [];
+    $paidFrom    = [];
+    $receivable  = [];
+    $payable     = [];
+    $liabilities = [];
+    $loans       = [];
+    foreach ($rows as $r) {
+        if ((string)$r['accounttype'] === 'Assets') {
+            $assets[] = $r;
+            if ($tick($r, 'paidfrom')) {
+                $paidFrom[] = $r;
+            }
+            if ($role($r, 'receivable') || $tick($r, 'receivable') || $has($r, 'receivable')) {
+                $receivable[] = $r;
+            }
+            continue;
+        }
+        $liabilities[] = $r;
+        if ($role($r, 'payable') || $tick($r, 'payable') || $has($r, 'payable')) {
+            $payable[] = $r;
+        }
+        if ($role($r, 'loan') || $tick($r, 'loan') || $has($r, 'loan')) {
+            $loans[] = $r;
+        }
+    }
+
+    $from = $paidFrom !== []
+        ? $paidFrom
+        : array_values(array_filter($assets, static fn (array $r): bool => !$has($r, 'inventory') && !$has($r, 'receivable')));
+
+    $supplierList = $payable !== [] ? $payable : $liabilities;
+
+    return [
+        'accounts' => array_map($item, $from),
+        'debits'   => [
+            'Supplier' => array_map($item, $supplierList),
+            'Customer' => array_map($item, $receivable),
+            'Lender'   => array_map($item, $liabilities),
+        ],
+        'defaults' => [
+            'Supplier' => $payable !== [] ? (int)$payable[0]['accountid'] : 0,
+            'Customer' => $receivable !== [] ? (int)$receivable[0]['accountid'] : 0,
+            'Lender'   => $loans !== [] ? (int)$loans[0]['accountid'] : ($liabilities !== [] ? (int)$liabilities[0]['accountid'] : 0),
+        ],
+    ];
 }
 
 /* ================================================================
@@ -1098,6 +1679,16 @@ body.enlarged .brand-text { display: none; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
+.helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); min-height: 19px; }
+.journal-hint { border-left: 3px solid var(--brand-accent); background: var(--surface); padding: 8px 12px; font-size: 13px; color: var(--text); }
+.journal-hint strong { color: var(--brand-primary); }
+.setup-sql { background: var(--surface); border: 1px solid var(--line); padding: 12px; font-size: 13px; white-space: pre-wrap; word-break: break-word; margin: 10px 0 0; }
+
+/* ===== Badges ===== */
+.badge { display: inline-block; padding: 2px 8px; font-size: 12px; font-weight: 600; line-height: 1.5; color: #ffffff; border-radius: 0; }
+.badge-customer { background: var(--info); }
+.badge-supplier { background: var(--warning); }
+.badge-lender { background: var(--brand-primary); }
 
 /* ===== Select2 ===== */
 .select2-container { width: 100% !important; }
@@ -1123,7 +1714,7 @@ select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-c
 .modal-header .close:hover { opacity: 1; color: #ffffff; }
 .modal-footer { border-top: 1px solid var(--line); padding: 10px 20px; }
 
-/* ===== DataTable ===== */
+/* ===== DataTables ===== */
 #paymentsTable { width: 100% !important; font-size: 14px; }
 #paymentsTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
 #paymentsTable td { vertical-align: middle; }
@@ -1191,6 +1782,7 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
 CSS;
 }
+
 
 /**
  * Print the open part of the page: head, CSS, topbar, sidebar, content start.
@@ -1278,21 +1870,21 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
-            $isAccounting = ($key === 'accounting'); ?>
+        <?php foreach ($p['nav'] as $item):
+            $isAccounting = ($item['key'] === 'accounting'); ?>
             <li>
-                <?php if ($subs): ?>
-                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($label) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($key) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span><?= dt_icon('caret') ?>
+                <?php if ($item['subs']): ?>
+                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($item['label']) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($item['key']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span><?= dt_icon('caret') ?>
                     </button>
-                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($key) ?>">
-                        <?php foreach ($subs as [$subLabel, $subPage]): ?>
-                            <a href="<?= dt_e($subPage) ?>"<?= ($isAccounting && $subPage === 'payments.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($subLabel) ?></span></a>
+                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($item['key']) ?>">
+                        <?php foreach ($item['subs'] as $sub): ?>
+                            <a href="<?= dt_e($sub['page']) ?>"<?= ($isAccounting && $sub['page'] === 'payments.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($sub['label']) ?></span></a>
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
+                    <a href="<?= dt_e($item['page']) ?>" title="<?= dt_e($item['label']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span>
                     </a>
                 <?php endif; ?>
             </li>
@@ -1354,9 +1946,11 @@ function dt_view_list(): void
                     <tr>
                       <th class="px60">#</th>
                       <th>Payment</th>
-                      <th>Supplier</th>
+                      <th>Paid To</th>
+                      <th>Name</th>
                       <th>Purchase</th>
-                      <th>Account</th>
+                      <th>Paid From (Credit)</th>
+                      <th>Debit Account</th>
                       <th class="text-right">Amount</th>
                       <th>Date</th>
                       <th class="px120 text-center">Action</th>
@@ -1372,19 +1966,40 @@ function dt_view_list(): void
 }
 
 /**
- * Add / edit payment modal.
- *
- * @param array<int,array<string,mixed>> $suppliers Suppliers.
- * @param array<int,array<string,mixed>> $accounts  Paying accounts.
- * @param string                         $today     Today (Y-m-d).
+ * Setup card shown while the payments table still has the old structure.
  *
  * @return void
  */
-function dt_modal_payment(array $suppliers, array $accounts, string $today): void
+function dt_view_setup(): void
+{
+    ?>
+        <div class="row">
+          <div class="col-12 mb-4">
+            <div class="card">
+              <div class="card-body">
+                <h2 class="header-title mb-2">Database update needed</h2>
+                <p class="mb-0">Payments now support suppliers, customers and lenders with double entry. Run this SQL once in phpMyAdmin (database <b>bushrafarmingandlivestock</b>), then refresh this page. Existing payments are kept as supplier payments.</p>
+                <pre class="setup-sql"><?= dt_e(DT_SETUP_SQL) ?></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+<?php
+}
+
+/**
+ * Add / edit payment modal.
+ *
+ * @param array<int,array{id:int,label:string}> $accounts Paid From (cash / bank) accounts.
+ * @param string                                $today    Today (Y-m-d).
+ *
+ * @return void
+ */
+function dt_modal_payment(array $accounts, string $today): void
 {
     ?>
   <div class="modal fade" id="paymentModal" tabindex="-1" role="dialog" aria-labelledby="paymentModalTitle" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-dialog modal-lg modal-dialog-centered" role="document">
       <form class="modal-content" id="paymentForm" novalidate autocomplete="off">
         <div class="modal-header">
           <h5 class="modal-title" id="paymentModalTitle">Add Payment</h5>
@@ -1392,38 +2007,57 @@ function dt_modal_payment(array $suppliers, array $accounts, string $today): voi
         </div>
         <div class="modal-body">
           <input type="hidden" id="pId" value="0">
-          <div class="form-group">
-            <label for="pSupplier">Supplier <span class="req">*</span></label>
-            <select class="form-control" id="pSupplier" required>
-              <option value="">Select supplier</option>
-              <?php foreach ($suppliers as $s): ?>
-                <option value="<?= (int)$s['supplierid'] ?>"><?= dt_e($s['name']) ?></option>
-              <?php endforeach; ?>
-            </select>
-            <div class="invalid-feedback" id="pSupplierFb">Supplier is required.</div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="pTo">Paid To <span class="req">*</span></label>
+              <select class="form-control" id="pTo" required>
+                <?php foreach (DT_PARTY_TYPES as $t): ?>
+                  <option value="<?= dt_e($t) ?>"><?= dt_e($t) ?></option>
+                <?php endforeach; ?>
+              </select>
+              <div class="invalid-feedback" id="pToFb">Select who the money was paid to.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="pParty"><span id="pPartyName">Supplier</span> <span class="req">*</span></label>
+              <select class="form-control" id="pParty" required>
+                <option value="">Select supplier</option>
+              </select>
+              <div class="invalid-feedback" id="pPartyFb">Supplier is required.</div>
+              <div class="helper-line" id="pBalance" aria-live="polite"></div>
+            </div>
           </div>
-          <div class="form-group">
+          <div class="form-group" id="pPurchaseGroup">
             <label for="pPurchase">Purchase</label>
             <select class="form-control" id="pPurchase">
               <option value="">No purchase</option>
             </select>
             <div class="invalid-feedback" id="pPurchaseFb">The selected purchase does not belong to this supplier.</div>
           </div>
-          <div class="form-group">
-            <label for="pAccount">Account <span class="req">*</span></label>
-            <select class="form-control" id="pAccount" required>
-              <option value="">Select account</option>
-              <?php foreach ($accounts as $a): ?>
-                <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
-              <?php endforeach; ?>
-            </select>
-            <div class="invalid-feedback" id="pAccountFb">Account is required.</div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="pAccount">Paid From Account (Credit) <span class="req">*</span></label>
+              <select class="form-control" id="pAccount" required>
+                <option value="">Select account</option>
+                <?php foreach ($accounts as $a): ?>
+                  <option value="<?= (int)$a['id'] ?>"><?= dt_e($a['label']) ?></option>
+                <?php endforeach; ?>
+              </select>
+              <div class="invalid-feedback" id="pAccountFb">Paid From account is required.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="pDebit">Debit Account <span class="req">*</span></label>
+              <select class="form-control" id="pDebit" required>
+                <option value="">Select account</option>
+              </select>
+              <div class="helper-line" id="pDebitHelp"></div>
+              <div class="invalid-feedback" id="pDebitFb">Debit account is required.</div>
+            </div>
           </div>
           <div class="form-row">
             <div class="form-group col-md-6">
               <label for="pAmount">Amount <span class="req">*</span></label>
-              <input type="number" class="form-control" id="pAmount" step="0.01" min="0.01" required>
-              <div class="invalid-feedback" id="pAmountFb">Enter an amount greater than 0.</div>
+              <input type="number" class="form-control" id="pAmount" step="0.01" min="0.01" max="999999999.99" inputmode="decimal" required>
+              <div class="invalid-feedback" id="pAmountFb">Enter an amount greater than 0, with up to 2 decimals.</div>
             </div>
             <div class="form-group col-md-6">
               <label for="pDate">Date <span class="req">*</span></label>
@@ -1431,11 +2065,12 @@ function dt_modal_payment(array $suppliers, array $accounts, string $today): voi
               <div class="invalid-feedback" id="pDateFb">Date is required.</div>
             </div>
           </div>
-          <div class="form-group mb-0">
+          <div class="form-group">
             <label for="pNote">Note</label>
             <input type="text" class="form-control" id="pNote" maxlength="<?= DT_MAX_NOTE ?>">
             <div class="invalid-feedback" id="pNoteFb">The note is too long.</div>
           </div>
+          <div class="journal-hint" id="pJournal" hidden></div>
         </div>
         <div class="modal-footer">
           <button type="submit" class="btn btn-success btn-sm" id="btnSavePayment"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
@@ -1478,12 +2113,14 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401); no Payments permission = 403 page.
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (Accounting > Payments = menu 7, submenu 3) = 403 page (POST = JSON 403).
  * ============================================================== */
+
+dt_security_headers();
 
 dt_require_login();
 dt_require_permission(7, 3);
-dt_security_headers();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1502,18 +2139,22 @@ $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
 $userName   = trim((string)($_SESSION['name'] ?? ''));
 $userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
-$userNameOld = 'Administrator';
 $initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $today      = date('Y-m-d');
 
-$suppliers = [];
-$accounts  = [];
+$ready   = false;
+$parties = [];
+$choices = ['accounts' => [], 'debits' => ['Supplier' => [], 'Customer' => [], 'Lender' => []], 'defaults' => ['Supplier' => 0, 'Customer' => 0, 'Lender' => 0]];
 try {
-    $suppliers = dt_load_suppliers(dt_pdo());
-    $accounts  = dt_load_accounts(dt_pdo());
+    $pdo   = dt_pdo();
+    $ready = dt_schema_ready($pdo);
+    if ($ready) {
+        $parties = dt_load_parties($pdo);
+        $choices = dt_load_account_choices($pdo);
+    }
 } catch (Throwable $e) {
     dt_log_error('[payments view] ' . dt_describe_throwable($e));
     if (session_status() === PHP_SESSION_ACTIVE) {
@@ -1524,45 +2165,13 @@ try {
     echo 'Server error. Please try again.';
     exit;
 }
-if (session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
+ * Sidebar (same definition and permission ids as pages/dashboard.php).
+ * ALL pages live flat in pages/, so every link is just a file name.
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @var list<array<string,mixed>> $allNavigation
  */
-if (!function_exists('dt_filter_navigation')) {
-    function dt_filter_navigation(array $menu): array
-    {
-        $allowed = [];
-        foreach ($menu as $item) {
-            if ($item['subs'] === []) {
-                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
-                    $allowed[] = $item;
-                }
-                continue;
-            }
-            $subs = array_values(array_filter(
-                $item['subs'],
-                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
-            ));
-            if ($subs !== []) {
-                $item['subs'] = $subs;
-                $allowed[]    = $item;
-            }
-        }
-
-        return $allowed;
-    }
-}
-
-if (session_status() !== PHP_SESSION_ACTIVE) {
-    session_start(); // permissions must be readable while the sidebar and user menu are built (same order as dashboard.php)
-}
-
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
@@ -1613,94 +2222,52 @@ $allNavigation = [
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
+$navigation = dt_filter_navigation($allNavigation);
 
-// Convert the filtered menu to the tuple format that dt_render_open() already reads.
-$navigation = [];
-foreach (dt_filter_navigation($allNavigation) as $navItem) {
-    $navSubs = [];
-    foreach ($navItem['subs'] as $navSub) {
-        $navSubs[] = [$navSub['label'], $navSub['page']];
-    }
-    $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
-}
-
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
 ];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = array_values(array_filter(
-    [['Users', 'users.php', 'users', 10, 1], ['Activities', 'activities.php', 'activities', 10, 2]],
-    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+$userMenu = array_values(array_map(
+    static fn (array $m): array => [$m[0], $m[1], $m[2]],
+    array_filter(
+        $allUserMenu,
+        static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+    )
 ));
 
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Payments', 'heading' => 'Payments',
-    'sub' => 'Record money paid to suppliers.',
+    'sub' => 'Record money paid to suppliers, customers and lenders.',
 ];
 
 /* ---------- Render ---------- */
 
 dt_render_open($page);
+if (!$ready) {
+    dt_view_setup();
+    dt_render_close();
+    echo "</body>\n</html>";
+    exit;
+}
 dt_view_list();
 dt_render_close();
-dt_modal_payment($suppliers, $accounts, $today);
+dt_modal_payment($choices['accounts'], $today);
 dt_modal_delete();
 
-$cfg       = ['csrf' => $csrf, 'self' => 'payments.php', 'today' => $today, 'hasAccounts' => count($accounts) > 0];
+$cfg = [
+    'csrf' => $csrf, 'self' => 'payments.php', 'today' => $today,
+    'hasAccounts' => count($choices['accounts']) > 0,
+    'parties' => $parties, 'debits' => $choices['debits'], 'defaults' => $choices['defaults'],
+];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
 
@@ -1822,6 +2389,9 @@ $n         = dt_n();
     var CSRF = CFG.csrf;
     var URL_SELF = CFG.self;
     var TODAY = CFG.today;
+    var PARTIES = CFG.parties;
+    var DEBITS = CFG.debits;
+    var DEFAULTS = CFG.defaults;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
@@ -1843,14 +2413,20 @@ $n         = dt_n();
       return Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    // A 401 means the session ended: go back to the login page.
+    function apiFail(xhr) {
+      if (xhr && xhr.status === 401) {
+        window.location.href = '../login.php';
+        return;
+      }
+      var msg = (xhr && xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
+      toastr.error(msg);
+    }
+
     // POST helper: always sends CSRF, expects JSON
     function api(data) {
       data.csrf_token = CSRF;
-      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
-        .fail(function (xhr) {
-          var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
-          toastr.error(msg);
-        });
+      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' }).fail(apiFail);
     }
 </script>
 
@@ -1880,8 +2456,12 @@ $n         = dt_n();
       className: 'btn btn-secondary btn-sm',
       title: 'Payments',
       filename: 'Payments',
-      exportOptions: { columns: [1, 2, 3, 4, 5, 6] }
+      exportOptions: { columns: [1, 2, 3, 4, 5, 6, 7, 8] }
     };
+
+    function toBadge(t) {
+      return '<span class="badge badge-' + esc(String(t).toLowerCase()) + '">' + esc(t) + '</span>';
+    }
 
     /* ---------- DataTable (server-side) ---------- */
     var table = $('#paymentsTable').DataTable({
@@ -1893,19 +2473,25 @@ $n         = dt_n();
         type: 'POST',
         data: function (d) { d.action = 'list'; d.csrf_token = CSRF; },
         dataSrc: 'data',
-        error: function (xhr) { if (window.console) { console.warn('payments list request failed (HTTP ' + (xhr && xhr.status) + ')'); } toastr.error('Could not load payments.'); }
+        error: function (xhr) {
+          if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
+          if (window.console) { console.warn('payments list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+          toastr.error('Could not load payments.');
+        }
       },
       columns: [
         {
           data: null, orderable: false, searchable: false,
           render: function (d, type, row, meta) { return meta.row + meta.settings._iDisplayStart + 1; }
         },
-        { data: 'paymentid',    render: function (d) { return esc(d); } },
-        { data: 'suppliername', render: function (d) { return esc(d); } },
-        { data: 'purchaseid',   render: function (d) { return d ? '#' + esc(d) : '-'; } },
-        { data: 'accountname',  render: function (d) { return esc(d); } },
-        { data: 'amount',       className: 'text-right', render: function (d) { return esc(fmt(d)); } },
-        { data: 'paymentdate',  render: function (d) { return esc(d); } },
+        { data: 'paymentid',   render: function (d) { return esc(d); } },
+        { data: 'paidto',      render: function (d, type) { return type === 'display' ? toBadge(d) : d; } },
+        { data: 'partyname',   render: function (d) { return esc(d); } },
+        { data: 'purchaseid',  render: function (d) { return d ? '#' + esc(d) : '-'; } },
+        { data: 'accountname', render: function (d) { return esc(d); } },
+        { data: 'debitname',   render: function (d, type) { return d ? esc(d) : (type === 'display' ? '-' : ''); } },
+        { data: 'amount',      className: 'text-right', render: function (d) { return esc(fmt(d)); } },
+        { data: 'paymentdate', render: function (d) { return esc(d); } },
         {
           data: null, orderable: false, searchable: false, className: 'text-center',
           render: function () {
@@ -1926,14 +2512,14 @@ $n         = dt_n();
         $.extend({}, exportBase, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel', action: exportAll('excelHtml5') }),
         $.extend({}, exportBase, {
           extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf"></i> PDF',
-          orientation: 'portrait', pageSize: 'A4',
+          orientation: 'landscape', pageSize: 'A4',
           action: exportAll('pdfHtml5'),
           customize: function (doc) {
             var tbl = null;
             $.each(doc.content, function (i, c) { if (c.table) { tbl = c.table; } });
             if (!tbl) { return; }
-            tbl.widths = [42, '*', 50, '*', 70, 62];
-            $.each(tbl.body, function (i, row) { if (row[4]) { row[4].alignment = 'right'; } });
+            tbl.widths = [40, 52, '*', 42, '*', '*', 62, 58];
+            $.each(tbl.body, function (i, row) { if (row[6]) { row[6].alignment = 'right'; } });
           }
         }),
         $.extend({}, exportBase, { extend: 'print',      text: '<i class="fas fa-print"></i> Print',      action: exportAll('print') })
@@ -1944,13 +2530,15 @@ $n         = dt_n();
     function rowData(el) { return table.row($(el).closest('tr')).data(); }
 
     /* ---------- Select2 ---------- */
-    $('#pSupplier, #pPurchase, #pAccount').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#paymentModal') });
+    $('#pParty, #pPurchase, #pAccount, #pDebit').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#paymentModal') });
 
     /* ---------- Fields: server field name => input selector (feedback element is selector + "Fb") ---------- */
     var FIELDS = {
-      supplierid: '#pSupplier',
+      paidto: '#pTo',
+      partyid: '#pParty',
       purchaseid: '#pPurchase',
       accountid: '#pAccount',
+      debitaccountid: '#pDebit',
       amount: '#pAmount',
       paymentdate: '#pDate',
       note: '#pNote'
@@ -1973,10 +2561,75 @@ $n         = dt_n();
     }
 
     function focusField(sel) {
-      if ($(sel).is('select')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
+      if ($(sel).is('select') && $(sel).data('select2')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
     }
 
-    $('#pSupplier, #pPurchase, #pAccount, #pAmount, #pDate, #pNote').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#pTo, #pParty, #pPurchase, #pAccount, #pDebit, #pAmount, #pDate, #pNote').on('input change', function () { $(this).removeClass('is-invalid'); });
+
+    // Add an option when the saved value is not in the list any more (account turned OFF, person removed from the list)
+    function ensureOption($sel, id, label) {
+      if (id && $sel.find('option[value="' + id + '"]').length === 0) {
+        $sel.append($('<option>').val(String(id)).text(label || ('#' + id)));
+      }
+    }
+
+    function setSelect(sel, value, label) {
+      var $s = $(sel);
+      ensureOption($s, value, label);
+      $s.val(value ? String(value) : '');
+      if ($s.val() === null) { $s.val(''); }
+      $s.trigger('change.select2');
+    }
+
+    /* ---------- Party and debit account lists follow "Paid To" ---------- */
+    function toType() { return $('#pTo').val() || 'Supplier'; }
+
+    function fillParty(type, selected, selectedName) {
+      var $p = $('#pParty');
+      $p.empty().append($('<option>').val('').text('Select ' + type.toLowerCase()));
+      $.each(PARTIES[type] || [], function (i, r) { $p.append($('<option>').val(String(r.id)).text(r.name)); });
+      ensureOption($p, selected, selectedName);
+      $p.val(selected ? String(selected) : '');
+      if ($p.val() === null) { $p.val(''); }
+      $p.trigger('change.select2');
+      $('#pPartyName').text(type);
+      $('#pPartyFb').text(type + ' is required.');
+      DEFAULT_FB.partyid = type + ' is required.';
+    }
+
+    function fillDebit(type, selected, selectedName) {
+      var $d = $('#pDebit'), list = DEBITS[type] || [];
+      $d.empty().append($('<option>').val('').text('Select account'));
+      $.each(list, function (i, r) { $d.append($('<option>').val(String(r.id)).text(r.label)); });
+      ensureOption($d, selected, selectedName);
+      var pre = selected || DEFAULTS[type] || 0;
+      $d.val(pre ? String(pre) : '');
+      if ($d.val() === null) { $d.val(''); }
+      $d.trigger('change.select2');
+      var help = { Supplier: 'Accounts Payable: what we owe the supplier goes down.',
+                   Customer: 'Accounts Receivable: money returned to the customer.',
+                   Lender: 'Loan / liability account: the loan we owe goes down.' };
+      var none = { Supplier: 'liability', Customer: 'receivable', Lender: 'liability' };
+      $('#pDebitHelp').text(list.length ? help[type] : 'No ' + none[type] + ' account found in the Chart of Accounts.');
+    }
+
+    function togglePurchase(type) {
+      $('#pPurchaseGroup').prop('hidden', type !== 'Supplier');
+    }
+
+    function selText(sel) {
+      return $(sel).val() ? $.trim($(sel + ' option:selected').text()) : '';
+    }
+
+    function updateJournal() {
+      var d = selText('#pDebit'), c = selText('#pAccount'), $j = $('#pJournal');
+      if (!d && !c) { $j.prop('hidden', true).empty(); return; }
+      $j.empty().append(
+        document.createTextNode('Journal: '),
+        $('<strong>').text('Debit'), document.createTextNode(' ' + (d || '...') + '  \u2022  '),
+        $('<strong>').text('Credit'), document.createTextNode(' ' + (c || '...'))
+      ).prop('hidden', false);
+    }
 
     /* ---------- Purchases of the chosen supplier (late answers are ignored with a request counter) ---------- */
     var purReq = 0;
@@ -2005,10 +2658,6 @@ $n         = dt_n();
       });
     }
 
-    $('#pSupplier').on('change', function () {
-      loadPurchases($(this).val(), 0);
-    });
-
     // Choosing a purchase fills the amount with its balance when the amount is empty
     $('#pPurchase').on('change', function () {
       var id = $(this).val();
@@ -2016,6 +2665,35 @@ $n         = dt_n();
         $('#pAmount').val(Number(purBalance[id]).toFixed(2));
       }
     });
+
+    /* ---------- What we owe the selected person (hint under the name) ---------- */
+    var balanceSeq = 0;
+    function showBalance() {
+      var seq = ++balanceSeq, type = toType(), party = $('#pParty').val();
+      $('#pBalance').text('');
+      if (!party) { return; }
+      api({ action: 'balance', paidto: type, partyid: party, paymentid: $('#pId').val() }).done(function (res) {
+        if (seq !== balanceSeq || !res.success) { return; }
+        $('#pBalance').text(res.text);
+      });
+    }
+
+    $('#pTo').on('change', function () {
+      var type = toType();
+      fillParty(type, 0);
+      fillDebit(type, 0);
+      togglePurchase(type);
+      resetPurchases();
+      $('#pBalance').text('');
+      updateJournal();
+    });
+
+    $('#pParty').on('change', function () {
+      if (toType() === 'Supplier') { loadPurchases($(this).val(), 0); }
+      showBalance();
+    });
+
+    $('#pAccount, #pDebit').on('change', updateJournal);
 
     /* ---------- Add ---------- */
     $('#btnAdd').on('click', function () {
@@ -2027,9 +2705,14 @@ $n         = dt_n();
       clearInvalid();
       $('#pId').val(0);
       $('#pDate').val(TODAY);
-      $('#pSupplier').val('').trigger('change.select2');
-      $('#pAccount').val('').trigger('change.select2');
+      $('#pTo').val('Supplier');
+      fillParty('Supplier', 0);
+      fillDebit('Supplier', 0);
+      togglePurchase('Supplier');
       resetPurchases();
+      setSelect('#pAccount', '');
+      $('#pBalance').text('');
+      updateJournal();
       $('#paymentModalTitle').text('Add Payment');
       $('#paymentModal').modal('show');
     });
@@ -2038,7 +2721,6 @@ $n         = dt_n();
     $('#paymentsTable tbody').on('click', '.btn-edit', function () {
       var d = rowData(this);
       if (!d) { return; }
-
       if (!CFG.hasAccounts) {
         toastr.warning('Add an active asset account in Chart of Accounts first.');
         return;
@@ -2047,45 +2729,53 @@ $n         = dt_n();
       $('#paymentForm')[0].reset();
       clearInvalid();
       $('#pId').val(d.paymentid);
-      $('#pSupplier').val(String(d.supplierid));
-      if ($('#pSupplier').val() === null) { $('#pSupplier').val(''); }
-      $('#pSupplier').trigger('change.select2');
-      $('#pAccount').val(d.accountid ? String(d.accountid) : '');
-      if ($('#pAccount').val() === null) { $('#pAccount').val(''); }
-      $('#pAccount').trigger('change.select2');
+      $('#pTo').val(d.paidto);
+      fillParty(d.paidto, d.partyid, d.partyname);
+      fillDebit(d.paidto, d.debitaccountid, d.debitname);
+      togglePurchase(d.paidto);
+      setSelect('#pAccount', d.accountid, d.accountname);
       $('#pAmount').val(Number(d.amount).toFixed(2));
       $('#pDate').val(d.paymentdate);
       $('#pNote').val(d.note || '');
+      updateJournal();
 
-      loadPurchases(d.supplierid, d.purchaseid || 0);
+      if (d.paidto === 'Supplier') { loadPurchases(d.partyid, d.purchaseid || 0); } else { resetPurchases(); }
 
       $('#paymentModalTitle').text('Edit Payment');
       $('#paymentModal').modal('show');
     });
+
+    $('#paymentModal').on('show.bs.modal', showBalance);
 
     /* ---------- Save (add / edit) ---------- */
     $('#paymentForm').on('submit', function (e) {
       e.preventDefault();
       clearInvalid();
 
-      var supplier = $('#pSupplier').val();
-      var account  = $('#pAccount').val();
-      var amount   = parseFloat($('#pAmount').val());
-      var date     = $('#pDate').val();
+      var to      = toType();
+      var party   = $('#pParty').val();
+      var account = $('#pAccount').val();
+      var debit   = $('#pDebit').val();
+      var amount  = $.trim($('#pAmount').val());
+      var date    = $('#pDate').val();
 
-      if (!supplier)                    { focusField(markInvalid('supplierid')); return; }
-      if (!account)                     { focusField(markInvalid('accountid')); return; }
-      if (isNaN(amount) || amount <= 0) { focusField(markInvalid('amount')); return; }
-      if (!date)                        { focusField(markInvalid('paymentdate')); return; }
+      if (!party)   { focusField(markInvalid('partyid')); return; }
+      if (!account) { focusField(markInvalid('accountid')); return; }
+      if (!debit)   { focusField(markInvalid('debitaccountid')); return; }
+      if (account === debit) { focusField(markInvalid('debitaccountid', 'The debit account must be different from the Paid From account.')); return; }
+      if (!/^\d{1,9}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) { focusField(markInvalid('amount')); return; }
+      if (!date) { focusField(markInvalid('paymentdate')); return; }
 
       var $btn = $('#btnSavePayment').prop('disabled', true);
       api({
         action: 'save',
         paymentid: $('#pId').val(),
-        supplierid: supplier,
-        purchaseid: $('#pPurchase').val() || 0,
+        paidto: to,
+        partyid: party,
+        purchaseid: to === 'Supplier' ? ($('#pPurchase').val() || 0) : 0,
         accountid: account,
-        amount: $('#pAmount').val(),
+        debitaccountid: debit,
+        amount: amount,
         paymentdate: date,
         note: $.trim($('#pNote').val())
       }).done(function (res) {
@@ -2112,7 +2802,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete payment '),
         $('<b>').text('#' + d.paymentid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.suppliername || '') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.partyname || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     });
@@ -2123,6 +2813,8 @@ $n         = dt_n();
         if (res.success) {
           toastr.success(res.message);
           table.ajax.reload(null, false);
+        } else if (res.blocked) {
+          toastr.warning(res.message);
         } else {
           toastr.error(res.message);
         }

@@ -489,7 +489,7 @@ function dt_act_report(PDO $pdo): array
         if (!ctype_digit($cidRaw) || strlen($cidRaw) > 10) {
             throw new DtFail('The selected customer does not exist.', false, 'CustomerId');
         }
-        $row = dt_q($pdo, 'SELECT customerid, name, primarycontact FROM customers WHERE customerid = :id', ['id' => (int)$cidRaw])->fetch();
+        $row = dt_q($pdo, 'SELECT customerid, name, companycontact AS primarycontact FROM customers WHERE customerid = :id', ['id' => (int)$cidRaw])->fetch();
         if (!is_array($row)) {
             throw new DtFail('The selected customer does not exist.', false, 'CustomerId');
         }
@@ -1211,7 +1211,7 @@ try {
     $customers = [];
     foreach (dt_q(
         $pdo,
-        'SELECT c.customerid, c.name, c.primarycontact FROM customers c
+        'SELECT c.customerid, c.name, c.companycontact AS primarycontact FROM customers c
           WHERE EXISTS (SELECT 1 FROM invoices i WHERE i.customerid = c.customerid)
           ORDER BY c.name ASC, c.customerid ASC'
     )->fetchAll() as $row) {

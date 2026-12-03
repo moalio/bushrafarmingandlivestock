@@ -474,6 +474,33 @@ function dt_act_report(PDO $pdo): array
     $totalExpenses = $payroll + $writeDowns['Depreciation'] + $writeDowns['Supply Adjustment'] + $accountCents;
     $net           = $grossProfit - $totalExpenses;
 
+    // G. Other income and gains: Revenue accounts, journal lines dated in the range. Sale, sale return and sale refund
+    //    entries are left out because the sales section above already counts them.
+    $incomeRows = dt_q(
+        $pdo,
+        'SELECT a.accountid, a.accountname, a.code, SUM(l.credit - l.debit) AS total
+           FROM journallines l
+           JOIN journalentries j ON j.journalentryid = l.journalentryid
+           JOIN accounts a ON a.accountid = l.accountid
+          WHERE a.accounttype = \'Revenue\'
+            AND j.sourcetype NOT IN (\'sale\', \'salereturn\', \'salerefund\')
+            AND j.entrydate >= :f AND j.entrydate <= :t
+       GROUP BY a.accountid, a.accountname, a.code
+       ORDER BY a.code ASC, a.accountid ASC',
+        $range
+    )->fetchAll();
+    $otherIncome = [];
+    $otherCents  = 0;
+    foreach ($incomeRows as $r) {
+        $cents = dt_cents($r['total']);
+        if ($cents === 0) {
+            continue;
+        }
+        $otherCents   += $cents;
+        $otherIncome[] = ['name' => (string)$r['accountname'], 'amount' => round($cents / 100, 2)];
+    }
+    $finalNet = $net + $otherCents;
+
     return [
         'success'           => true,
         'from'              => date('M d, Y', strtotime($fromRaw)),
@@ -494,6 +521,10 @@ function dt_act_report(PDO $pdo): array
         'totalexpenses'     => round($totalExpenses / 100, 2),
         'net'               => round(abs($net) / 100, 2),
         'netlabel'          => $net >= 0 ? 'Net Profit' : 'Net Loss',
+        'otherincome'       => $otherIncome,
+        'totalotherincome'  => round($otherCents / 100, 2),
+        'finalnet'          => round(abs($finalNet) / 100, 2),
+        'finalnetlabel'     => $finalNet >= 0 ? 'Net Profit after Other Income' : 'Net Loss after Other Income',
     ];
 }
 
@@ -1399,6 +1430,12 @@ $n         = dt_n();
       }
       lines.push({ t: 'tt', label: 'Total Expenses', amt: money(res.totalexpenses) });
       lines.push({ t: 'tt', label: res.netlabel,     amt: money(res.net) });
+      lines.push({ t: 'sec', label: 'Other Income and Gains', amt: '' });
+      for (var j = 0; j < res.otherincome.length; j++) {
+        lines.push({ t: 'it', label: res.otherincome[j].name, amt: money(res.otherincome[j].amount) });
+      }
+      lines.push({ t: 'tt', label: 'Total Other Income', amt: money(res.totalotherincome) });
+      lines.push({ t: 'tt', label: res.finalnetlabel,    amt: money(res.finalnet) });
       return lines;
     }
 

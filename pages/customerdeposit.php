@@ -9,38 +9,66 @@ declare(strict_types=1);
  *
  * Money customers pay in advance (deposits) and give back (refunds). One card with three tabs:
  * Deposits, Refunds and Balances (balances are read only).
- * One page, four AJAX actions (POST, JSON): list, save, delete, balance.
- * Customers and receiving accounts are rendered by PHP on GET.
+ * One page, five AJAX actions (POST, JSON): list, save, delete, balance, addcustomer.
+ * Customers and accounts are rendered by PHP on GET.
+ *
+ * NEW: a deposit can be made for a brand new customer. The "New customer" button of the deposit modal opens a
+ * small modal where the customer type is chosen (Individual or Corporate, the same two types and the same
+ * fields as pages/customers.php). The customer is saved with the addcustomer action and selected at once.
+ * It needs the Customers permission (menu 6, submenu 1).
+ *
+ * DOUBLE ENTRY (journalentries + journallines), posted in the same transaction as the deposit / refund:
+ *
+ *   Deposit  (sourcetype 'customerdeposit'):
+ *     Debit   Deposit To account (Assets, cash / bank)          -> skipbalance = 1 (customerdeposits already counts the cash)
+ *     Credit  Customer Deposit account (Liability)              -> skipbalance = 0
+ *
+ *   Refund   (sourcetype 'depositrefund'):
+ *     Debit   Customer Deposit account (Liability)              -> skipbalance = 0
+ *     Credit  Refund From account (Assets, cash / bank)         -> skipbalance = 1 (customerdepositrefunds already counts the cash)
+ *
+ * Edit replaces the entry, Delete removes it. No schema change: the liability account of a record is read back
+ * from its journal entry (the line with skipbalance = 0).
+ * Cash rule: a change that would make the cash / bank account negative is refused (same formula as
+ * pages/chartofaccounts.php, plus the two deposit tables, see DT_BALANCE_SOURCES).
  *
  * Tables (single tenant, lowercase names):
  *   customerdeposits       (depositid, customerid, accountid, amount, depositdate, note)
  *   customerdepositusages  (usageid, customerid, invoiceid, amount, usagedate, note)  READ ONLY here: written by the Sales page
  *   customerdepositrefunds (depositrefundid, customerid, accountid, amount, refunddate, note)
+ *   customers, accounts, journalentries, journallines, activitylogs
  *
  * Customer deposit balance = SUM(deposits) - SUM(usages) - SUM(refunds), always per customer.
  * No operation of this page can leave a balance below 0 (checked inside the transaction, after locking the customers).
- * The cash side is only the account chosen on the deposit (adds to it) or the refund (takes from it).
  * This page never writes to invoices or receipts.
  *
- * NO LOGIN for now: this page does not check a session or a permission. [WRONG NOW: dt_require_login() and dt_require_permission(7, 9) are called in the request flow.]
- * When login returns, call the auth helpers of ../db.php right after the
- * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_deposit()).
- * Single tenant: no agency id in any query.
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 9). Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
 
-require_once __DIR__ . '/../db.php';
-
 if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
+    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only (before db.php sends headers)
 }
+
+require_once __DIR__ . '/../db.php';
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
  * ============================================================== */
 
-const DT_MAX_NOTE   = 255;
-const DT_MAX_AMOUNT = 1000000000;
+const DT_MAX_NOTE        = 255;
+const DT_MAX_NAME        = 150;
+const DT_MAX_CONTACT     = 50;
+const DT_MAX_REP_NAME    = 150;
+const DT_MAX_REP_CONTACT = 50;
+const DT_MAX_ADDRESS     = 255;
+
+/** Permission needed to add a customer from this page (People > Customers). */
+const DT_CUSTOMER_MENU    = 6;
+const DT_CUSTOMER_SUBMENU = 1;
+
+/** The only allowed customer types (same list as pages/customers.php). */
+const DT_CUSTOMER_TYPES = ['Individual', 'Corporate'];
 
 /** Name of the customers row used for unregistered customers: it cannot have a deposit. */
 const BF_WALKIN_NAME = 'Walk-in';
@@ -50,11 +78,28 @@ const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pag
 
 /**
  * The two kinds of record this page writes (fixed values, never user input):
- * table, id column, date column (also the posted field name), noun for messages, prefix of the activity text.
+ * table, id column, date column (also the posted field name), noun for messages, prefix of the activity text,
+ * journalentries.sourcetype (varchar(20)).
  */
 const DT_KINDS = [
-    'deposit' => ['table' => 'customerdeposits',       'id' => 'depositid',       'date' => 'depositdate', 'noun' => 'Deposit', 'log' => 'Deposit'],
-    'refund'  => ['table' => 'customerdepositrefunds', 'id' => 'depositrefundid', 'date' => 'refunddate',  'noun' => 'Refund',  'log' => 'Deposit refund'],
+    'deposit' => ['table' => 'customerdeposits',       'id' => 'depositid',       'date' => 'depositdate', 'noun' => 'Deposit', 'log' => 'Deposit',        'source' => 'customerdeposit'],
+    'refund'  => ['table' => 'customerdepositrefunds', 'id' => 'depositrefundid', 'date' => 'refunddate',  'noun' => 'Refund',  'log' => 'Deposit refund', 'source' => 'depositrefund'],
+];
+
+/**
+ * Amount sources of the cash / bank account balance (same formula as pages/chartofaccounts.php and pages/receipts.php,
+ * plus the two deposit tables): [table, account column, sign (1 adds, -1 subtracts)].
+ * A missing table or column is logged and skipped.
+ */
+const DT_BALANCE_SOURCES = [
+    ['receipts', 'accountid', 1],
+    ['payments', 'accountid', -1],
+    ['accounttransfers', 'toaccountid', 1],
+    ['accounttransfers', 'fromaccountid', -1],
+    ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
+    ['customerdeposits', 'accountid', 1],
+    ['customerdepositrefunds', 'accountid', -1],
 ];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
@@ -234,6 +279,26 @@ if (!function_exists('dt_csrf_field')) {
         return '<input type="hidden" name="csrf_token" value="' . dt_e(dt_csrf_token()) . '">';
     }
 }
+if (!function_exists('dt_current_user_id')) {
+    /**
+     * Signed-in user id for the activity log (null when unknown).
+     *
+     * @return int|null User id.
+     */
+    function dt_current_user_id(): ?int
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            return null;
+        }
+        foreach (['userid', 'user_id', 'id'] as $key) {
+            if (isset($_SESSION[$key]) && (int)$_SESSION[$key] > 0) {
+                return (int)$_SESSION[$key];
+            }
+        }
+
+        return null;
+    }
+}
 
 /**
  * Run a prepared query. Placeholders are named, each name used once per statement.
@@ -370,6 +435,39 @@ function dt_icon(string $name): string
 }
 
 /**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition (see $allNavigation below).
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
+}
+
+/**
  * Whether a string is a real Y-m-d date.
  *
  * @param mixed $value Raw value.
@@ -385,54 +483,77 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Format an amount: 2 decimals, thousands separator, never "-0.00", no currency symbol.
+ * Convert a validated decimal string (digits, optional dot) to integer minor units (scale 2). No float involved.
  *
- * @param mixed $value Amount.
+ * @param string $raw Validated decimal string.
  *
- * @return string e.g. "1,234.50".
+ * @return int Minor units.
  */
-function dt_money(mixed $value): string
+function dt_decimal_to_minor(string $raw): int
 {
-    $value = round((float)$value, 2);
-    if ($value == 0) {
-        $value = 0.0;
+    $parts = explode('.', $raw, 2);
+    $frac  = str_pad($parts[1] ?? '', 2, '0');
+
+    return (int)$parts[0] * 100 + (int)substr($frac, 0, 2);
+}
+
+/**
+ * Convert minor units back to a 2-decimal string ("1250" gives "12.50").
+ *
+ * @param int $minor Minor units.
+ *
+ * @return string Decimal string.
+ */
+function dt_minor_to_decimal(int $minor): string
+{
+    return intdiv($minor, 100) . '.' . str_pad((string)($minor % 100), 2, '0', STR_PAD_LEFT);
+}
+
+/**
+ * Convert a database SUM text (optional sign, digits, optional dot) to signed minor units.
+ *
+ * @param string $raw SUM text such as "1234.50" or "-3.1".
+ *
+ * @return int Signed minor units.
+ */
+function dt_sum_to_minor(string $raw): int
+{
+    $raw = trim($raw);
+    if ($raw === '') {
+        return 0;
     }
+    $neg   = $raw[0] === '-';
+    $raw   = ltrim($raw, '+-');
+    $parts = explode('.', $raw, 2);
+    $int   = preg_match('/^\d+$/', $parts[0]) === 1 ? (int)$parts[0] : 0;
+    $frac  = substr(str_pad(preg_match('/^\d+$/', $parts[1] ?? '') === 1 ? $parts[1] : '', 2, '0'), 0, 2);
+    $minor = $int * 100 + (int)$frac;
 
-    return number_format($value, 2, '.', ',');
+    return $neg ? -$minor : $minor;
 }
 
 /**
- * Plain 2-decimal string for database writes.
+ * Format signed minor units for display and messages: "1,234.50" (a negative amount gives "-5.00"). No currency symbol.
  *
- * @param float $value Amount.
+ * @param int $minor Signed minor units.
  *
- * @return string e.g. "120.75".
+ * @return string Formatted amount.
  */
-function dt_f2(float $value): string
+function dt_money_minor(int $minor): string
 {
-    return number_format($value, 2, '.', '');
-}
+    $abs = abs($minor);
 
-/**
- * Convert an amount (number or decimal text) to integer cents, so balances are compared without float drift.
- *
- * @param mixed $value Amount.
- *
- * @return int Cents.
- */
-function dt_cents(mixed $value): int
-{
-    return (int)round((float)$value * 100);
+    return ($minor < 0 ? '-' : '') . number_format(intdiv($abs, 100)) . '.' . str_pad((string)($abs % 100), 2, '0', STR_PAD_LEFT);
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, check, lock, balance, log)
+ * 3. SHARED BUSINESS RULES (read and validate, check, lock, balance, journal, log)
  * ============================================================== */
 
 /**
  * Read the posted kind (deposit | refund) and return its configuration.
  *
- * @return array{kind:string,table:string,id:string,date:string,noun:string,log:string} Configuration with the kind.
+ * @return array{kind:string,table:string,id:string,date:string,noun:string,log:string,source:string} Configuration with the kind.
  *
  * @throws DtFail When the kind is unknown.
  */
@@ -452,7 +573,7 @@ function dt_cfg(): array
  *
  * @param array<string,string> $cfg Configuration of dt_cfg().
  *
- * @return array{id:int,customer:int,account:int,amount:float,cents:int,date:string,note:?string} Clean fields (empty note becomes null).
+ * @return array{id:int,customer:int,account:int,credit:int,minor:int,date:string,note:?string} Clean fields (amount in minor units, empty note becomes null).
  *
  * @throws DtFail On invalid input.
  */
@@ -462,6 +583,7 @@ function dt_read_input(array $cfg): array
     $id        = max(0, (int)($_POST['id'] ?? 0));
     $customer  = (int)($_POST['customerid'] ?? 0);
     $account   = (int)($_POST['accountid'] ?? 0);
+    $credit    = (int)($_POST['creditaccountid'] ?? 0);
     $rawAmount = trim((string)($_POST['amount'] ?? ''));
     $date      = trim((string)($_POST[$dateField] ?? ''));
     $note      = trim((string)($_POST['note'] ?? ''));
@@ -472,15 +594,14 @@ function dt_read_input(array $cfg): array
     if ($account <= 0) {
         throw new DtFail('Account is required.', false, 'accountid');
     }
-    if ($rawAmount === '' || !is_numeric($rawAmount)) {
-        throw new DtFail('Amount is required.', false, 'amount');
+    if ($credit <= 0) {
+        throw new DtFail('Customer Deposit account is required.', false, 'creditaccountid');
     }
-    $amount = round((float)$rawAmount, 2);
-    if ($amount <= 0) {
-        throw new DtFail('Amount must be greater than 0.', false, 'amount');
+    if ($account === $credit) {
+        throw new DtFail('The Customer Deposit account must be different from the cash account.', false, 'creditaccountid');
     }
-    if ($amount >= DT_MAX_AMOUNT) {
-        throw new DtFail('Amount is too large.', false, 'amount');
+    if (preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $rawAmount) !== 1 || dt_decimal_to_minor($rawAmount) <= 0) {
+        throw new DtFail('Amount must be greater than 0, with up to 2 decimals (maximum 999,999,999.99).', false, 'amount');
     }
     if (!dt_valid_date($date)) {
         throw new DtFail('A valid date is required.', false, $dateField);
@@ -490,8 +611,8 @@ function dt_read_input(array $cfg): array
     }
 
     return [
-        'id' => $id, 'customer' => $customer, 'account' => $account,
-        'amount' => $amount, 'cents' => dt_cents($amount), 'date' => $date, 'note' => $note === '' ? null : $note,
+        'id' => $id, 'customer' => $customer, 'account' => $account, 'credit' => $credit,
+        'minor' => dt_decimal_to_minor($rawAmount), 'date' => $date, 'note' => $note === '' ? null : $note,
     ];
 }
 
@@ -534,7 +655,7 @@ function dt_check_customer(PDO $pdo, int $id): string
 }
 
 /**
- * Check that the account is an active Assets sub-account.
+ * Check that the account is an active Assets sub-account (the cash / bank side).
  *
  * @param PDO $pdo       Connection.
  * @param int $accountId Account id.
@@ -557,6 +678,38 @@ function dt_check_account(PDO $pdo, int $accountId): void
 }
 
 /**
+ * Check that the Customer Deposit account exists, is ON, is a Liability posting (leaf) account.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return void
+ *
+ * @throws DtFail When the account is not valid.
+ */
+function dt_check_liability_account(PDO $pdo, int $accountId): void
+{
+    $row = dt_q(
+        $pdo,
+        'SELECT a.accounttype, a.status, (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id',
+        ['id' => $accountId]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The selected Customer Deposit account does not exist.', false, 'creditaccountid');
+    }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected Customer Deposit account is OFF in the Chart of Accounts.', false, 'creditaccountid');
+    }
+    if ((string)$row['accounttype'] !== 'Liability') {
+        throw new DtFail('The Customer Deposit account must be a Liability account.', false, 'creditaccountid');
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The Customer Deposit account is a group account. Select one of its sub-accounts.', false, 'creditaccountid');
+    }
+}
+
+/**
  * Lock customer rows FOR UPDATE, always in ASCENDING customerid order (serializes changes per customer, avoids deadlocks).
  * Call inside a transaction, before computing any balance.
  *
@@ -572,6 +725,30 @@ function dt_lock_customers(PDO $pdo, array $ids): void
     foreach ($ids as $id) {
         dt_q($pdo, 'SELECT customerid FROM customers WHERE customerid = :id FOR UPDATE', ['id' => $id])->fetchAll();
     }
+}
+
+/**
+ * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction.
+ *
+ * @param PDO       $pdo Connection.
+ * @param list<int> $ids Account ids (any order, duplicates allowed).
+ *
+ * @return void
+ */
+function dt_lock_accounts(PDO $pdo, array $ids): void
+{
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $i): bool => $i > 0)));
+    if ($ids === []) {
+        return;
+    }
+    sort($ids);
+    $marks  = [];
+    $params = [];
+    foreach ($ids as $k => $id) {
+        $marks[]          = ':a' . $k;
+        $params['a' . $k] = $id;
+    }
+    dt_q($pdo, 'SELECT accountid FROM accounts WHERE accountid IN (' . implode(', ', $marks) . ') ORDER BY accountid ASC FOR UPDATE', $params)->fetchAll();
 }
 
 /**
@@ -602,7 +779,7 @@ function dt_peek_customer(PDO $pdo, array $cfg, int $id): int
  * @param array<string,string> $cfg Configuration of dt_cfg().
  * @param int                  $id  Row id.
  *
- * @return array<string,mixed> Row (id, customerid, amount).
+ * @return array<string,mixed> Row (id, customerid, accountid, amount).
  *
  * @throws DtFail When not found.
  */
@@ -610,7 +787,7 @@ function dt_lock_row(PDO $pdo, array $cfg, int $id): array
 {
     $row = dt_q(
         $pdo,
-        "SELECT `{$cfg['id']}` AS id, customerid, amount FROM `{$cfg['table']}` WHERE `{$cfg['id']}` = :id FOR UPDATE",
+        "SELECT `{$cfg['id']}` AS id, customerid, accountid, amount FROM `{$cfg['table']}` WHERE `{$cfg['id']}` = :id FOR UPDATE",
         ['id' => $id]
     )->fetch();
     if (!is_array($row)) {
@@ -621,7 +798,7 @@ function dt_lock_row(PDO $pdo, array $cfg, int $id): array
 }
 
 /**
- * Deposit balance of a customer in cents: deposits - usages - refunds.
+ * Deposit balance of a customer in minor units: deposits - usages - refunds.
  * Usages are only read here (the Sales page writes them). One deposit and one refund can be left out of the sums.
  *
  * @param PDO $pdo         Connection.
@@ -629,9 +806,9 @@ function dt_lock_row(PDO $pdo, array $cfg, int $id): array
  * @param int $skipDeposit Deposit id left out (0 = none).
  * @param int $skipRefund  Refund id left out (0 = none).
  *
- * @return int Balance in cents (never rounded to a float).
+ * @return int Balance in minor units.
  */
-function dt_balance_cents(PDO $pdo, int $customerId, int $skipDeposit = 0, int $skipRefund = 0): int
+function dt_balance_minor(PDO $pdo, int $customerId, int $skipDeposit = 0, int $skipRefund = 0): int
 {
     $row = dt_q(
         $pdo,
@@ -642,21 +819,148 @@ function dt_balance_cents(PDO $pdo, int $customerId, int $skipDeposit = 0, int $
         ['c1' => $customerId, 'c2' => $customerId, 'c3' => $customerId, 'xd' => $skipDeposit, 'xr' => $skipRefund]
     )->fetch();
 
-    return dt_cents($row['deposited'] ?? 0) - dt_cents($row['used'] ?? 0) - dt_cents($row['refunded'] ?? 0);
+    return dt_sum_to_minor((string)($row['deposited'] ?? '0'))
+        - dt_sum_to_minor((string)($row['used'] ?? '0'))
+        - dt_sum_to_minor((string)($row['refunded'] ?? '0'));
 }
 
 /**
  * Message of a deposit change that would leave a customer balance negative.
  *
  * @param string $customer Customer name.
- * @param int    $cents    The negative balance in cents.
+ * @param int    $minor    The negative balance in minor units.
  *
  * @return string Message.
  */
-function dt_negative_message(string $customer, int $cents): string
+function dt_negative_message(string $customer, int $minor): string
 {
-    return 'This change would make the deposit balance of ' . $customer . ' negative (' . dt_money($cents / 100)
+    return 'This change would make the deposit balance of ' . $customer . ' negative (' . dt_money_minor($minor)
         . '). Part of it was already used or refunded.';
+}
+
+/**
+ * Balance of one cash / bank account in signed minor units (see DT_BALANCE_SOURCES).
+ * A missing table or column (SQLSTATE 42S02 / 42S22) is logged and skipped.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return int Balance in minor units.
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_account_balance(PDO $pdo, int $accountId): int
+{
+    $balance = 0;
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $raw = dt_q($pdo, "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $accountId])->fetchColumn();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[customerdeposit balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $balance += $sign * dt_sum_to_minor((string)$raw);
+    }
+
+    return $balance;
+}
+
+/**
+ * Refuse a change that would leave a cash / bank account with a negative balance (call after the change, inside the transaction).
+ *
+ * @param PDO    $pdo       Connection.
+ * @param int    $accountId Account id.
+ * @param string $verb      "change" | "delete" | "save" (for the message).
+ *
+ * @return void
+ *
+ * @throws DtFail When the balance would be negative.
+ */
+function dt_assert_balance_ok(PDO $pdo, int $accountId, string $verb): void
+{
+    if ($accountId <= 0) {
+        return;
+    }
+    $balance = dt_account_balance($pdo, $accountId);
+    if ($balance >= 0) {
+        return;
+    }
+    $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
+    $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $accountId;
+    throw new DtFail('Cannot ' . $verb . ': the balance of ' . $label . ' would be ' . dt_money_minor($balance) . '. There is not enough money in the account.', false, 'accountid');
+}
+
+/**
+ * Remove the journal entry (and its lines) of a deposit or refund. A missing journal table is logged and skipped.
+ *
+ * @param PDO    $pdo    Connection.
+ * @param string $source journalentries.sourcetype.
+ * @param int    $id     Row id.
+ *
+ * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_journal_delete(PDO $pdo, string $source, int $id): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype = :t AND e.sourceid = :s',
+            ['t' => $source, 's' => $id]
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => $source, 's' => $id]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[customerdeposit journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Post the balanced double entry of a deposit or refund (inside the same transaction).
+ * The cash line gets skipbalance = 1 (the deposit tables already count the cash), the liability line 0.
+ *
+ * @param PDO    $pdo         Connection.
+ * @param string $source      journalentries.sourcetype.
+ * @param int    $id          Row id.
+ * @param string $date        Entry date (Y-m-d).
+ * @param string $description Text.
+ * @param int    $debit       Account debited.
+ * @param int    $credit      Account credited.
+ * @param int    $minor       Amount in minor units.
+ * @param bool   $cashIsDebit True for a deposit (cash is debited), false for a refund (cash is credited).
+ *
+ * @return void
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_journal_post(PDO $pdo, string $source, int $id, string $date, string $description, int $debit, int $credit, int $minor, bool $cashIsDebit): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => $source, 's' => $id, 'x' => mb_substr($description, 0, 255), 'a' => dt_minor_to_decimal($minor)]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => dt_minor_to_decimal($minor), 'cr' => '0.00', 'sk' => $cashIsDebit ? 1 : 0]);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => dt_minor_to_decimal($minor), 'sk' => $cashIsDebit ? 0 : 1]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[customerdeposit journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
 }
 
 /**
@@ -666,17 +970,17 @@ function dt_negative_message(string $customer, int $cents): string
  * @param string               $verb     added | updated | deleted.
  * @param int                  $id       Row id.
  * @param string               $customer Customer name.
- * @param float                $amount   Amount.
+ * @param int                  $minor    Amount in minor units.
  *
  * @return string Description.
  */
-function dt_text(array $cfg, string $verb, int $id, string $customer, float $amount): string
+function dt_text(array $cfg, string $verb, int $id, string $customer, int $minor): string
 {
-    return $cfg['log'] . ' ' . $verb . ': #' . $id . ' ' . $customer . ' ' . dt_money($amount);
+    return $cfg['log'] . ' ' . $verb . ': #' . $id . ' ' . $customer . ' ' . dt_money_minor($minor);
 }
 
 /**
- * Write a deposit activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard).
+ * Write a deposit / customer activity row (call before commit) with the signed-in user.
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -686,21 +990,65 @@ function dt_text(array $cfg, string $verb, int $id, string $customer, float $amo
  */
 function dt_log_deposit(PDO $pdo, string $action, string $text): void
 {
-    $uid = (int)($_SESSION['userid'] ?? $_SESSION['user_id'] ?? 0);
     dt_q(
         $pdo,
         'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
-        ['u' => $uid > 0 ? $uid : null, 'a' => $action, 'd' => mb_substr($text, 0, 255)]
+        ['u' => dt_current_user_id(), 'a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
 }
 
-function dt_log_deposit_old(PDO $pdo, string $action, string $text): void
+/**
+ * Read and validate the posted fields of a NEW customer (same rules as pages/customers.php).
+ * The representative fields are only kept for a Corporate customer.
+ *
+ * @return array{type:string,name:string,contact:?string,repname:?string,repcontact:?string,address:?string} Clean fields.
+ *
+ * @throws DtFail On invalid input.
+ */
+function dt_read_customer_input(): array
 {
-    dt_q(
-        $pdo,
-        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (NULL, :a, :d, NOW())',
-        ['a' => $action, 'd' => mb_substr($text, 0, 255)]
-    );
+    $type       = trim((string)($_POST['customertype'] ?? ''));
+    $name       = trim((string)($_POST['name'] ?? ''));
+    $contact    = trim((string)($_POST['companycontact'] ?? ''));
+    $repName    = trim((string)($_POST['representativename'] ?? ''));
+    $repContact = trim((string)($_POST['representativecontact'] ?? ''));
+    $address    = trim((string)($_POST['address'] ?? ''));
+
+    if (!in_array($type, DT_CUSTOMER_TYPES, true)) {
+        throw new DtFail('Select a valid customer type.', false, 'customertype');
+    }
+    if ($name === '') {
+        throw new DtFail(($type === 'Corporate' ? 'Company name' : 'Customer name') . ' is required.', false, 'name');
+    }
+    if (strcasecmp($name, BF_WALKIN_NAME) === 0) {
+        throw new DtFail('This name is reserved for unregistered customers.', false, 'name');
+    }
+    if (mb_strlen($name) > DT_MAX_NAME) {
+        throw new DtFail('One of the fields is too long.', false, 'name');
+    }
+    if (mb_strlen($contact) > DT_MAX_CONTACT) {
+        throw new DtFail('One of the fields is too long.', false, 'companycontact');
+    }
+    if (mb_strlen($repName) > DT_MAX_REP_NAME) {
+        throw new DtFail('One of the fields is too long.', false, 'representativename');
+    }
+    if (mb_strlen($repContact) > DT_MAX_REP_CONTACT) {
+        throw new DtFail('One of the fields is too long.', false, 'representativecontact');
+    }
+    if (mb_strlen($address) > DT_MAX_ADDRESS) {
+        throw new DtFail('One of the fields is too long.', false, 'address');
+    }
+
+    $isCorp = $type === 'Corporate';
+
+    return [
+        'type'       => $type,
+        'name'       => $name,
+        'contact'    => $contact === '' ? null : $contact,
+        'repname'    => ($isCorp && $repName !== '') ? $repName : null,
+        'repcontact' => ($isCorp && $repContact !== '') ? $repContact : null,
+        'address'    => $address === '' ? null : $address,
+    ];
 }
 
 /* ================================================================
@@ -708,7 +1056,7 @@ function dt_log_deposit_old(PDO $pdo, string $action, string $text): void
  * ============================================================== */
 
 /**
- * List deposits or refunds (client-side DataTable).
+ * List deposits or refunds (client-side DataTable). The liability account of each row is read from its journal entry.
  *
  * @param PDO    $pdo  Connection.
  * @param string $kind deposit | refund.
@@ -721,24 +1069,32 @@ function dt_list_movements(PDO $pdo, string $kind): array
     $rows = dt_q(
         $pdo,
         "SELECT m.`{$cfg['id']}` AS id, m.customerid, c.name AS customername, m.accountid,
-                a.code AS accountcode, a.accountname, m.amount, m.`{$cfg['date']}` AS movedate, m.note
+                a.code AS accountcode, a.accountname,
+                ca.accountid AS creditaccountid, ca.code AS creditcode, ca.accountname AS creditaccountname,
+                m.amount, m.`{$cfg['date']}` AS movedate, m.note
            FROM `{$cfg['table']}` m
            JOIN customers c ON c.customerid = m.customerid
       LEFT JOIN accounts a ON a.accountid = m.accountid
-       ORDER BY m.`{$cfg['id']}` DESC"
+      LEFT JOIN journalentries je ON je.sourcetype = :src AND je.sourceid = m.`{$cfg['id']}`
+      LEFT JOIN journallines jl ON jl.journalentryid = je.journalentryid AND jl.skipbalance = 0
+      LEFT JOIN accounts ca ON ca.accountid = jl.accountid
+       ORDER BY m.`{$cfg['id']}` DESC",
+        ['src' => $cfg['source']]
     )->fetchAll();
 
     $data = [];
     foreach ($rows as $r) {
         $data[] = [
-            'id'           => (int)$r['id'],
-            'customerid'   => (int)$r['customerid'],
-            'customername' => (string)($r['customername'] ?? ''),
-            'accountid'    => (int)$r['accountid'],
-            'accountname'  => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
-            'amount'       => round((float)$r['amount'], 2),
-            'date'         => substr((string)$r['movedate'], 0, 10),
-            'note'         => (string)($r['note'] ?? ''),
+            'id'              => (int)$r['id'],
+            'customerid'      => (int)$r['customerid'],
+            'customername'    => (string)($r['customername'] ?? ''),
+            'accountid'       => (int)$r['accountid'],
+            'accountname'     => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
+            'creditaccountid' => $r['creditaccountid'] !== null ? (int)$r['creditaccountid'] : 0,
+            'creditname'      => trim((string)($r['creditcode'] ?? '') . ' ' . (string)($r['creditaccountname'] ?? '')),
+            'amount'          => round(dt_sum_to_minor((string)$r['amount']) / 100, 2),
+            'date'            => substr((string)$r['movedate'], 0, 10),
+            'note'            => (string)($r['note'] ?? ''),
         ];
     }
 
@@ -767,13 +1123,13 @@ function dt_list_balances(PDO $pdo): array
     )->fetchAll();
 
     $data       = [];
-    $totalCents = 0;
+    $totalMinor = 0;
     foreach ($rows as $r) {
-        $dep     = dt_cents($r['deposited']);
-        $used    = dt_cents($r['used']);
-        $ref     = dt_cents($r['refunded']);
+        $dep     = dt_sum_to_minor((string)$r['deposited']);
+        $used    = dt_sum_to_minor((string)$r['used']);
+        $ref     = dt_sum_to_minor((string)$r['refunded']);
         $balance = $dep - $used - $ref;
-        $totalCents += $balance;
+        $totalMinor += $balance;
         $data[] = [
             'customerid'   => (int)$r['customerid'],
             'customername' => (string)($r['name'] ?? ''),
@@ -786,7 +1142,7 @@ function dt_list_balances(PDO $pdo): array
 
     return [
         'success' => true, 'data' => $data,
-        'total' => round($totalCents / 100, 2), 'totaltext' => dt_money($totalCents / 100),
+        'total' => round($totalMinor / 100, 2), 'totaltext' => dt_money_minor($totalMinor),
     ];
 }
 
@@ -818,14 +1174,49 @@ function dt_act_balance(PDO $pdo): array
 {
     $customerId = max(0, (int)($_POST['customerid'] ?? 0));
     $refundId   = max(0, (int)($_POST['refundid'] ?? 0));
-    $cents      = $customerId > 0 ? dt_balance_cents($pdo, $customerId, 0, $refundId) : 0;
+    $minor      = $customerId > 0 ? dt_balance_minor($pdo, $customerId, 0, $refundId) : 0;
 
-    return ['success' => true, 'balance' => round($cents / 100, 2)];
+    return ['success' => true, 'balance' => round($minor / 100, 2)];
 }
 
 /**
- * Add (id = 0) or edit a deposit or a refund (one transaction).
- * Lock order: the touched customers in ascending id order, then the row being edited.
+ * Add a NEW customer (Individual or Corporate) from the deposit modal (one transaction).
+ * Needs the Customers permission. The new customer is returned so the page can select it at once.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ *
+ * @throws DtFail On invalid input or a missing permission.
+ */
+function dt_act_addcustomer(PDO $pdo): array
+{
+    if (!dt_has_permission(DT_CUSTOMER_MENU, DT_CUSTOMER_SUBMENU)) {
+        throw new DtFail('You do not have permission to add customers.');
+    }
+    $d = dt_read_customer_input();
+
+    return dt_transaction(static function (PDO $pdo) use ($d): array {
+        dt_q(
+            $pdo,
+            'INSERT INTO customers (name, customertype, companycontact, representativename, representativecontact, address)
+             VALUES (:n, :t, :c, :rn, :rc, :a)',
+            ['n' => $d['name'], 't' => $d['type'], 'c' => $d['contact'], 'rn' => $d['repname'], 'rc' => $d['repcontact'], 'a' => $d['address']]
+        );
+        $id = (int)$pdo->lastInsertId();
+        dt_log_deposit($pdo, 'Add', 'Customer added: ' . $d['name'] . ' (' . $d['type'] . ')');
+
+        return [
+            'success'  => true,
+            'message'  => 'Customer added successfully.',
+            'customer' => ['id' => $id, 'name' => $d['name']],
+        ];
+    });
+}
+
+/**
+ * Add (id = 0) or edit a deposit or a refund with its double entry (one transaction).
+ * Lock order: the touched customers in ascending id order, then the row being edited, then the accounts.
  *
  * @param PDO $pdo Connection.
  *
@@ -841,25 +1232,30 @@ function dt_act_save(PDO $pdo): array
     return dt_transaction(static function (PDO $pdo) use ($cfg, $d): array {
         $customerName = dt_check_customer($pdo, $d['customer']);
         dt_check_account($pdo, $d['account']);
+        dt_check_liability_account($pdo, $d['credit']);
 
         $oldCustomer = 0;
         if ($d['id'] > 0) {
             $oldCustomer = dt_peek_customer($pdo, $cfg, $d['id']);
         }
 
-        // Customers first (ascending id order), then the row being edited.
+        // Customers first (ascending id order), then the row being edited, then the accounts.
         dt_lock_customers($pdo, [$d['customer'], $oldCustomer]);
+        $old = null;
         if ($d['id'] > 0) {
-            $row = dt_lock_row($pdo, $cfg, $d['id']);
-            if ((int)$row['customerid'] !== $oldCustomer) {
+            $old = dt_lock_row($pdo, $cfg, $d['id']);
+            if ((int)$old['customerid'] !== $oldCustomer) {
                 throw new DtFail('This record was changed by someone else. Refresh the page and try again.');
             }
         }
+        $oldAccount = $old !== null ? (int)$old['accountid'] : 0;
+        $oldMinor   = $old !== null ? dt_decimal_to_minor((string)$old['amount']) : 0;
+        dt_lock_accounts($pdo, [$oldAccount, $d['account'], $d['credit']]);
 
         if ($cfg['kind'] === 'deposit' && $d['id'] > 0) {
             // After the change, no touched customer may end below 0.
             foreach (array_values(array_unique([$d['customer'], $oldCustomer])) as $cid) {
-                $after = dt_balance_cents($pdo, $cid, $d['id'], 0) + ($cid === $d['customer'] ? $d['cents'] : 0);
+                $after = dt_balance_minor($pdo, $cid, $d['id'], 0) + ($cid === $d['customer'] ? $d['minor'] : 0);
                 if ($after < 0) {
                     $name = $cid === $d['customer'] ? $customerName : (dt_customer_name($pdo, $cid) ?? '');
                     throw new DtFail(dt_negative_message($name, $after), false, 'amount');
@@ -869,16 +1265,16 @@ function dt_act_save(PDO $pdo): array
 
         if ($cfg['kind'] === 'refund') {
             // The refund being edited is left out of the balance used for the check.
-            $available = dt_balance_cents($pdo, $d['customer'], 0, $d['id']);
-            if ($d['cents'] > $available) {
-                throw new DtFail("Amount exceeds the customer's deposit balance (" . dt_money($available / 100) . ').', false, 'amount');
+            $available = dt_balance_minor($pdo, $d['customer'], 0, $d['id']);
+            if ($d['minor'] > $available) {
+                throw new DtFail("Amount exceeds the customer's deposit balance (" . dt_money_minor($available) . ').', false, 'amount');
             }
         }
 
         $values = [
             'c' => $d['customer'],
             'a' => $d['account'],
-            'm' => dt_f2($d['amount']),
+            'm' => dt_minor_to_decimal($d['minor']),
             'd' => $d['date'],
             'n' => $d['note'],
         ];
@@ -892,33 +1288,60 @@ function dt_act_save(PDO $pdo): array
                 $values + ['id' => $d['id']]
             );
             $rowId = $d['id'];
-            dt_log_deposit($pdo, 'Update', dt_text($cfg, 'updated', $rowId, $customerName, $d['amount']));
+            dt_journal_delete($pdo, $cfg['source'], $rowId);
+        } else {
+            dt_q(
+                $pdo,
+                "INSERT INTO `{$cfg['table']}` (customerid, accountid, amount, `{$cfg['date']}`, note)
+                 VALUES (:c, :a, :m, :d, :n)",
+                $values
+            );
+            $rowId = (int)$pdo->lastInsertId();
+        }
+
+        // Double entry. Deposit: Debit cash, Credit Customer Deposit (liability). Refund: Debit Customer Deposit, Credit cash.
+        $isDeposit = $cfg['kind'] === 'deposit';
+        dt_journal_post(
+            $pdo,
+            $cfg['source'],
+            $rowId,
+            $d['date'],
+            $cfg['log'] . ' #' . $rowId . ' ' . ($isDeposit ? 'from' : 'to') . ' customer ' . $customerName,
+            $isDeposit ? $d['account'] : $d['credit'],
+            $isDeposit ? $d['credit'] : $d['account'],
+            $d['minor'],
+            $isDeposit
+        );
+
+        // Cash rule: money taken out of a cash / bank account must not make it negative.
+        if ($isDeposit) {
+            if ($old !== null && $oldAccount > 0 && ($oldAccount !== $d['account'] || $d['minor'] < $oldMinor)) {
+                dt_assert_balance_ok($pdo, $oldAccount, 'change');
+            }
+        } else {
+            dt_assert_balance_ok($pdo, $d['account'], 'save');
+        }
+
+        if ($d['id'] > 0) {
+            dt_log_deposit($pdo, 'Update', dt_text($cfg, 'updated', $rowId, $customerName, $d['minor']));
 
             return ['success' => true, 'message' => $cfg['noun'] . ' updated successfully.'];
         }
-
-        dt_q(
-            $pdo,
-            "INSERT INTO `{$cfg['table']}` (customerid, accountid, amount, `{$cfg['date']}`, note)
-             VALUES (:c, :a, :m, :d, :n)",
-            $values
-        );
-        $rowId = (int)$pdo->lastInsertId();
-        dt_log_deposit($pdo, 'Add', dt_text($cfg, 'added', $rowId, $customerName, $d['amount']));
+        dt_log_deposit($pdo, 'Add', dt_text($cfg, 'added', $rowId, $customerName, $d['minor']));
 
         return ['success' => true, 'message' => $cfg['noun'] . ' added successfully.'];
     });
 }
 
 /**
- * Delete a deposit or a refund (one transaction). A refund can always be deleted;
- * a deposit only when its customer balance without it stays at 0 or more.
+ * Delete a deposit or a refund with its journal entry (one transaction). A refund can always be deleted;
+ * a deposit only when its customer balance without it stays at 0 or more and its cash account stays at 0 or more.
  *
  * @param PDO $pdo Connection.
  *
  * @return array<string,mixed> Payload.
  *
- * @throws DtFail When not found or the balance would become negative.
+ * @throws DtFail When not found or a balance would become negative.
  */
 function dt_act_delete(PDO $pdo): array
 {
@@ -933,18 +1356,26 @@ function dt_act_delete(PDO $pdo): array
         if ((int)$row['customerid'] !== $customerId) {
             throw new DtFail('This record was changed by someone else. Refresh the page and try again.');
         }
+        $account = (int)$row['accountid'];
+        dt_lock_accounts($pdo, [$account]);
 
         $customerName = dt_customer_name($pdo, $customerId) ?? '';
 
         if ($cfg['kind'] === 'deposit') {
-            $after = dt_balance_cents($pdo, $customerId, $id, 0);
+            $after = dt_balance_minor($pdo, $customerId, $id, 0);
             if ($after < 0) {
                 throw new DtFail(dt_negative_message($customerName, $after));
             }
         }
 
+        dt_journal_delete($pdo, $cfg['source'], $id);
         dt_q($pdo, "DELETE FROM `{$cfg['table']}` WHERE `{$cfg['id']}` = :id", ['id' => $id]);
-        dt_log_deposit($pdo, 'Delete', dt_text($cfg, 'deleted', $id, $customerName, (float)$row['amount']));
+
+        if ($cfg['kind'] === 'deposit') {
+            dt_assert_balance_ok($pdo, $account, 'delete');
+        }
+
+        dt_log_deposit($pdo, 'Delete', dt_text($cfg, 'deleted', $id, $customerName, dt_decimal_to_minor((string)$row['amount'])));
 
         return ['success' => true, 'message' => $cfg['noun'] . ' deleted successfully.'];
     });
@@ -961,8 +1392,11 @@ function dt_handle_post(): never
         dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
     }
 
-    $handlers = ['list' => 'dt_act_list', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete', 'balance' => 'dt_act_balance'];
-    $action   = (string)($_POST['action'] ?? '');
+    $handlers = [
+        'list' => 'dt_act_list', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
+        'balance' => 'dt_act_balance', 'addcustomer' => 'dt_act_addcustomer',
+    ];
+    $action = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
         dt_json(dt_fail('Unknown action.'), 400);
     }
@@ -991,7 +1425,7 @@ function dt_handle_post(): never
 }
 
 /* ================================================================
- * 5. PAGE DATA (customers and receiving accounts)
+ * 5. PAGE DATA (customers, cash accounts, Customer Deposit accounts)
  * ============================================================== */
 
 /**
@@ -1011,7 +1445,7 @@ function dt_load_customers(PDO $pdo): array
 }
 
 /**
- * Accounts: active Assets sub-accounts, sorted naturally by code.
+ * Cash accounts: active Assets sub-accounts, sorted naturally by code.
  *
  * @param PDO $pdo Connection.
  *
@@ -1027,6 +1461,43 @@ function dt_load_accounts(PDO $pdo): array
     usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
 
     return $rows;
+}
+
+/**
+ * Customer Deposit accounts: active Liability posting (leaf) accounts, sorted naturally by code.
+ * The preselected one is the first account ticked "deposit" in dropdownroles (when that column exists)
+ * or whose name contains "deposit"; with none of them nothing is preselected.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{accounts:array<int,array<string,mixed>>,default:int} Rows (accountid, code, accountname) and the default id (0 = none).
+ */
+function dt_load_liability_accounts(PDO $pdo): array
+{
+    $sql = "SELECT a.accountid, a.code, a.accountname, %s AS dropdownroles
+              FROM accounts a
+             WHERE a.status = 'ON' AND a.accounttype = 'Liability'
+               AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)";
+    try {
+        $rows = dt_q($pdo, sprintf($sql, 'a.dropdownroles'))->fetchAll();
+    } catch (PDOException $e) {
+        if ($e->getCode() !== '42S22') {
+            throw $e;
+        }
+        $rows = dt_q($pdo, sprintf($sql, 'NULL'))->fetchAll();
+    }
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+
+    $default = 0;
+    foreach ($rows as $r) {
+        $roles = array_map('trim', explode(',', strtolower((string)($r['dropdownroles'] ?? ''))));
+        if (in_array('deposit', $roles, true) || stripos((string)$r['accountname'], 'deposit') !== false) {
+            $default = (int)$r['accountid'];
+            break;
+        }
+    }
+
+    return ['accounts' => $rows, 'default' => $default];
 }
 
 /* ================================================================
@@ -1215,6 +1686,8 @@ body.enlarged .brand-text { display: none; }
 .btn-danger:disabled { background: var(--danger); border-color: var(--danger); color: #ffffff; opacity: .6; }
 .btn-secondary { background: #545b64; border-color: #545b64; color: #ffffff; }
 .btn-secondary:hover, .btn-secondary:focus { background: #3f454c; border-color: #3f454c; color: #ffffff; box-shadow: none; }
+.btn-outline-success { border-radius: 0; color: var(--brand-accent-dark); border-color: var(--brand-accent-dark); background: #ffffff; }
+.btn-outline-success:hover, .btn-outline-success:focus { background: var(--brand-accent-dark); border-color: var(--brand-accent-dark); color: #ffffff; box-shadow: none; }
 .act-btn { padding: 2px 8px; font-size: 13px; }
 .btn:focus-visible { outline: 3px solid var(--brand-accent); outline-offset: 2px; box-shadow: none; }
 
@@ -1231,6 +1704,10 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
 .help-line { margin-top: 4px; font-size: 13px; color: var(--muted); min-height: 19px; }
+.label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: .5rem; }
+.label-row label { margin-bottom: 0; }
+.rep-box { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 12px; }
+.rep-title { font-size: 13px; font-weight: 600; color: var(--brand-primary); margin: 0 0 10px; text-transform: uppercase; letter-spacing: .03em; }
 
 /* ===== Balances ===== */
 .summary-line { margin-bottom: 12px; font-size: 14px; color: var(--text); }
@@ -1417,21 +1894,21 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
-            $isAccounting = ($key === 'accounting'); ?>
+        <?php foreach ($p['nav'] as $item):
+            $isAccounting = ($item['key'] === 'accounting'); ?>
             <li>
-                <?php if ($subs): ?>
-                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($label) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($key) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span><?= dt_icon('caret') ?>
+                <?php if ($item['subs']): ?>
+                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($item['label']) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($item['key']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span><?= dt_icon('caret') ?>
                     </button>
-                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($key) ?>">
-                        <?php foreach ($subs as [$subLabel, $subPage]): ?>
-                            <a href="<?= dt_e($subPage) ?>"<?= ($isAccounting && $subPage === 'customerdeposit.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($subLabel) ?></span></a>
+                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($item['key']) ?>">
+                        <?php foreach ($item['subs'] as $sub): ?>
+                            <a href="<?= dt_e($sub['page']) ?>"<?= ($isAccounting && $sub['page'] === 'customerdeposit.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($sub['label']) ?></span></a>
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
+                    <a href="<?= dt_e($item['page']) ?>" title="<?= dt_e($item['label']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span>
                     </a>
                 <?php endif; ?>
             </li>
@@ -1507,7 +1984,8 @@ function dt_view_tabs(): void
                           <th class="px60">#</th>
                           <th>Deposit</th>
                           <th>Customer</th>
-                          <th>Account</th>
+                          <th>Deposit To (Debit)</th>
+                          <th>Credit Account</th>
                           <th class="text-right">Amount</th>
                           <th>Date</th>
                           <th>Note</th>
@@ -1529,7 +2007,8 @@ function dt_view_tabs(): void
                           <th class="px60">#</th>
                           <th>Refund</th>
                           <th>Customer</th>
-                          <th>Account</th>
+                          <th>Refund From (Credit)</th>
+                          <th>Debit Account</th>
                           <th class="text-right">Amount</th>
                           <th>Date</th>
                           <th>Note</th>
@@ -1568,15 +2047,17 @@ function dt_view_tabs(): void
 }
 
 /**
- * Add / edit deposit modal.
+ * Add / edit deposit modal (with the New customer button and the double entry hint).
  *
- * @param array<int,array<string,mixed>> $customers Customers (Walk-in not listed).
- * @param array<int,array<string,mixed>> $accounts  Receiving accounts.
- * @param string                         $today     Today (Y-m-d).
+ * @param array<int,array<string,mixed>> $customers   Customers (Walk-in not listed).
+ * @param array<int,array<string,mixed>> $accounts    Cash accounts (debit).
+ * @param array<int,array<string,mixed>> $liabilities Customer Deposit accounts (credit).
+ * @param string                         $today       Today (Y-m-d).
+ * @param bool                           $canAddCustomer Whether the user may add customers.
  *
  * @return void
  */
-function dt_modal_deposit(array $customers, array $accounts, string $today): void
+function dt_modal_deposit(array $customers, array $accounts, array $liabilities, string $today, bool $canAddCustomer): void
 {
     ?>
   <div class="modal fade" id="dModal" tabindex="-1" role="dialog" aria-labelledby="dModalTitle" aria-hidden="true">
@@ -1589,7 +2070,12 @@ function dt_modal_deposit(array $customers, array $accounts, string $today): voi
         <div class="modal-body">
           <input type="hidden" id="dId" value="0">
           <div class="form-group">
-            <label for="dCustomer">Customer <span class="req">*</span></label>
+            <div class="label-row">
+              <label for="dCustomer">Customer <span class="req">*</span></label>
+              <?php if ($canAddCustomer): ?>
+                <button type="button" class="btn btn-outline-success btn-sm" id="btnNewCustomer"><i class="fas fa-user-plus mr-1" aria-hidden="true"></i> New customer</button>
+              <?php endif; ?>
+            </div>
             <select class="form-control" id="dCustomer" required>
               <option value="">Select customer</option>
               <?php foreach ($customers as $c): ?>
@@ -1599,7 +2085,7 @@ function dt_modal_deposit(array $customers, array $accounts, string $today): voi
             <div class="invalid-feedback" id="dCustomerFb">Customer is required.</div>
           </div>
           <div class="form-group">
-            <label for="dAccount">Account <span class="req">*</span></label>
+            <label for="dAccount">Deposit To Account (Debit) <span class="req">*</span></label>
             <select class="form-control" id="dAccount" required>
               <option value="">Select account</option>
               <?php foreach ($accounts as $a): ?>
@@ -1608,11 +2094,22 @@ function dt_modal_deposit(array $customers, array $accounts, string $today): voi
             </select>
             <div class="invalid-feedback" id="dAccountFb">Account is required.</div>
           </div>
+          <div class="form-group">
+            <label for="dCredit">Customer Deposit Account (Credit) <span class="req">*</span></label>
+            <select class="form-control" id="dCredit" required>
+              <option value="">Select account</option>
+              <?php foreach ($liabilities as $a): ?>
+                <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
+              <?php endforeach; ?>
+            </select>
+            <div class="help-line">Liability account: the money we hold for the customer.</div>
+            <div class="invalid-feedback" id="dCreditFb">Customer Deposit account is required.</div>
+          </div>
           <div class="form-row">
             <div class="form-group col-md-6">
               <label for="dAmount">Amount <span class="req">*</span></label>
-              <input type="number" class="form-control" id="dAmount" step="0.01" min="0.01" required>
-              <div class="invalid-feedback" id="dAmountFb">Enter an amount greater than 0.</div>
+              <input type="number" class="form-control" id="dAmount" step="0.01" min="0.01" max="999999999.99" inputmode="decimal" required>
+              <div class="invalid-feedback" id="dAmountFb">Enter an amount greater than 0, with up to 2 decimals.</div>
             </div>
             <div class="form-group col-md-6">
               <label for="dDate">Date <span class="req">*</span></label>
@@ -1620,7 +2117,7 @@ function dt_modal_deposit(array $customers, array $accounts, string $today): voi
               <div class="invalid-feedback" id="dDateFb">Date is required.</div>
             </div>
           </div>
-          <div class="form-group mb-0">
+          <div class="form-group">
             <label for="dNote">Note</label>
             <input type="text" class="form-control" id="dNote" maxlength="<?= DT_MAX_NOTE ?>">
             <div class="invalid-feedback" id="dNoteFb">The note is too long.</div>
@@ -1639,13 +2136,14 @@ function dt_modal_deposit(array $customers, array $accounts, string $today): voi
 /**
  * Add / edit refund modal (shows the available deposit balance of the chosen customer).
  *
- * @param array<int,array<string,mixed>> $customers Customers (Walk-in not listed).
- * @param array<int,array<string,mixed>> $accounts  Paying accounts.
- * @param string                         $today     Today (Y-m-d).
+ * @param array<int,array<string,mixed>> $customers   Customers (Walk-in not listed).
+ * @param array<int,array<string,mixed>> $accounts    Paying cash accounts (credit).
+ * @param array<int,array<string,mixed>> $liabilities Customer Deposit accounts (debit).
+ * @param string                         $today       Today (Y-m-d).
  *
  * @return void
  */
-function dt_modal_refund(array $customers, array $accounts, string $today): void
+function dt_modal_refund(array $customers, array $accounts, array $liabilities, string $today): void
 {
     ?>
   <div class="modal fade" id="rModal" tabindex="-1" role="dialog" aria-labelledby="rModalTitle" aria-hidden="true">
@@ -1669,7 +2167,7 @@ function dt_modal_refund(array $customers, array $accounts, string $today): void
             <div class="help-line" id="rBalance" aria-live="polite"></div>
           </div>
           <div class="form-group">
-            <label for="rAccount">Account <span class="req">*</span></label>
+            <label for="rAccount">Refund From Account (Credit) <span class="req">*</span></label>
             <select class="form-control" id="rAccount" required>
               <option value="">Select account</option>
               <?php foreach ($accounts as $a): ?>
@@ -1678,11 +2176,22 @@ function dt_modal_refund(array $customers, array $accounts, string $today): void
             </select>
             <div class="invalid-feedback" id="rAccountFb">Account is required.</div>
           </div>
+          <div class="form-group">
+            <label for="rCredit">Customer Deposit Account (Debit) <span class="req">*</span></label>
+            <select class="form-control" id="rCredit" required>
+              <option value="">Select account</option>
+              <?php foreach ($liabilities as $a): ?>
+                <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
+              <?php endforeach; ?>
+            </select>
+            <div class="help-line">Liability account: the money we hold for the customer goes down.</div>
+            <div class="invalid-feedback" id="rCreditFb">Customer Deposit account is required.</div>
+          </div>
           <div class="form-row">
             <div class="form-group col-md-6">
               <label for="rAmount">Amount <span class="req">*</span></label>
-              <input type="number" class="form-control" id="rAmount" step="0.01" min="0.01" required>
-              <div class="invalid-feedback" id="rAmountFb">Enter an amount greater than 0.</div>
+              <input type="number" class="form-control" id="rAmount" step="0.01" min="0.01" max="999999999.99" inputmode="decimal" required>
+              <div class="invalid-feedback" id="rAmountFb">Enter an amount greater than 0, with up to 2 decimals.</div>
             </div>
             <div class="form-group col-md-6">
               <label for="rDate">Date <span class="req">*</span></label>
@@ -1690,7 +2199,7 @@ function dt_modal_refund(array $customers, array $accounts, string $today): void
               <div class="invalid-feedback" id="rDateFb">Date is required.</div>
             </div>
           </div>
-          <div class="form-group mb-0">
+          <div class="form-group">
             <label for="rNote">Note</label>
             <input type="text" class="form-control" id="rNote" maxlength="<?= DT_MAX_NOTE ?>">
             <div class="invalid-feedback" id="rNoteFb">The note is too long.</div>
@@ -1698,6 +2207,72 @@ function dt_modal_refund(array $customers, array $accounts, string $today): void
         </div>
         <div class="modal-footer">
           <button type="submit" class="btn btn-success btn-sm" id="btnSaveRefund"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/**
+ * New customer modal (Individual or Corporate, same fields as pages/customers.php).
+ * The Representative block is shown for Corporate customers only (JavaScript).
+ *
+ * @return void
+ */
+function dt_modal_customer(): void
+{
+    ?>
+  <div class="modal fade" id="cuModal" tabindex="-1" role="dialog" aria-labelledby="cuModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <form class="modal-content" id="cuForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="cuModalTitle">New Customer</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label for="cuType">Customer type <span class="req">*</span></label>
+            <select class="form-control" id="cuType" required>
+              <?php foreach (DT_CUSTOMER_TYPES as $t): ?>
+                <option value="<?= dt_e($t) ?>"><?= dt_e($t) ?></option>
+              <?php endforeach; ?>
+            </select>
+            <div class="invalid-feedback" id="cuTypeFb">Select a valid customer type.</div>
+          </div>
+          <div class="form-group">
+            <label for="cuName"><span id="cuNameText">Customer name</span> <span class="req">*</span></label>
+            <input type="text" class="form-control" id="cuName" maxlength="<?= DT_MAX_NAME ?>" required>
+            <div class="invalid-feedback" id="cuNameFb">Customer name is required.</div>
+          </div>
+          <div class="form-group">
+            <label for="cuContact" id="cuContactText">Contact</label>
+            <input type="text" class="form-control" id="cuContact" maxlength="<?= DT_MAX_CONTACT ?>">
+            <div class="invalid-feedback" id="cuContactFb">One of the fields is too long.</div>
+          </div>
+          <div class="form-group">
+            <label for="cuAddress">Address</label>
+            <input type="text" class="form-control" id="cuAddress" maxlength="<?= DT_MAX_ADDRESS ?>">
+            <div class="invalid-feedback" id="cuAddressFb">One of the fields is too long.</div>
+          </div>
+
+          <div class="rep-box" id="cuRepBox" hidden>
+            <p class="rep-title">Representative</p>
+            <div class="form-group">
+              <label for="cuRepName">Representative name</label>
+              <input type="text" class="form-control" id="cuRepName" maxlength="<?= DT_MAX_REP_NAME ?>">
+              <div class="invalid-feedback" id="cuRepNameFb">One of the fields is too long.</div>
+            </div>
+            <div class="form-group mb-0">
+              <label for="cuRepContact">Representative contact</label>
+              <input type="text" class="form-control" id="cuRepContact" maxlength="<?= DT_MAX_REP_CONTACT ?>">
+              <div class="invalid-feedback" id="cuRepContactFb">One of the fields is too long.</div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveCustomer"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
           <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
         </div>
       </form>
@@ -1737,12 +2312,14 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission). WRONG NOW: dt_require_login() and dt_require_permission(7, 9) below DO check.
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (Accounting > Customer Deposit = menu 7, submenu 9) = 403 page (POST = JSON 403).
  * ============================================================== */
+
+dt_security_headers();
 
 dt_require_login();
 dt_require_permission(7, 9);
-dt_security_headers();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1761,18 +2338,20 @@ $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
 $userName   = trim((string)($_SESSION['name'] ?? ''));
 $userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
-$userNameOld = 'Administrator';
-$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $today      = date('Y-m-d');
 
-$customers = [];
-$accounts  = [];
+$customers   = [];
+$accounts    = [];
+$liabilities = ['accounts' => [], 'default' => 0];
 try {
-    $customers = dt_load_customers(dt_pdo());
-    $accounts  = dt_load_accounts(dt_pdo());
+    $pdo         = dt_pdo();
+    $customers   = dt_load_customers($pdo);
+    $accounts    = dt_load_accounts($pdo);
+    $liabilities = dt_load_liability_accounts($pdo);
 } catch (Throwable $e) {
     dt_log_error('[customerdeposit view] ' . dt_describe_throwable($e));
     if (session_status() === PHP_SESSION_ACTIVE) {
@@ -1783,41 +2362,15 @@ try {
     echo 'Server error. Please try again.';
     exit;
 }
-if (session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
+
+$canAddCustomer = dt_has_permission(DT_CUSTOMER_MENU, DT_CUSTOMER_SUBMENU);
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
+ * Sidebar (same definition and permission ids as pages/dashboard.php).
+ * ALL pages live flat in pages/, so every link is just a file name.
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @var list<array<string,mixed>> $allNavigation
  */
-if (!function_exists('dt_filter_navigation')) {
-    function dt_filter_navigation(array $menu): array
-    {
-        $allowed = [];
-        foreach ($menu as $item) {
-            if ($item['subs'] === []) {
-                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
-                    $allowed[] = $item;
-                }
-                continue;
-            }
-            $subs = array_values(array_filter(
-                $item['subs'],
-                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
-            ));
-            if ($subs !== []) {
-                $item['subs'] = $subs;
-                $allowed[]    = $item;
-            }
-        }
-
-        return $allowed;
-    }
-}
-
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
@@ -1868,77 +2421,25 @@ $allNavigation = [
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
+$navigation = dt_filter_navigation($allNavigation);
 
-// Convert the filtered menu to the tuple format that dt_render_open() already reads.
-dt_session_start(); // dt_has_permission() needs an active session
-$navigation = [];
-foreach (dt_filter_navigation($allNavigation) as $navItem) {
-    $navSubs = [];
-    foreach ($navItem['subs'] as $navSub) {
-        $navSubs[] = [$navSub['label'], $navSub['page']];
-    }
-    $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
-}
-
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
 ];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = array_values(array_filter(
-    [['Users', 'users.php', 'users', 10, 1], ['Activities', 'activities.php', 'activities', 10, 2]],
-    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+$userMenu = array_values(array_map(
+    static fn (array $m): array => [$m[0], $m[1], $m[2]],
+    array_filter(
+        $allUserMenu,
+        static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+    )
 ));
 
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -1952,11 +2453,20 @@ $page = [
 dt_render_open($page);
 dt_view_tabs();
 dt_render_close();
-dt_modal_deposit($customers, $accounts, $today);
-dt_modal_refund($customers, $accounts, $today);
+dt_modal_deposit($customers, $accounts, $liabilities['accounts'], $today, $canAddCustomer);
+dt_modal_refund($customers, $accounts, $liabilities['accounts'], $today);
+if ($canAddCustomer) {
+    dt_modal_customer();
+}
 dt_modal_delete();
 
-$cfg       = ['csrf' => $csrf, 'self' => 'customerdeposit.php', 'today' => $today, 'hasAccounts' => count($accounts) > 0];
+$cfg = [
+    'csrf' => $csrf, 'self' => 'customerdeposit.php', 'today' => $today,
+    'hasAccounts' => count($accounts) > 0,
+    'hasCredits' => count($liabilities['accounts']) > 0,
+    'defaultCredit' => $liabilities['default'],
+    'canAddCustomer' => $canAddCustomer,
+];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
 
@@ -2099,14 +2609,20 @@ $n         = dt_n();
       return Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    // A 401 means the session ended: go back to the login page.
+    function apiFail(xhr) {
+      if (xhr && xhr.status === 401) {
+        window.location.href = '../login.php';
+        return;
+      }
+      var msg = (xhr && xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
+      toastr.error(msg);
+    }
+
     // POST helper: always sends CSRF, expects JSON
     function api(data) {
       data.csrf_token = CSRF;
-      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
-        .fail(function (xhr) {
-          var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
-          toastr.error(msg);
-        });
+      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' }).fail(apiFail);
     }
 </script>
 
@@ -2133,6 +2649,9 @@ $n         = dt_n();
     }
     function textCol(key) {
       return { data: key, render: function (d, type) { return type === 'display' ? esc(d) : d; } };
+    }
+    function creditCol(key) {
+      return { data: key, render: function (d, type) { return type === 'display' ? (d ? esc(d) : '-') : (d || ''); } };
     }
     function amountCol(key) {
       return {
@@ -2184,6 +2703,7 @@ $n         = dt_n();
             return json.data;
           },
           error: function (xhr) {
+            if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
             if (window.console) { console.warn(listKind + ' list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
             toastr.error(texts.loadError);
           }
@@ -2199,7 +2719,7 @@ $n         = dt_n();
           $.extend({}, base, { extend: 'copyHtml5',  text: '<i class="fas fa-copy"></i> Copy',        title: '' }),
           $.extend({}, base, { extend: 'csvHtml5',   text: '<i class="fas fa-file-csv"></i> CSV' }),
           $.extend({}, base, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel' }),
-          $.extend({}, base, { extend: 'pdfHtml5',   text: '<i class="fas fa-file-pdf"></i> PDF', orientation: 'portrait', pageSize: 'A4', customize: pdfFn }),
+          $.extend({}, base, { extend: 'pdfHtml5',   text: '<i class="fas fa-file-pdf"></i> PDF', orientation: 'landscape', pageSize: 'A4', customize: pdfFn }),
           $.extend({}, base, { extend: 'print',      text: '<i class="fas fa-print"></i> Print' })
         ],
         drawCallback: function () {
@@ -2215,12 +2735,14 @@ $n         = dt_n();
       return dt;
     }
 
+    // Deposit and refund tables: #, id, customer, cash account, liability account, amount, date, note, action
     function movementColumns(word) {
       return [
         numberCol(),
         { data: 'id' },
         textCol('customername'),
         textCol('accountname'),
+        creditCol('creditname'),
         amountCol('amount'),
         { data: 'date', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
         textCol('note'),
@@ -2234,12 +2756,12 @@ $n         = dt_n();
         return;
       }
       if (id === 'paneDep') {
-        tables[id] = makeTable('#dTable', 'deposits', movementColumns('deposit'), [[1, 'desc']], [1, 2, 3, 4, 5, 6],
-          pdfCustomize([42, '*', '*', 62, 58, '*'], [3]),
+        tables[id] = makeTable('#dTable', 'deposits', movementColumns('deposit'), [[1, 'desc']], [1, 2, 3, 4, 5, 6, 7],
+          pdfCustomize([40, '*', '*', '*', 62, 58, '*'], [4]),
           { title: 'Customer Deposits', search: 'Search deposit...', empty: 'No deposits found', loadError: 'Could not load deposits.' });
       } else if (id === 'paneRef') {
-        tables[id] = makeTable('#rTable', 'refunds', movementColumns('refund'), [[1, 'desc']], [1, 2, 3, 4, 5, 6],
-          pdfCustomize([42, '*', '*', 62, 58, '*'], [3]),
+        tables[id] = makeTable('#rTable', 'refunds', movementColumns('refund'), [[1, 'desc']], [1, 2, 3, 4, 5, 6, 7],
+          pdfCustomize([40, '*', '*', '*', 62, 58, '*'], [4]),
           { title: 'Deposit Refunds', search: 'Search refund...', empty: 'No refunds found', loadError: 'Could not load refunds.' });
       } else if (id === 'paneBal') {
         tables[id] = makeTable('#bTable', 'balances', [
@@ -2275,18 +2797,18 @@ $n         = dt_n();
     function rowData(id, el) { return tables[id].row($(el).closest('tr')).data(); }
 
     /* ---------- Select2 ---------- */
-    $('#dCustomer, #dAccount').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#dModal') });
-    $('#rCustomer, #rAccount').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#rModal') });
+    $('#dCustomer, #dAccount, #dCredit').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#dModal') });
+    $('#rCustomer, #rAccount, #rCredit').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#rModal') });
 
     /* ---------- Per-kind setup: server field name => input selector (feedback element is selector + "Fb") ---------- */
     var K = {
       deposit: {
         modal: '#dModal', form: '#dForm', title: '#dModalTitle', id: '#dId', btn: '#btnSaveDeposit', dateKey: 'depositdate', word: 'Deposit',
-        fields: { customerid: '#dCustomer', accountid: '#dAccount', amount: '#dAmount', depositdate: '#dDate', note: '#dNote' }
+        fields: { customerid: '#dCustomer', accountid: '#dAccount', creditaccountid: '#dCredit', amount: '#dAmount', depositdate: '#dDate', note: '#dNote' }
       },
       refund: {
         modal: '#rModal', form: '#rForm', title: '#rModalTitle', id: '#rId', btn: '#btnSaveRefund', dateKey: 'refunddate', word: 'Refund',
-        fields: { customerid: '#rCustomer', accountid: '#rAccount', amount: '#rAmount', refunddate: '#rDate', note: '#rNote' }
+        fields: { customerid: '#rCustomer', accountid: '#rAccount', creditaccountid: '#rCredit', amount: '#rAmount', refunddate: '#rDate', note: '#rNote' }
       }
     };
 
@@ -2344,6 +2866,10 @@ $n         = dt_n();
         toastr.warning('Add an active asset account in Chart of Accounts first.');
         return;
       }
+      if (!CFG.hasCredits) {
+        toastr.warning('Add an active Liability account (for example Customer Deposits) in Chart of Accounts first.');
+        return;
+      }
       $(k.form)[0].reset();
       clearInvalid(k);
       if (kind === 'refund') { balReq++; $('#rBalance').text(''); }
@@ -2352,6 +2878,7 @@ $n         = dt_n();
       $(k.fields[k.dateKey]).val(d ? d.date : TODAY);
       setSelect(k.fields.customerid, d ? d.customerid : '');
       setSelect(k.fields.accountid, d ? d.accountid : '');
+      setSelect(k.fields.creditaccountid, (d && d.creditaccountid) ? d.creditaccountid : CFG.defaultCredit);
       $(k.fields.amount).val(d ? Number(d.amount).toFixed(2) : '');
       $(k.fields.note).val(d ? (d.note || '') : '');
       $(k.title).text((d ? 'Edit ' : 'Add ') + k.word);
@@ -2380,13 +2907,16 @@ $n         = dt_n();
 
         var customer = $(k.fields.customerid).val();
         var account  = $(k.fields.accountid).val();
-        var amount   = parseFloat($(k.fields.amount).val());
+        var credit   = $(k.fields.creditaccountid).val();
+        var amount   = $.trim($(k.fields.amount).val());
         var date     = $(k.fields[k.dateKey]).val();
 
-        if (!customer)                    { focusField(markInvalid(k, 'customerid')); return; }
-        if (!account)                     { focusField(markInvalid(k, 'accountid')); return; }
-        if (isNaN(amount) || amount <= 0) { focusField(markInvalid(k, 'amount')); return; }
-        if (!date)                        { focusField(markInvalid(k, dateKeyOf(k))); return; }
+        if (!customer) { focusField(markInvalid(k, 'customerid')); return; }
+        if (!account)  { focusField(markInvalid(k, 'accountid')); return; }
+        if (!credit)   { focusField(markInvalid(k, 'creditaccountid')); return; }
+        if (account === credit) { focusField(markInvalid(k, 'creditaccountid', 'The Customer Deposit account must be different from the cash account.')); return; }
+        if (!/^\d{1,9}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) { focusField(markInvalid(k, 'amount')); return; }
+        if (!date) { focusField(markInvalid(k, k.dateKey)); return; }
 
         var data = {
           action: 'save',
@@ -2394,7 +2924,8 @@ $n         = dt_n();
           id: $(k.id).val(),
           customerid: customer,
           accountid: account,
-          amount: $(k.fields.amount).val(),
+          creditaccountid: credit,
+          amount: amount,
           note: $.trim($(k.fields.note).val())
         };
         data[k.dateKey] = date;
@@ -2415,7 +2946,106 @@ $n         = dt_n();
       });
     });
 
-    function dateKeyOf(k) { return k.dateKey; }
+    /* ---------- New customer (Individual or Corporate) from the deposit modal ----------
+       The deposit modal is hidden while the customer modal is open (one modal at a time), then shown again
+       with everything the user already typed; the new customer is selected. */
+    var CU_FIELDS = {
+      customertype: '#cuType',
+      name: '#cuName',
+      companycontact: '#cuContact',
+      representativename: '#cuRepName',
+      representativecontact: '#cuRepContact',
+      address: '#cuAddress'
+    };
+    var CU_DEFAULT_FB = {};
+    $.each(CU_FIELDS, function (key, sel) { CU_DEFAULT_FB[key] = $(sel + 'Fb').text(); });
+    var reopenDeposit = false;
+
+    function cuClearInvalid() {
+      $.each(CU_FIELDS, function (key, sel) {
+        $(sel).removeClass('is-invalid');
+        $(sel + 'Fb').text(CU_DEFAULT_FB[key]);
+      });
+    }
+
+    // Labels and the Representative block follow the chosen type
+    function cuApplyType() {
+      var corporate = $('#cuType').val() === 'Corporate';
+      $('#cuNameText').text(corporate ? 'Company name' : 'Customer name');
+      $('#cuContactText').text(corporate ? 'Company contact' : 'Contact');
+      $('#cuRepBox').prop('hidden', !corporate);
+      $('#cuNameFb').text((corporate ? 'Company name' : 'Customer name') + ' is required.');
+      CU_DEFAULT_FB.name = (corporate ? 'Company name' : 'Customer name') + ' is required.';
+      $('#cuModalTitle').text('New ' + $('#cuType').val() + ' Customer');
+    }
+
+    function cuOpen() {
+      $('#cuForm')[0].reset();
+      $('#cuType').val('Individual');
+      cuClearInvalid();
+      cuApplyType();
+      $('#cuModal').modal('show');
+    }
+
+    function addCustomerOption(id, name) {
+      $.each(['#dCustomer', '#rCustomer'], function (i, sel) {
+        $(sel).append($('<option>').val(String(id)).text(name));
+      });
+    }
+
+    $('#cuType').on('change', cuApplyType);
+    $('#cuType, #cuName, #cuContact, #cuAddress, #cuRepName, #cuRepContact').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#cuModal').on('shown.bs.modal', function () { $('#cuName').trigger('focus'); });
+
+    $('#btnNewCustomer').on('click', function () {
+      reopenDeposit = true;
+      $('#dModal').one('hidden.bs.modal', cuOpen).modal('hide');
+    });
+
+    $('#cuModal').on('hidden.bs.modal', function () {
+      if (reopenDeposit) {
+        reopenDeposit = false;
+        $('#dModal').modal('show');
+      }
+    });
+
+    $('#cuForm').on('submit', function (e) {
+      e.preventDefault();
+      cuClearInvalid();
+
+      var type      = $('#cuType').val();
+      var corporate = type === 'Corporate';
+      var name      = $.trim($('#cuName').val());
+      if (name === '') {
+        $('#cuName').addClass('is-invalid').trigger('focus');
+        return;
+      }
+
+      var $btn = $('#btnSaveCustomer').prop('disabled', true);
+      api({
+        action: 'addcustomer',
+        customertype: type,
+        name: name,
+        companycontact: $.trim($('#cuContact').val()),
+        representativename: corporate ? $.trim($('#cuRepName').val()) : '',
+        representativecontact: corporate ? $.trim($('#cuRepContact').val()) : '',
+        address: $.trim($('#cuAddress').val())
+      }).done(function (res) {
+        if (res.success) {
+          addCustomerOption(res.customer.id, res.customer.name);
+          setSelect('#dCustomer', res.customer.id);
+          $('#dCustomer').removeClass('is-invalid');
+          toastr.success(res.message);
+          $('#cuModal').modal('hide');
+          return;
+        }
+        if (res.field && CU_FIELDS[res.field]) {
+          $(CU_FIELDS[res.field] + 'Fb').text(res.message);
+          $(CU_FIELDS[res.field]).addClass('is-invalid').trigger('focus');
+        }
+        toastr.error(res.message);
+      }).always(function () { $btn.prop('disabled', false); });
+    });
 
     /* ---------- Delete ---------- */
     var deleteId = 0;
@@ -2429,7 +3059,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete ' + word.toLowerCase() + ' '),
         $('<b>').text('#' + d.id),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.customername || '') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.customername || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     }

@@ -15,20 +15,32 @@ declare(strict_types=1);
  *
  * Capital raises the balance of an asset account, Drawing lowers it and can never take more than
  * the balance of that account. Shares can never add up to more than 100.00 percent.
- * This page writes ONLY to equity, shareholdershares and activitylogs.
  *
- * NO LOGIN for now: this page does not check a session or a permission. [WRONG NOW: the request flow calls dt_require_login() and dt_require_permission(7, 6).]
- * When login returns, call the auth helpers of ../db.php right after the
- * "NO LOGIN" marker in the request flow below (and pass the user id to dt_log_equity()).
- * Single tenant: no agency id in any query.
+ * DOUBLE ENTRY (journalentries + journallines), posted in the same transaction as the Capital / Drawing row:
+ *
+ *   Capital (sourcetype 'ownercapital'):  Debit  cash / bank account (Assets)
+ *                                         Credit Owner's Capital account (Equity)
+ *   Drawing (sourcetype 'ownerdrawing'):  Debit  Owner's Drawing account (Equity)
+ *                                         Credit cash / bank account (Assets)
+ *
+ * Both lines carry skipbalance = 0: pages/chartofaccounts.php does NOT count the equity table in its
+ * DT_BALANCE_SOURCES, so the journal line is what moves the cash account balance there.
+ * (If you ever add the equity table to DT_BALANCE_SOURCES, change the cash line to skipbalance = 1.)
+ * Edit replaces the journal entry, Delete removes it. No schema change: the equity account of a row is read
+ * back from its journal entry (the line whose account is of type Equity).
+ * Shares have no accounting entry.
+ *
+ * This page writes to equity, shareholdershares, journalentries, journallines and activitylogs.
+ *
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 6). Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
-
-require_once __DIR__ . '/../db.php';
 
 if (!defined('DT_ALLOW_CDN')) {
     define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
 }
+
+require_once __DIR__ . '/../db.php';
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
@@ -40,6 +52,9 @@ const DT_MAX_GROUP  = 150;
 const DT_MAX_AMOUNT = 1000000000;
 const DT_MAX_PAGE   = 1000;
 const DT_TYPES      = ['Capital', 'Drawing'];
+
+/** journalentries.sourcetype (varchar(20)) per equity type. */
+const DT_SOURCES = ['Capital' => 'ownercapital', 'Drawing' => 'ownerdrawing'];
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -336,7 +351,6 @@ function dt_find_logo(string $preferred): string
 function dt_icon(string $name): string
 {
     static $paths = [
-        'purchases'  => '<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>',
         'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
         'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
         'purchases'  => '<circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/>',
@@ -355,6 +369,39 @@ function dt_icon(string $name): string
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
         . ($paths[$name] ?? '') . '</svg>';
+}
+
+/**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition (see $allNavigation below).
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
 }
 
 /**
@@ -426,13 +473,13 @@ function dt_hundredths(int $hundredths): string
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, shares, log)
+ * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, journal, shares, log)
  * ============================================================== */
 
 /**
  * Read and validate the posted equity fields (used by save, before the transaction).
  *
- * @return array{id:int,holder:int,account:int,type:string,amount:float,date:string,desc:?string} Clean fields (empty description becomes null).
+ * @return array{id:int,holder:int,account:int,equityacc:int,type:string,amount:float,date:string,desc:?string} Clean fields (empty description becomes null).
  *
  * @throws DtFail On invalid input.
  */
@@ -441,6 +488,7 @@ function dt_read_equity_input(): array
     $id        = max(0, (int)($_POST['equityid'] ?? 0));
     $holder    = (int)($_POST['shareholderid'] ?? 0);
     $account   = (int)($_POST['accountid'] ?? 0);
+    $equityAcc = (int)($_POST['equityaccountid'] ?? 0);
     $type      = trim((string)($_POST['equitytype'] ?? ''));
     $rawAmount = trim((string)($_POST['amount'] ?? ''));
     $date      = trim((string)($_POST['equitydate'] ?? ''));
@@ -454,6 +502,12 @@ function dt_read_equity_input(): array
     }
     if ($account <= 0) {
         throw new DtFail('Account is required.', false, 'accountid');
+    }
+    if ($equityAcc <= 0) {
+        throw new DtFail('Owner\'s equity account is required.', false, 'equityaccountid');
+    }
+    if ($equityAcc === $account) {
+        throw new DtFail('The equity account must be different from the cash account.', false, 'equityaccountid');
     }
     if ($rawAmount === '' || !is_numeric($rawAmount)) {
         throw new DtFail('Amount is required.', false, 'amount');
@@ -473,7 +527,7 @@ function dt_read_equity_input(): array
     }
 
     return [
-        'id' => $id, 'holder' => $holder, 'account' => $account, 'type' => $type,
+        'id' => $id, 'holder' => $holder, 'account' => $account, 'equityacc' => $equityAcc, 'type' => $type,
         'amount' => $amount, 'date' => $date, 'desc' => $desc === '' ? null : $desc,
     ];
 }
@@ -518,20 +572,19 @@ function dt_lock_equity(PDO $pdo, int $equityId): array
 }
 
 /**
- * Lock (FOR UPDATE) an account row. Call inside a transaction, after the equity row is locked.
+ * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction, after the equity row is locked.
  *
- * @param PDO $pdo       Connection.
- * @param int $accountId Account id.
+ * @param PDO       $pdo Connection.
+ * @param list<int> $ids Account ids (any order, duplicates and zeros are ignored).
  *
  * @return void
- *
- * @throws DtFail When the account does not exist.
  */
-function dt_lock_account(PDO $pdo, int $accountId): void
+function dt_lock_accounts(PDO $pdo, array $ids): void
 {
-    $found = dt_q($pdo, 'SELECT accountid FROM accounts WHERE accountid = :id FOR UPDATE', ['id' => $accountId])->fetchColumn();
-    if ($found === false) {
-        throw new DtFail('Select a valid active account.', false, 'accountid');
+    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $i): bool => $i > 0)));
+    sort($ids);
+    foreach ($ids as $id) {
+        dt_q($pdo, 'SELECT accountid FROM accounts WHERE accountid = :id FOR UPDATE', ['id' => $id])->fetchAll();
     }
 }
 
@@ -555,6 +608,38 @@ function dt_check_account(PDO $pdo, int $accountId, int $currentId): void
     )->fetch();
     if (!is_array($row) || ((string)$row['status'] !== 'ON' && $accountId !== $currentId)) {
         throw new DtFail('Select a valid active account.', false, 'accountid');
+    }
+}
+
+/**
+ * Check that the owner's equity account exists, is ON, is of type Equity and is a posting (leaf) account.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return void
+ *
+ * @throws DtFail When the account is not valid.
+ */
+function dt_check_equity_account(PDO $pdo, int $accountId): void
+{
+    $row = dt_q(
+        $pdo,
+        'SELECT a.accounttype, a.status, (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id',
+        ['id' => $accountId]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The selected equity account does not exist.', false, 'equityaccountid');
+    }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected equity account is OFF in the Chart of Accounts.', false, 'equityaccountid');
+    }
+    if ((string)$row['accounttype'] !== 'Equity') {
+        throw new DtFail('The equity account must be an Equity account.', false, 'equityaccountid');
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The equity account is a group account. Select one of its sub-accounts.', false, 'equityaccountid');
     }
 }
 
@@ -613,6 +698,81 @@ function dt_account_balance_cents(PDO $pdo, int $accountId, int $exclude = 0): i
     }
 
     return (int)dt_q($pdo, $sql, $params)->fetchColumn();
+}
+
+/**
+ * Remove the journal entry (and its lines) of an equity row, whatever its type was (a row can change type on edit).
+ * A row saved before double entry existed has no entry: nothing is deleted and that is fine.
+ * A missing journal table is logged and skipped.
+ *
+ * @param PDO $pdo      Connection.
+ * @param int $equityId Equity id.
+ *
+ * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_journal_delete(PDO $pdo, int $equityId): void
+{
+    $params = ['t1' => DT_SOURCES['Capital'], 't2' => DT_SOURCES['Drawing'], 's' => $equityId];
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype IN (:t1, :t2) AND e.sourceid = :s',
+            $params
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype IN (:t1, :t2) AND sourceid = :s', $params);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[equity journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Post the balanced double entry of a Capital or Drawing row (inside the same transaction).
+ * Capital: Debit cash, Credit equity account. Drawing: Debit equity account, Credit cash.
+ * Both lines get skipbalance = 0: the Chart of Accounts does not count the equity table, so the journal moves the cash balance.
+ *
+ * @param PDO    $pdo         Connection.
+ * @param string $type        Capital | Drawing.
+ * @param int    $equityId    Equity id.
+ * @param string $date        Entry date (Y-m-d).
+ * @param string $description Text.
+ * @param int    $cash        Cash / bank account id.
+ * @param int    $equityAcc   Owner's equity account id.
+ * @param string $amount      Amount as a 2-decimal string.
+ *
+ * @return void
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_journal_post(PDO $pdo, string $type, int $equityId, string $date, string $description, int $cash, int $equityAcc, string $amount): void
+{
+    $isCapital = $type === 'Capital';
+    $debit     = $isCapital ? $cash : $equityAcc;
+    $credit    = $isCapital ? $equityAcc : $cash;
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => DT_SOURCES[$type], 's' => $equityId, 'x' => mb_substr($description, 0, 255), 'a' => $amount]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => $amount, 'cr' => '0.00', 'sk' => 0]);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => $amount, 'sk' => 0]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[equity journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
 }
 
 /**
@@ -731,7 +891,7 @@ function dt_equity_text(string $type, string $verb, mixed $amount, string $holde
 }
 
 /**
- * Write an activity row (call before commit). Without login the user is unknown: userid is NULL ("System" on the dashboard). [NOW: the userid is read from $_SESSION when a user is logged in.]
+ * Write an activity row (call before commit) with the signed-in user (NULL when the session holds none).
  *
  * @param PDO    $pdo    Connection.
  * @param string $action Add | Update | Delete.
@@ -749,21 +909,12 @@ function dt_log_equity(PDO $pdo, string $action, string $text): void
     );
 }
 
-function dt_log_equity_old(PDO $pdo, string $action, string $text): void
-{
-    dt_q(
-        $pdo,
-        'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (NULL, :a, :d, NOW())',
-        ['a' => $action, 'd' => mb_substr($text, 0, 255)]
-    );
-}
-
 /* ================================================================
  * 4. AJAX ACTIONS (one small function per action)
  * ============================================================== */
 
 /**
- * List equity rows of one type (DataTables server-side).
+ * List equity rows of one type (DataTables server-side). The equity account of each row is read from its journal entry.
  *
  * @param PDO $pdo Connection.
  *
@@ -784,8 +935,8 @@ function dt_act_list(PDO $pdo): array
     }
 
     $orderMap = [
-        1 => 'e.equityid', 2 => 's.name', 3 => 'a.accountname',
-        4 => 'e.description', 5 => 'e.amount', 6 => 'e.equitydate',
+        1 => 'e.equityid', 2 => 's.name', 3 => 'a.accountname', 4 => 'ea.accountname',
+        5 => 'e.description', 6 => 'e.amount', 7 => 'e.equitydate',
     ];
     $colIdx = 1;
     $dir    = 'DESC';
@@ -795,14 +946,18 @@ function dt_act_list(PDO $pdo): array
     }
     $orderCol = $orderMap[$colIdx] ?? 'e.equityid';
 
-    $from = 'FROM equity e
+    $from = "FROM equity e
              JOIN shareholders s ON s.shareholderid = e.shareholderid
-             LEFT JOIN accounts a ON a.accountid = e.accountid';
+             LEFT JOIN accounts a ON a.accountid = e.accountid
+             LEFT JOIN journalentries je ON je.sourcetype = :src AND je.sourceid = e.equityid
+             LEFT JOIN journallines jl ON jl.journalentryid = je.journalentryid
+                  AND jl.accountid IN (SELECT accountid FROM accounts WHERE accounttype = 'Equity')
+             LEFT JOIN accounts ea ON ea.accountid = jl.accountid";
 
     $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM equity WHERE equitytype = :t', ['t' => $type])->fetchColumn();
 
     $where  = 'WHERE e.equitytype = :type';
-    $params = ['type' => $type];
+    $params = ['type' => $type, 'src' => DT_SOURCES[$type]];
     if ($search !== '') {
         $like    = '%' . addcslashes($search, '\\%_') . '%';
         $likeNum = '%' . addcslashes(str_replace(',', '', $search), '\\%_') . '%';
@@ -811,8 +966,9 @@ function dt_act_list(PDO $pdo): array
                       OR CONCAT(COALESCE(a.code, \'\'), \' \', COALESCE(a.accountname, \'\')) LIKE :s3
                       OR e.description LIKE :s4
                       OR CAST(ROUND(e.amount, 2) AS CHAR) LIKE :s5
-                      OR CAST(e.equitydate AS CHAR) LIKE :s6)';
-        $params += ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $like];
+                      OR CAST(e.equitydate AS CHAR) LIKE :s6
+                      OR CONCAT(COALESCE(ea.code, \'\'), \' \', COALESCE(ea.accountname, \'\')) LIKE :s7)';
+        $params += ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $like, 's7' => $like];
     }
 
     $recordsFiltered = (int)dt_q($pdo, "SELECT COUNT(*) {$from} {$where}", $params)->fetchColumn();
@@ -821,7 +977,8 @@ function dt_act_list(PDO $pdo): array
     $rows  = dt_q(
         $pdo,
         "SELECT e.equityid, e.shareholderid, s.name AS shareholdername, e.accountid,
-                a.code AS accountcode, a.accountname, e.equitytype, e.description, e.amount, e.equitydate
+                a.code AS accountcode, a.accountname, e.equitytype, e.description, e.amount, e.equitydate,
+                ea.accountid AS creditaccountid, ea.code AS creditcode, ea.accountname AS creditaccountname
            {$from} {$where}
        ORDER BY {$orderCol} {$dir}, e.equityid DESC" . $limit,
         $params
@@ -835,6 +992,8 @@ function dt_act_list(PDO $pdo): array
             'shareholdername' => (string)($r['shareholdername'] ?? ''),
             'accountid'       => $r['accountid'] !== null ? (int)$r['accountid'] : null,
             'accountname'     => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
+            'creditaccountid' => $r['creditaccountid'] !== null ? (int)$r['creditaccountid'] : 0,
+            'creditname'      => trim((string)($r['creditcode'] ?? '') . ' ' . (string)($r['creditaccountname'] ?? '')),
             'equitytype'      => (string)$r['equitytype'],
             'description'     => (string)($r['description'] ?? ''),
             'amount'          => round((float)$r['amount'], 2),
@@ -868,8 +1027,9 @@ function dt_act_balance(PDO $pdo): array
 }
 
 /**
- * Add (id = 0) or edit an equity row (one transaction).
- * Locks, in this order: the equity row being edited, the account row, then the balance is read.
+ * Add (id = 0) or edit an equity row with its double entry (one transaction).
+ * Locks, in this order: the equity row being edited, then the account rows (ascending id), then the balance is read.
+ * Edit: the old journal entry is deleted and a new one is posted.
  *
  * @param PDO $pdo Connection.
  *
@@ -888,13 +1048,14 @@ function dt_act_save(PDO $pdo): array
             $currentAccount = (int)$old['accountid'];
         }
 
-        dt_lock_account($pdo, $d['account']);
+        dt_lock_accounts($pdo, [$d['account'], $d['equityacc']]);
 
         $holderName = dt_shareholder_name($pdo, $d['holder']);
         if ($holderName === null) {
             throw new DtFail('The selected shareholder does not exist.', false, 'shareholderid');
         }
         dt_check_account($pdo, $d['account'], $currentAccount);
+        dt_check_equity_account($pdo, $d['equityacc']);
 
         if ($d['type'] === 'Drawing') {
             $balance = dt_account_balance_cents($pdo, $d['account'], $d['id']);
@@ -920,17 +1081,35 @@ function dt_act_save(PDO $pdo): array
                   WHERE equityid = :id',
                 $values + ['id' => $d['id']]
             );
+            $rowId = $d['id'];
+            dt_journal_delete($pdo, $rowId);
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO equity (shareholderid, accountid, equitytype, amount, equitydate, description)
+                 VALUES (:s, :a, :t, :m, :d, :n)',
+                $values
+            );
+            $rowId = (int)$pdo->lastInsertId();
+        }
+
+        // Double entry. Capital: Debit cash, Credit equity. Drawing: Debit equity, Credit cash.
+        dt_journal_post(
+            $pdo,
+            $d['type'],
+            $rowId,
+            $d['date'],
+            $d['type'] . ' #' . $rowId . ($d['type'] === 'Capital' ? ' from ' : ' by ') . $holderName,
+            $d['account'],
+            $d['equityacc'],
+            dt_f2($d['amount'])
+        );
+
+        if ($d['id'] > 0) {
             dt_log_equity($pdo, 'Update', dt_equity_text($d['type'], 'updated', $d['amount'], $holderName));
 
             return ['success' => true, 'message' => $d['type'] . ' updated successfully.'];
         }
-
-        dt_q(
-            $pdo,
-            'INSERT INTO equity (shareholderid, accountid, equitytype, amount, equitydate, description)
-             VALUES (:s, :a, :t, :m, :d, :n)',
-            $values
-        );
         dt_log_equity($pdo, 'Add', dt_equity_text($d['type'], 'added', $d['amount'], $holderName));
 
         return ['success' => true, 'message' => $d['type'] . ' added successfully.'];
@@ -938,7 +1117,7 @@ function dt_act_save(PDO $pdo): array
 }
 
 /**
- * Delete an equity row (one transaction). Always allowed.
+ * Delete an equity row with its journal entry (one transaction). Always allowed.
  *
  * @param PDO $pdo Connection.
  *
@@ -955,6 +1134,7 @@ function dt_act_delete(PDO $pdo): array
         $type       = (string)$r['equitytype'];
         $holderName = dt_shareholder_name($pdo, (int)$r['shareholderid']) ?? '';
 
+        dt_journal_delete($pdo, $equityId);
         dt_q($pdo, 'DELETE FROM equity WHERE equityid = :id', ['id' => $equityId]);
         dt_log_equity($pdo, 'Delete', dt_equity_text($type, 'deleted', $r['amount'], $holderName));
 
@@ -985,12 +1165,12 @@ function dt_act_listshares(PDO $pdo): array
         $isShareholder = $r['shareholderid'] !== null;
         $total        += dt_cents($r['sharepercent']);
         $data[]        = [
-            'shareid'      => (int)$r['shareid'],
+            'shareid'       => (int)$r['shareid'],
             'shareholderid' => $isShareholder ? (int)$r['shareholderid'] : null,
-            'holdername'   => $isShareholder ? (string)($r['shareholdername'] ?? '') : (string)($r['groupname'] ?? ''),
-            'holdertype'   => $isShareholder ? 'Shareholder' : 'Group',
-            'sharepercent' => round(dt_cents($r['sharepercent']) / 100, 2),
-            'note'         => (string)($r['note'] ?? ''),
+            'holdername'    => $isShareholder ? (string)($r['shareholdername'] ?? '') : (string)($r['groupname'] ?? ''),
+            'holdertype'    => $isShareholder ? 'Shareholder' : 'Group',
+            'sharepercent'  => round(dt_cents($r['sharepercent']) / 100, 2),
+            'note'          => (string)($r['note'] ?? ''),
         ];
     }
 
@@ -1209,6 +1389,39 @@ function dt_load_accounts(PDO $pdo): array
     return $rows;
 }
 
+/**
+ * Owner's equity accounts: active Equity posting (leaf) accounts, sorted naturally by code.
+ * Preselected per type: the first account whose name contains "capital" (Capital) or "drawing" / "withdraw" (Drawing); 0 = none.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{accounts:array<int,array<string,mixed>>,defaults:array{Capital:int,Drawing:int}} Rows (accountid, code, accountname) and the default ids.
+ */
+function dt_load_equity_accounts(PDO $pdo): array
+{
+    $rows = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accountname
+           FROM accounts a
+          WHERE a.status = 'ON' AND a.accounttype = 'Equity'
+            AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)"
+    )->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+
+    $defaults = ['Capital' => 0, 'Drawing' => 0];
+    foreach ($rows as $r) {
+        $name = (string)$r['accountname'];
+        if ($defaults['Capital'] === 0 && stripos($name, 'capital') !== false) {
+            $defaults['Capital'] = (int)$r['accountid'];
+        }
+        if ($defaults['Drawing'] === 0 && (stripos($name, 'drawing') !== false || stripos($name, 'withdraw') !== false)) {
+            $defaults['Drawing'] = (int)$r['accountid'];
+        }
+    }
+
+    return ['accounts' => $rows, 'defaults' => $defaults];
+}
+
 /* ================================================================
  * 6. HTML SHELL (same look as payments.php): CSS, head, topbar, sidebar, footer
  * ============================================================== */
@@ -1398,6 +1611,7 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
 .form-text { font-size: 13px; }
+.help-line { margin-top: 4px; font-size: 13px; color: var(--muted); }
 
 /* ===== Badges ===== */
 .badge { display: inline-block; padding: 2px 8px; font-size: 12px; font-weight: 600; line-height: 1.5; color: #ffffff; border-radius: 0; }
@@ -1595,21 +1809,21 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
-            $isAccounting = ($key === 'accounting'); ?>
+        <?php foreach ($p['nav'] as $item):
+            $isAccounting = ($item['key'] === 'accounting'); ?>
             <li>
-                <?php if ($subs): ?>
-                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($label) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($key) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span><?= dt_icon('caret') ?>
+                <?php if ($item['subs']): ?>
+                    <button type="button" class="nav-btn" data-sub title="<?= dt_e($item['label']) ?>" aria-expanded="<?= $isAccounting ? 'true' : 'false' ?>" aria-controls="sub-<?= dt_e($item['key']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span><?= dt_icon('caret') ?>
                     </button>
-                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($key) ?>">
-                        <?php foreach ($subs as [$subLabel, $subPage]): ?>
-                            <a href="<?= dt_e($subPage) ?>"<?= ($isAccounting && $subPage === 'equity.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($subLabel) ?></span></a>
+                    <div class="sub<?= $isAccounting ? ' show' : '' ?>" id="sub-<?= dt_e($item['key']) ?>">
+                        <?php foreach ($item['subs'] as $sub): ?>
+                            <a href="<?= dt_e($sub['page']) ?>"<?= ($isAccounting && $sub['page'] === 'equity.php') ? ' class="active" aria-current="page"' : '' ?>><span><?= dt_e($sub['label']) ?></span></a>
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
-                        <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
+                    <a href="<?= dt_e($item['page']) ?>" title="<?= dt_e($item['label']) ?>">
+                        <?= dt_icon($item['icon']) ?> <span><?= dt_e($item['label']) ?></span>
                     </a>
                 <?php endif; ?>
             </li>
@@ -1652,12 +1866,14 @@ function dt_render_close(): void
 /**
  * One server-side equity table (capital or drawing pane).
  *
- * @param string $tableId      Table id.
- * @param string $amountHeader Header of the amount column.
+ * @param string $tableId       Table id.
+ * @param string $amountHeader  Header of the amount column.
+ * @param string $accountHeader Header of the cash account column.
+ * @param string $equityHeader  Header of the equity account column.
  *
  * @return void
  */
-function dt_render_equity_table(string $tableId, string $amountHeader): void
+function dt_render_equity_table(string $tableId, string $amountHeader, string $accountHeader, string $equityHeader): void
 {
     ?>
                     <table id="<?= dt_e($tableId) ?>" class="table table-hover table-bordered eq-table">
@@ -1666,7 +1882,8 @@ function dt_render_equity_table(string $tableId, string $amountHeader): void
                           <th class="px60">#</th>
                           <th>Equity</th>
                           <th>Shareholder</th>
-                          <th>Account</th>
+                          <th><?= dt_e($accountHeader) ?></th>
+                          <th><?= dt_e($equityHeader) ?></th>
                           <th>Description</th>
                           <th class="text-right"><?= dt_e($amountHeader) ?></th>
                           <th>Date</th>
@@ -1709,10 +1926,10 @@ function dt_view_list(): void
 
                 <div class="tab-content">
                   <div class="tab-pane fade show active" id="capital" role="tabpanel" aria-labelledby="tab-capital">
-<?php dt_render_equity_table('tblCapital', 'Added Amount'); ?>
+<?php dt_render_equity_table('tblCapital', 'Added Amount', 'Deposit To (Debit)', 'Capital Account (Credit)'); ?>
                   </div>
                   <div class="tab-pane fade" id="drawing" role="tabpanel" aria-labelledby="tab-drawing">
-<?php dt_render_equity_table('tblDrawing', 'Withdrawn Amount'); ?>
+<?php dt_render_equity_table('tblDrawing', 'Withdrawn Amount', 'Paid From (Credit)', 'Drawing Account (Debit)'); ?>
                   </div>
                   <div class="tab-pane fade" id="shares" role="tabpanel" aria-labelledby="tab-shares">
                     <p class="share-summary" id="sharesSummary">Registered: 0.00% | Remaining: 100.00%</p>
@@ -1741,13 +1958,14 @@ function dt_view_list(): void
 /**
  * Add / edit equity modal (Capital or Drawing).
  *
- * @param array<int,array<string,mixed>> $holders  Shareholders.
- * @param array<int,array<string,mixed>> $accounts Accounts.
- * @param string                         $today    Today (Y-m-d).
+ * @param array<int,array<string,mixed>> $holders    Shareholders.
+ * @param array<int,array<string,mixed>> $accounts   Cash accounts.
+ * @param array<int,array<string,mixed>> $equityAccs Owner's equity accounts.
+ * @param string                         $today      Today (Y-m-d).
  *
  * @return void
  */
-function dt_modal_equity(array $holders, array $accounts, string $today): void
+function dt_modal_equity(array $holders, array $accounts, array $equityAccs, string $today): void
 {
     ?>
   <div class="modal fade" id="equityModal" tabindex="-1" role="dialog" aria-labelledby="equityModalTitle" aria-hidden="true">
@@ -1779,7 +1997,7 @@ function dt_modal_equity(array $holders, array $accounts, string $today): void
             <div class="invalid-feedback" id="eHolderFb">Shareholder is required.</div>
           </div>
           <div class="form-group">
-            <label for="eAccount">Account <span class="req">*</span></label>
+            <label for="eAccount"><span id="eAccountText">Deposit To Account (Debit)</span> <span class="req">*</span></label>
             <select class="form-control" id="eAccount" required>
               <option value="">Select account</option>
               <?php foreach ($accounts as $a):
@@ -1792,6 +2010,17 @@ function dt_modal_equity(array $holders, array $accounts, string $today): void
           <div class="form-group" id="eBalanceGroup" hidden>
             <label for="eBalance">Balance</label>
             <input type="number" class="form-control" id="eBalance" step="0.01" readonly tabindex="-1">
+          </div>
+          <div class="form-group">
+            <label for="eEquityAcc"><span id="eEquityAccText">Owner's Capital Account (Credit)</span> <span class="req">*</span></label>
+            <select class="form-control" id="eEquityAcc" required>
+              <option value="">Select account</option>
+              <?php foreach ($equityAccs as $a): ?>
+                <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
+              <?php endforeach; ?>
+            </select>
+            <div class="help-line">Equity account of the Chart of Accounts that records this capital or drawing.</div>
+            <div class="invalid-feedback" id="eEquityAccFb">Owner's equity account is required.</div>
           </div>
           <div class="form-row">
             <div class="form-group col-md-6">
@@ -1915,12 +2144,14 @@ function dt_modal_delete(): void
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission). WRONG NOW: dt_require_login() and dt_require_permission(7, 6) below DO check.
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (Accounting > Owner's Equity = menu 7, submenu 6) = 403 page (POST = JSON 403).
  * ============================================================== */
+
+dt_security_headers();
 
 dt_require_login();
 dt_require_permission(7, 6);
-dt_security_headers();
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1939,18 +2170,20 @@ $csrf       = dt_csrf_token();
 $csrfField  = dt_csrf_field();
 $userName   = trim((string)($_SESSION['name'] ?? ''));
 $userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
-$userNameOld = 'Administrator';
-$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
+$initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $today      = date('Y-m-d');
 
-$holders  = [];
-$accounts = [];
+$holders    = [];
+$accounts   = [];
+$equityData = ['accounts' => [], 'defaults' => ['Capital' => 0, 'Drawing' => 0]];
 try {
-    $holders  = dt_load_shareholders(dt_pdo());
-    $accounts = dt_load_accounts(dt_pdo());
+    $pdo        = dt_pdo();
+    $holders    = dt_load_shareholders($pdo);
+    $accounts   = dt_load_accounts($pdo);
+    $equityData = dt_load_equity_accounts($pdo);
 } catch (Throwable $e) {
     dt_log_error('[equity view] ' . dt_describe_throwable($e));
     if (session_status() === PHP_SESSION_ACTIVE) {
@@ -1960,9 +2193,6 @@ try {
     header('Content-Type: text/plain; charset=utf-8');
     echo 'Server error. Please try again.';
     exit;
-}
-if (session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
 }
 
 $hasAccounts = false;
@@ -1974,47 +2204,15 @@ foreach ($accounts as $a) {
 }
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestock.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
+ * Sidebar (same definition and permission ids as pages/dashboard.php).
+ * ALL pages live flat in pages/, so every link is just a file name.
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @var list<array<string,mixed>> $allNavigation
  */
-if (!function_exists('dt_filter_navigation')) {
-    function dt_filter_navigation(array $menu): array
-    {
-        $allowed = [];
-        foreach ($menu as $item) {
-            if ($item['subs'] === []) {
-                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
-                    $allowed[] = $item;
-                }
-                continue;
-            }
-            $subs = array_values(array_filter(
-                $item['subs'],
-                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
-            ));
-            if ($subs !== []) {
-                $item['subs'] = $subs;
-                $allowed[]    = $item;
-            }
-        }
-
-        return $allowed;
-    }
-}
-
-dt_session_start(); // dt_has_permission() needs an active session
-
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
-    /* ['key' => 'sales', 'label' => 'Sales', 'icon' => 'sales', 'menu' => 2, 'submenu' => 1, 'page' => 'invoices.php', 'subs' => [
-        ['label' => 'Invoices',   'page' => 'invoices.php',   'submenu' => 1],
-        ['label' => 'Quotations', 'page' => 'quotations.php', 'submenu' => 2],
-    ]],
-    */ ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
-    // ['key' => 'purchases', 'label' => 'Purchases', 'icon' => 'purchases', 'menu' => 5, 'submenu' => 1, 'page' => 'purchases.php', 'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
         ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
@@ -2061,78 +2259,25 @@ $allNavigation = [
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
+$navigation = dt_filter_navigation($allNavigation);
 
-// Convert the filtered menu to the tuple format that dt_render_open() already reads.
-$navigation = [];
-foreach (dt_filter_navigation($allNavigation) as $navItem) {
-    $navSubs = [];
-    foreach ($navItem['subs'] as $navSub) {
-        $navSubs[] = [$navSub['label'], $navSub['page']];
-    }
-    $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
-}
-
-/* $navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
 ];
-
-*/
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenu = array_values(array_filter(
-    [['Users', 'users.php', 'users', 10, 1], ['Activities', 'activities.php', 'activities', 10, 2]],
-    static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+$userMenu = array_values(array_map(
+    static fn (array $m): array => [$m[0], $m[1], $m[2]],
+    array_filter(
+        $allUserMenu,
+        static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+    )
 ));
 
+// Everything that needs the session has been read: release the session lock before rendering.
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
-
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
@@ -2146,12 +2291,14 @@ $page = [
 dt_render_open($page);
 dt_view_list();
 dt_render_close();
-dt_modal_equity($holders, $accounts, $today);
+dt_modal_equity($holders, $accounts, $equityData['accounts'], $today);
 dt_modal_share($holders);
 dt_modal_delete();
 
 $cfg = [
     'csrf' => $csrf, 'self' => 'equity.php', 'today' => $today, 'hasAccounts' => $hasAccounts,
+    'hasEquityAccounts' => count($equityData['accounts']) > 0,
+    'defaultEquity' => $equityData['defaults'],
     'paneType' => ['capital' => 'Capital', 'drawing' => 'Drawing', 'shares' => 'Shares'],
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
@@ -2297,8 +2444,13 @@ $n         = dt_n();
       return Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    // A 401 means the session ended: go back to the login page (it lives next to index.php, one folder up).
     function apiFail(xhr) {
-      var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
+      if (xhr && xhr.status === 401) {
+        window.location.href = '../login.php';
+        return;
+      }
+      var msg = (xhr && xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
       toastr.error(msg);
     }
 
@@ -2343,12 +2495,13 @@ $n         = dt_n();
     var tables = {};      // Capital, Drawing (server-side) and Shares (client-side), created lazily
     var sharesInfo = { total: 0, remaining: 100 };
 
+    // Exported columns: 1 equity, 2 shareholder, 3 cash account, 4 equity account, 5 description, 6 amount, 7 date
     function equityButtons(label) {
       var base = {
         className: 'btn btn-secondary btn-sm',
         title: label,
         filename: label,
-        exportOptions: { columns: [1, 2, 3, 4, 5, 6] }
+        exportOptions: { columns: [1, 2, 3, 4, 5, 6, 7] }
       };
       return [
         $.extend({}, base, { extend: 'copyHtml5',  text: '<i class="fas fa-copy"></i> Copy',        title: '', action: exportAll('copyHtml5') }),
@@ -2362,8 +2515,8 @@ $n         = dt_n();
             var tbl = null;
             $.each(doc.content, function (i, c) { if (c.table) { tbl = c.table; } });
             if (!tbl) { return; }
-            tbl.widths = [50, '*', '*', '*', 90, 70];
-            $.each(tbl.body, function (i, row) { if (row[4]) { row[4].alignment = 'right'; } });
+            tbl.widths = [40, '*', '*', '*', '*', 70, 60];
+            $.each(tbl.body, function (i, row) { if (row[5]) { row[5].alignment = 'right'; } });
           }
         }),
         $.extend({}, base, { extend: 'print',      text: '<i class="fas fa-print"></i> Print',      action: exportAll('print') })
@@ -2382,7 +2535,11 @@ $n         = dt_n();
           type: 'POST',
           data: function (d) { d.action = 'list'; d.type = type; d.csrf_token = CSRF; },
           dataSrc: 'data',
-          error: function (xhr) { if (window.console) { console.warn('equity list request failed (HTTP ' + (xhr && xhr.status) + ')'); } toastr.error('Could not load records.'); }
+          error: function (xhr) {
+            if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
+            if (window.console) { console.warn('equity list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+            toastr.error('Could not load records.');
+          }
         },
         columns: [
           {
@@ -2392,6 +2549,7 @@ $n         = dt_n();
           { data: 'equityid',        render: function (d) { return esc(d); } },
           { data: 'shareholdername', render: function (d) { return esc(d); } },
           { data: 'accountname',     render: function (d) { return esc(d); } },
+          { data: 'creditname',      render: function (d, t) { return t === 'display' ? (d ? esc(d) : '-') : (d || ''); } },
           { data: 'description',     render: function (d) { return esc(d); } },
           { data: 'amount', className: 'text-right', render: function (d) { return esc(fmt(d)); } },
           { data: 'equitydate',      render: function (d) { return esc(d); } },
@@ -2440,7 +2598,11 @@ $n         = dt_n();
             updateSharesSummary();
             return json.data || [];
           },
-          error: function (xhr) { if (window.console) { console.warn('shares list request failed (HTTP ' + (xhr && xhr.status) + ')'); } toastr.error('Could not load shares.'); }
+          error: function (xhr) {
+            if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
+            if (window.console) { console.warn('shares list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+            toastr.error('Could not load shares.');
+          }
         },
         columns: [
           {
@@ -2533,7 +2695,7 @@ $n         = dt_n();
     }
 
     /* ---------- Select2 ---------- */
-    $('#eHolder, #eAccount').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#equityModal') });
+    $('#eHolder, #eAccount, #eEquityAcc').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#equityModal') });
     $('#sHolder').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#shareModal') });
 
     /* Inactive accounts stay disabled; only the one used by the row being edited is enabled */
@@ -2556,6 +2718,7 @@ $n         = dt_n();
     var EQ_FIELDS = {
       shareholderid: '#eHolder',
       accountid: '#eAccount',
+      equityaccountid: '#eEquityAcc',
       equitytype: '#eType',
       amount: '#eAmount',
       equitydate: '#eDate',
@@ -2585,7 +2748,7 @@ $n         = dt_n();
       return sel;
     }
 
-    $('#eType, #eHolder, #eAccount, #eAmount, #eDate, #eDesc').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#eType, #eHolder, #eAccount, #eEquityAcc, #eAmount, #eDate, #eDesc').on('input change', function () { $(this).removeClass('is-invalid'); });
     $('#sHolder, #sGroup, #sPercent, #sNote').on('input change', function () { $(this).removeClass('is-invalid'); });
 
     /* ================= Equity modal (Capital / Drawing) ================= */
@@ -2617,16 +2780,30 @@ $n         = dt_n();
       $('#equityModalTitle').text(verb + $('#eType').val());
     }
 
+    /* Labels follow the type: Capital debits cash and credits equity, Drawing does the opposite */
+    function setEquityLabels() {
+      var cap = ($('#eType').val() === 'Capital');
+      $('#eAccountText').text(cap ? 'Deposit To Account (Debit)' : 'Paid From Account (Credit)');
+      $('#eEquityAccText').text(cap ? "Owner's Capital Account (Credit)" : "Owner's Drawing Account (Debit)");
+    }
+
     $('#eType').on('change', function () {
       setEquityTitle();
+      setEquityLabels();
       toggleBalance();
       loadBalance();
+      // A new row follows the default equity account of the chosen type
+      if (parseInt($('#eId').val(), 10) === 0) { setSelect($('#eEquityAcc'), CFG.defaultEquity[$(this).val()] || ''); }
     });
     $('#eAccount').on('change', loadBalance);
 
     function openEquityAdd(type) {
       if (!CFG.hasAccounts) {
         toastr.warning('Add an active asset account in Chart of Accounts first.');
+        return;
+      }
+      if (!CFG.hasEquityAccounts) {
+        toastr.warning("Add an active Equity account (for example Owner's Capital) in Chart of Accounts first.");
         return;
       }
       $('#equityForm')[0].reset();
@@ -2636,13 +2813,19 @@ $n         = dt_n();
       $('#eType').val(type);
       setSelect($('#eHolder'), '');
       setSelect($('#eAccount'), '');
+      setSelect($('#eEquityAcc'), CFG.defaultEquity[type] || '');
       $('#eDate').val(TODAY);
       toggleBalance();
       setEquityTitle();
+      setEquityLabels();
       $('#equityModal').modal('show');
     }
 
     function openEquityEdit(d) {
+      if (!CFG.hasEquityAccounts) {
+        toastr.warning("Add an active Equity account (for example Owner's Capital) in Chart of Accounts first.");
+        return;
+      }
       $('#equityForm')[0].reset();
       clearInvalid(EQ_FIELDS, EQ_FB);
       clearBalance();
@@ -2650,11 +2833,14 @@ $n         = dt_n();
       $('#eType').val(d.equitytype);
       setSelect($('#eHolder'), d.shareholderid);
       setSelect($('#eAccount'), d.accountid);
+      // Rows saved before double entry have no journal entry: fall back to the default equity account
+      setSelect($('#eEquityAcc'), d.creditaccountid || CFG.defaultEquity[d.equitytype] || '');
       $('#eAmount').val(Number(d.amount).toFixed(2));
       $('#eDate').val(d.equitydate);
       $('#eDesc').val(d.description || '');
       toggleBalance();
       setEquityTitle();
+      setEquityLabels();
       loadBalance();
       $('#equityModal').modal('show');
     }
@@ -2663,13 +2849,16 @@ $n         = dt_n();
       e.preventDefault();
       clearInvalid(EQ_FIELDS, EQ_FB);
 
-      var holder  = $('#eHolder').val();
-      var account = $('#eAccount').val();
-      var amount  = parseFloat($('#eAmount').val());
-      var date    = $('#eDate').val();
+      var holder    = $('#eHolder').val();
+      var account   = $('#eAccount').val();
+      var equityAcc = $('#eEquityAcc').val();
+      var amount    = parseFloat($('#eAmount').val());
+      var date      = $('#eDate').val();
 
       if (!holder)                      { focusField(markInvalid(EQ_FIELDS, 'shareholderid')); return; }
       if (!account)                     { focusField(markInvalid(EQ_FIELDS, 'accountid')); return; }
+      if (!equityAcc)                   { focusField(markInvalid(EQ_FIELDS, 'equityaccountid')); return; }
+      if (account === equityAcc)        { focusField(markInvalid(EQ_FIELDS, 'equityaccountid', 'The equity account must be different from the cash account.')); return; }
       if (isNaN(amount) || amount <= 0) { focusField(markInvalid(EQ_FIELDS, 'amount')); return; }
       if (!date)                        { focusField(markInvalid(EQ_FIELDS, 'equitydate')); return; }
 
@@ -2680,6 +2869,7 @@ $n         = dt_n();
         equitytype: $('#eType').val(),
         shareholderid: holder,
         accountid: account,
+        equityaccountid: equityAcc,
         amount: $('#eAmount').val(),
         equitydate: date,
         description: $.trim($('#eDesc').val())
@@ -2815,7 +3005,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete ' + String(d.equitytype).toLowerCase() + ' '),
         $('<b>').text('#' + d.equityid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.shareholdername || '') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.shareholdername || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     });

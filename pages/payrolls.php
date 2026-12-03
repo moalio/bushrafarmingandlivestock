@@ -9,16 +9,37 @@ declare(strict_types=1);
  *
  * Salary bills for several employees at once and the payments of those salaries.
  * Tables written by this page: payrollbills (header), payrollbillitems (one line per employee),
- * payrollpayments (money paid on a line) and activitylogs.
+ * payrollpayments (money paid on a line), journalentries, journallines and activitylogs.
  *
- * One page, seven AJAX actions (POST, JSON): list, bill, bill_pay, save, delete, pay, pay_delete.
+ * One page, eight AJAX actions (POST, JSON): list, bill, bill_pay, account_balance, save, delete, pay, pay_delete.
  * Money is compared in integer cents. amountpaid and status of a line are always recomputed
  * from the sum of its payments, never incremented. A bill with payments is frozen.
  * Lock order: bill, then its lines, then payments (pay_delete: line first, then payment).
  *
- * NO LOGIN for now: this page does not check a session or a permission. [WRONG NOW: dt_require_login() and dt_require_permission(7, 7) are called in the request flow.]
- * When login returns, call the auth helpers of ../db.php right after the "NO LOGIN" marker
- * in the request flow below. Single tenant: no agency id in any query.
+ * DOUBLE ENTRY (journalentries + journallines), posted in the same transaction as the bill / payment:
+ *
+ *   Payroll bill    (sourcetype 'payrollbill', sourceid = payrollbillid, dated billdate):
+ *     Debit   Salary Expense account (Expense)            total of the bill, skipbalance = 0
+ *     Credit  Salaries Payable account (Liability)        total of the bill, skipbalance = 0
+ *
+ *   Payroll payment (sourcetype 'payrollpayment', sourceid = payrollpaymentid, dated paymentdate):
+ *     Debit   Salaries Payable account (Liability)        amount paid, skipbalance = 0
+ *     Credit  Paid From account (Assets, cash / bank)     amount paid, skipbalance = 0
+ *
+ *   payrollpayments is NOT one of the cash sources of pages/chartofaccounts.php, so the cash line
+ *   has skipbalance = 0: the journal is what moves the cash / bank balance.
+ *
+ * Cash rule: the total of a payment can never be more than the balance of the Paid From account
+ * (same formula as pages/chartofaccounts.php plus the two deposit tables, see DT_BALANCE_SOURCES, plus the
+ * journal lines with skipbalance = 0). The Pay modal shows that balance as soon as an account is chosen.
+ *
+ * Edit of a bill replaces its entry, delete of a bill or of a payment removes its entry.
+ * No schema change: the Expense and Payable accounts of a bill are read back from its journal entry
+ * (debit line = expense, credit line = payable). A payment always uses the Payable account of its bill.
+ * A bill saved before this change has no entry: the Pay modal then asks for the Payable account.
+ *
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 7) are called in the request flow.
+ * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
 
@@ -36,6 +57,29 @@ const DT_MAX_MEMO   = 255;
 const DT_MAX_AMOUNT = 1000000000; // exclusive upper limit of one amount
 const DT_MAX_LINES  = 1000;
 const DT_MAX_PAGE   = 1000;
+
+/** journalentries.sourcetype (varchar(20)) of the two kinds of entry this page writes. */
+const DT_SRC_BILL    = 'payrollbill';
+const DT_SRC_PAYMENT = 'payrollpayment';
+
+/** Words that preselect the Salary Expense / Salaries Payable account in the bill modal (lower case, part of the name). */
+const DT_ACCOUNT_HINTS = ['salar', 'payroll', 'wage'];
+
+/**
+ * Amount sources of the cash / bank account balance: [table, account column, sign (1 adds, -1 subtracts)].
+ * Same list as pages/chartofaccounts.php plus the two customer deposit tables. Journal lines with
+ * skipbalance = 0 (this page's payroll entries, among others) are added on top. A missing table or column is logged and skipped.
+ */
+const DT_BALANCE_SOURCES = [
+    ['receipts', 'accountid', 1],
+    ['payments', 'accountid', -1],
+    ['accounttransfers', 'toaccountid', 1],
+    ['accounttransfers', 'fromaccountid', -1],
+    ['expenses', 'paidfromaccountid', -1],
+    ['salerefunds', 'accountid', -1],
+    ['customerdeposits', 'accountid', 1],
+    ['customerdepositrefunds', 'accountid', -1],
+];
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -388,7 +432,7 @@ function dt_icon(string $name): string
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (cents, read and validate, load and lock, recompute, log)
+ * 3. SHARED BUSINESS RULES (cents, read and validate, load and lock, recompute, journal, log)
  * ============================================================== */
 
 /**
@@ -472,16 +516,19 @@ function dt_line_label(string $status, int $paidCents): string
 
 /**
  * Read and validate the posted bill header (used by save, before the transaction).
+ * Includes the two accounts of the double entry: Salary Expense (debit) and Salaries Payable (credit).
  *
- * @return array{id:int,memo:string,date:string} Clean fields.
+ * @return array{id:int,memo:string,date:string,expense:int,payable:int} Clean fields.
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_bill_input(): array
 {
-    $id   = max(0, (int)($_POST['payrollbillid'] ?? 0));
-    $memo = trim((string)($_POST['memo'] ?? ''));
-    $date = trim((string)($_POST['billdate'] ?? ''));
+    $id      = max(0, (int)($_POST['payrollbillid'] ?? 0));
+    $memo    = trim((string)($_POST['memo'] ?? ''));
+    $date    = trim((string)($_POST['billdate'] ?? ''));
+    $expense = max(0, (int)($_POST['expenseaccountid'] ?? 0));
+    $payable = max(0, (int)($_POST['payableaccountid'] ?? 0));
 
     if ($memo === '') {
         throw new DtFail('Memo is required.', false, 'memo');
@@ -492,8 +539,17 @@ function dt_read_bill_input(): array
     if (!dt_valid_date($date)) {
         throw new DtFail('A valid bill date is required.', false, 'billdate');
     }
+    if ($expense <= 0) {
+        throw new DtFail('Salary Expense account is required.', false, 'expenseaccountid');
+    }
+    if ($payable <= 0) {
+        throw new DtFail('Salaries Payable account is required.', false, 'payableaccountid');
+    }
+    if ($expense === $payable) {
+        throw new DtFail('The Salaries Payable account must be different from the Salary Expense account.', false, 'payableaccountid');
+    }
 
-    return ['id' => $id, 'memo' => $memo, 'date' => $date];
+    return ['id' => $id, 'memo' => $memo, 'date' => $date, 'expense' => $expense, 'payable' => $payable];
 }
 
 /**
@@ -597,6 +653,151 @@ function dt_check_employees(PDO $pdo, array $lines): void
     $n   = (int)dt_q($pdo, "SELECT COUNT(*) FROM employees WHERE employeeid IN ({$ph})", $ids)->fetchColumn();
     if ($n !== count($ids)) {
         throw new DtFail('Select a valid employee.');
+    }
+}
+
+/**
+ * Check a posting (leaf) account of one type: it exists, is ON, has the type and has no sub-accounts.
+ * The row is locked IN SHARE MODE so it cannot be switched OFF or get children before the commit.
+ *
+ * @param PDO    $pdo     Connection.
+ * @param int    $id      Account id.
+ * @param string $type    Required accounttype (Expense | Liability).
+ * @param string $field   Field name of the failure.
+ * @param string $label   Label used in the messages.
+ *
+ * @return void
+ *
+ * @throws DtFail When the account is not valid.
+ */
+function dt_check_leaf_account(PDO $pdo, int $id, string $type, string $field, string $label): void
+{
+    $row = dt_q(
+        $pdo,
+        'SELECT a.accounttype, a.status, (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id LOCK IN SHARE MODE',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The selected ' . $label . ' account does not exist.', false, $field);
+    }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected ' . $label . ' account is OFF in the Chart of Accounts.', false, $field);
+    }
+    if ((string)$row['accounttype'] !== $type) {
+        throw new DtFail('The ' . $label . ' account must be an ' . ($type === 'Expense' ? 'Expense' : 'Liability') . ' account.', false, $field);
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The ' . $label . ' account is a group account. Select one of its sub-accounts.', false, $field);
+    }
+}
+
+/**
+ * Read back the two accounts of the journal entry of a bill (debit line = expense, credit line = payable).
+ * A bill saved before double entry existed has no entry: both ids are 0. A missing journal table counts as no entry.
+ *
+ * @param PDO $pdo    Connection.
+ * @param int $billId Bill id.
+ *
+ * @return array{expense:int,payable:int} Account ids (0 = unknown).
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_bill_accounts(PDO $pdo, int $billId): array
+{
+    $out = ['expense' => 0, 'payable' => 0];
+    try {
+        $rows = dt_q(
+            $pdo,
+            'SELECT jl.accountid, jl.debit, jl.credit
+               FROM journalentries je JOIN journallines jl ON jl.journalentryid = je.journalentryid
+              WHERE je.sourcetype = :t AND je.sourceid = :s ORDER BY jl.journallineid',
+            ['t' => DT_SRC_BILL, 's' => $billId]
+        )->fetchAll();
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[payrolls journal read] skipped: ' . dt_describe_throwable($e));
+
+            return $out;
+        }
+        throw $e;
+    }
+    foreach ($rows as $r) {
+        if (dt_cents($r['debit']) > 0) {
+            $out['expense'] = (int)$r['accountid'];
+        } elseif (dt_cents($r['credit']) > 0) {
+            $out['payable'] = (int)$r['accountid'];
+        }
+    }
+
+    return $out;
+}
+
+/**
+ * Remove the journal entry (and its lines) of a bill or a payment. A missing journal table is logged and skipped.
+ *
+ * @param PDO    $pdo    Connection.
+ * @param string $source journalentries.sourcetype.
+ * @param int    $id     Row id.
+ *
+ * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_journal_delete(PDO $pdo, string $source, int $id): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype = :t AND e.sourceid = :s',
+            ['t' => $source, 's' => $id]
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => $source, 's' => $id]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[payrolls journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Post the balanced double entry of a bill or a payment (inside the same transaction). Both lines get skipbalance = 0.
+ *
+ * @param PDO    $pdo         Connection.
+ * @param string $source      journalentries.sourcetype.
+ * @param int    $id          Row id.
+ * @param string $date        Entry date (Y-m-d).
+ * @param string $description Text.
+ * @param int    $debit       Account debited.
+ * @param int    $credit      Account credited.
+ * @param int    $cents       Amount in cents.
+ *
+ * @return void
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_journal_post(PDO $pdo, string $source, int $id, string $date, string $description, int $debit, int $credit, int $cents): void
+{
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => $source, 's' => $id, 'x' => mb_substr($description, 0, 255), 'a' => dt_cents_text($cents)]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => dt_cents_text($cents), 'cr' => '0.00']);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => dt_cents_text($cents)]);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[payrolls journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
     }
 }
 
@@ -765,9 +966,54 @@ function dt_log_payroll_old(PDO $pdo, string $action, string $text): void
 }
 
 /**
- * Read and validate the posted payment (used by pay, before the transaction).
+ * Balance of one cash / bank account in signed integer cents: the amount sources of DT_BALANCE_SOURCES
+ * plus (debit - credit) of its journal lines with skipbalance = 0. A missing table or column is logged and skipped.
  *
- * @return array{bill:int,account:int,memo:string,date:string} Clean fields.
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Account id.
+ *
+ * @return int Balance in cents (can be negative).
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_account_balance_cents(PDO $pdo, int $accountId): int
+{
+    $balance = 0;
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $raw = dt_q($pdo, "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $accountId])->fetchColumn();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[payrolls balance] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $balance += $sign * dt_cents($raw);
+    }
+
+    try {
+        $net = dt_q(
+            $pdo,
+            'SELECT COALESCE(SUM(debit), 0) - COALESCE(SUM(credit), 0) FROM journallines WHERE accountid = :id AND skipbalance = 0',
+            ['id' => $accountId]
+        )->fetchColumn();
+        $balance += dt_cents($net);
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[payrolls balance] skipped journallines: ' . dt_describe_throwable($e));
+    }
+
+    return $balance;
+}
+
+/**
+ * Read and validate the posted payment (used by pay, before the transaction).
+ * "payable" is only used for a bill that has no journal entry yet (saved before double entry existed).
+ *
+ * @return array{bill:int,account:int,payable:int,memo:string,date:string} Clean fields.
  *
  * @throws DtFail On invalid input.
  */
@@ -775,6 +1021,7 @@ function dt_read_pay_input(): array
 {
     $bill    = max(0, (int)($_POST['payrollbillid'] ?? 0));
     $account = max(0, (int)($_POST['accountid'] ?? 0));
+    $payable = max(0, (int)($_POST['payableaccountid'] ?? 0));
     $memo    = trim((string)($_POST['memo'] ?? ''));
     $date    = trim((string)($_POST['paymentdate'] ?? ''));
 
@@ -797,7 +1044,7 @@ function dt_read_pay_input(): array
         throw new DtFail('Payment date cannot be in the future.', false, 'paymentdate');
     }
 
-    return ['bill' => $bill, 'account' => $account, 'memo' => $memo, 'date' => $date];
+    return ['bill' => $bill, 'account' => $account, 'payable' => $payable, 'memo' => $memo, 'date' => $date];
 }
 
 /* ================================================================
@@ -925,7 +1172,7 @@ function dt_act_list(PDO $pdo): array
 }
 
 /**
- * One bill with its lines and payments (read-only).
+ * One bill with its lines and payments (read-only). Also returns the two accounts of its journal entry (0 = none).
  *
  * @param PDO $pdo Connection.
  *
@@ -988,19 +1235,24 @@ function dt_act_bill(PDO $pdo): array
         ];
     }
 
+    $accounts = dt_bill_accounts($pdo, $id);
+
     return [
-        'success'       => true,
-        'payrollbillid' => (int)$bill['payrollbillid'],
-        'memo'          => (string)$bill['memo'],
-        'billdate'      => (string)$bill['billdate'],
-        'editable'      => $payments === [],
-        'items'         => $items,
-        'payments'      => $payments,
+        'success'          => true,
+        'payrollbillid'    => (int)$bill['payrollbillid'],
+        'memo'             => (string)$bill['memo'],
+        'billdate'         => (string)$bill['billdate'],
+        'editable'         => $payments === [],
+        'expenseaccountid' => $accounts['expense'],
+        'payableaccountid' => $accounts['payable'],
+        'items'            => $items,
+        'payments'         => $payments,
     ];
 }
 
 /**
  * The lines of one bill with their balances, to fill the Pay modal (read-only).
+ * "payableaccountid" is the Salaries Payable account of the bill entry (0 when the bill has no entry: the modal then asks for it).
  *
  * @param PDO $pdo Connection.
  *
@@ -1037,14 +1289,32 @@ function dt_act_bill_pay(PDO $pdo): array
         ];
     }
 
+    $accounts = dt_bill_accounts($pdo, $id);
+
     return [
         'success' => true, 'payrollbillid' => (int)$bill['payrollbillid'],
-        'memo' => (string)$bill['memo'], 'billdate' => (string)$bill['billdate'], 'items' => $items,
+        'memo' => (string)$bill['memo'], 'billdate' => (string)$bill['billdate'],
+        'payableaccountid' => $accounts['payable'], 'items' => $items,
     ];
 }
 
 /**
- * Add (payrollbillid = 0) or edit a bill (one transaction). Edit is allowed only while no line has a payment.
+ * Balance of the chosen Paid From account (read-only), to show it in the Pay modal.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ */
+function dt_act_account_balance(PDO $pdo): array
+{
+    $accountId = max(0, (int)($_POST['accountid'] ?? 0));
+    $cents     = $accountId > 0 ? dt_account_balance_cents($pdo, $accountId) : 0;
+
+    return ['success' => true, 'balance' => $cents / 100];
+}
+
+/**
+ * Add (payrollbillid = 0) or edit a bill with its double entry (one transaction). Edit is allowed only while no line has a payment.
  *
  * @param PDO $pdo Connection.
  *
@@ -1068,6 +1338,8 @@ function dt_act_save(PDO $pdo): array
             $old = dt_lock_lines($pdo, $d['id']);
             dt_assert_unpaid($pdo, $d['id'], $old, 'A bill with payments cannot be edited.');
             dt_check_employees($pdo, $lines);
+            dt_check_leaf_account($pdo, $d['expense'], 'Expense', 'expenseaccountid', 'Salary Expense');
+            dt_check_leaf_account($pdo, $d['payable'], 'Liability', 'payableaccountid', 'Salaries Payable');
 
             dt_q(
                 $pdo,
@@ -1075,9 +1347,12 @@ function dt_act_save(PDO $pdo): array
                 ['m' => $d['memo'], 'd' => $d['date'], 'id' => $d['id']]
             );
             dt_q($pdo, 'DELETE FROM payrollbillitems WHERE payrollbillid = :id', ['id' => $d['id']]);
+            dt_journal_delete($pdo, DT_SRC_BILL, $d['id']);
             $billId = $d['id'];
         } else {
             dt_check_employees($pdo, $lines);
+            dt_check_leaf_account($pdo, $d['expense'], 'Expense', 'expenseaccountid', 'Salary Expense');
+            dt_check_leaf_account($pdo, $d['payable'], 'Liability', 'payableaccountid', 'Salaries Payable');
             dt_q($pdo, 'INSERT INTO payrollbills (memo, billdate) VALUES (:m, :d)', ['m' => $d['memo'], 'd' => $d['date']]);
             $billId = (int)$pdo->lastInsertId();
         }
@@ -1089,6 +1364,18 @@ function dt_act_save(PDO $pdo): array
                 ['b' => $billId, 'e' => $l['employeeid'], 'a' => dt_cents_text($l['cents'])]
             );
         }
+
+        // Double entry. Debit Salary Expense, Credit Salaries Payable (the whole bill).
+        dt_journal_post(
+            $pdo,
+            DT_SRC_BILL,
+            $billId,
+            $d['date'],
+            'Payroll bill #' . $billId . ' - ' . $d['memo'],
+            $d['expense'],
+            $d['payable'],
+            $total
+        );
 
         $suffix = ': ' . dt_cents_money($total) . ' (' . dt_employees_text($count) . ') - ' . $d['memo'];
         if ($d['id'] > 0) {
@@ -1103,7 +1390,7 @@ function dt_act_save(PDO $pdo): array
 }
 
 /**
- * Delete a bill unless a line has a payment (one transaction); the lines go with it (ON DELETE CASCADE).
+ * Delete a bill unless a line has a payment (one transaction); the lines go with it (ON DELETE CASCADE) and so does its journal entry.
  *
  * @param PDO $pdo Connection.
  *
@@ -1128,6 +1415,7 @@ function dt_act_delete(PDO $pdo): array
             $total += dt_cents($l['amount']);
         }
 
+        dt_journal_delete($pdo, DT_SRC_BILL, $id);
         dt_q($pdo, 'DELETE FROM payrollbills WHERE payrollbillid = :id', ['id' => $id]);
         dt_log_payroll(
             $pdo,
@@ -1141,6 +1429,7 @@ function dt_act_delete(PDO $pdo): array
 
 /**
  * Pay one, several or all employees of a bill, partially or fully (one transaction).
+ * Each payment gets its own entry: Debit Salaries Payable (account of the bill), Credit the cash / bank account.
  *
  * @param PDO $pdo Connection.
  *
@@ -1192,14 +1481,37 @@ function dt_act_pay(PDO $pdo): array
             }
         }
 
+        // The account row is locked FOR UPDATE: two payments from the same account run one after the other.
         $account = dt_q(
             $pdo,
-            "SELECT accountid FROM accounts
-              WHERE accountid = :id AND accounttype = 'Assets' AND parentaccountid IS NOT NULL AND status = 'ON' LOCK IN SHARE MODE",
+            "SELECT accountid, code, accountname FROM accounts
+              WHERE accountid = :id AND accounttype = 'Assets' AND parentaccountid IS NOT NULL AND status = 'ON' FOR UPDATE",
             ['id' => $d['account']]
-        )->fetchColumn();
-        if ($account === false) {
+        )->fetch();
+        if (!is_array($account)) {
             throw new DtFail('Select a valid active account.', false, 'accountid');
+        }
+
+        // Cash rule: the total of the payment cannot be more than the balance of the account.
+        $payTotal   = dt_lines_cents($lines);
+        $cashCents  = dt_account_balance_cents($pdo, $d['account']);
+        if ($payTotal > $cashCents) {
+            throw new DtFail(
+                'The total payment (' . dt_cents_money($payTotal) . ') is more than the balance of '
+                . (string)$account['code'] . ' ' . (string)$account['accountname'] . ' (' . dt_cents_money($cashCents) . ').',
+                false,
+                'accountid'
+            );
+        }
+
+        // Salaries Payable account: the one of the bill entry; a bill without an entry uses the posted one.
+        $payable = dt_bill_accounts($pdo, $d['bill'])['payable'];
+        if ($payable <= 0) {
+            if ($d['payable'] <= 0) {
+                throw new DtFail('Salaries Payable account is required.', false, 'payableaccountid');
+            }
+            dt_check_leaf_account($pdo, $d['payable'], 'Liability', 'payableaccountid', 'Salaries Payable');
+            $payable = $d['payable'];
         }
 
         foreach ($lines as $l) {
@@ -1212,6 +1524,19 @@ function dt_act_pay(PDO $pdo): array
                     'i' => (int)$line['payrollbillitemid'], 'a' => $d['account'], 'm' => dt_cents_text($l['cents']),
                     'd' => $d['date'], 'ds' => $d['memo'],
                 ]
+            );
+            $paymentId = (int)$pdo->lastInsertId();
+
+            // Double entry. Debit Salaries Payable, Credit cash / bank.
+            dt_journal_post(
+                $pdo,
+                DT_SRC_PAYMENT,
+                $paymentId,
+                $d['date'],
+                'Payroll payment #' . $paymentId . ' to ' . ($names[$l['employeeid']] ?? '#' . $l['employeeid']) . ' - ' . $d['memo'],
+                $payable,
+                $d['account'],
+                $l['cents']
             );
         }
         foreach ($lines as $l) {
@@ -1230,7 +1555,7 @@ function dt_act_pay(PDO $pdo): array
 }
 
 /**
- * Delete one payment (always allowed). Lock order: line first, then payment.
+ * Delete one payment (always allowed) with its journal entry. Lock order: line first, then payment.
  *
  * @param PDO $pdo Connection.
  *
@@ -1274,6 +1599,7 @@ function dt_act_pay_delete(PDO $pdo): array
 
         dt_assert_reconciled($pdo, $lineId, dt_cents($line['amountpaid']));
 
+        dt_journal_delete($pdo, DT_SRC_PAYMENT, $id);
         dt_q($pdo, 'DELETE FROM payrollpayments WHERE payrollpaymentid = :id', ['id' => $id]);
         dt_recompute_line($pdo, $lineId, dt_cents($line['amount']));
 
@@ -1301,6 +1627,7 @@ function dt_handle_post(): never
 
     $handlers = [
         'list' => 'dt_act_list', 'bill' => 'dt_act_bill', 'bill_pay' => 'dt_act_bill_pay',
+        'account_balance' => 'dt_act_account_balance',
         'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
         'pay' => 'dt_act_pay', 'pay_delete' => 'dt_act_pay_delete',
     ];
@@ -1528,6 +1855,7 @@ body.enlarged .brand-text { display: none; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
+.help-line { margin-top: 4px; font-size: 13px; color: var(--muted); min-height: 19px; }
 .amt-input { width: 150px; margin-left: auto; text-align: right; height: 34px; }
 
 /* ===== Badges ===== */
@@ -1836,7 +2164,7 @@ function dt_view_list(): void
 }
 
 /**
- * Add / edit bill modal.
+ * Add / edit bill modal (with the two accounts of the double entry).
  *
  * @param string $today Today (Y-m-d).
  *
@@ -1864,6 +2192,24 @@ function dt_modal_bill(string $today): void
               <label for="bDate">Bill Date <span class="req">*</span></label>
               <input type="date" class="form-control" id="bDate" value="<?= dt_e($today) ?>" required aria-describedby="bDateFb">
               <div class="invalid-feedback" id="bDateFb">A valid bill date is required.</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="bExpense">Salary Expense Account (Debit) <span class="req">*</span></label>
+              <select class="form-control" id="bExpense" required aria-describedby="bExpenseFb">
+                <option value="">Select account</option>
+              </select>
+              <div class="help-line">Expense account: what the salaries cost.</div>
+              <div class="invalid-feedback" id="bExpenseFb">Salary Expense account is required.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="bPayable">Salaries Payable Account (Credit) <span class="req">*</span></label>
+              <select class="form-control" id="bPayable" required aria-describedby="bPayableFb">
+                <option value="">Select account</option>
+              </select>
+              <div class="help-line">Liability account: the salaries we still owe the employees.</div>
+              <div class="invalid-feedback" id="bPayableFb">Salaries Payable account is required.</div>
             </div>
           </div>
 
@@ -1895,7 +2241,7 @@ function dt_modal_bill(string $today): void
 }
 
 /**
- * Pay modal.
+ * Pay modal (with the Salaries Payable account of the double entry).
  *
  * @param string $today Today (Y-m-d).
  *
@@ -1915,10 +2261,11 @@ function dt_modal_pay(string $today): void
           <input type="hidden" id="pBill" value="0">
           <div class="form-row">
             <div class="form-group col-md-4">
-              <label for="pAccount">Account <span class="req">*</span></label>
+              <label for="pAccount">Paid From Account (Credit) <span class="req">*</span></label>
               <select class="form-control" id="pAccount" required aria-describedby="pAccountFb">
                 <option value="">Select account</option>
               </select>
+              <div class="help-line" id="pAccountBal" aria-live="polite"></div>
               <div class="invalid-feedback" id="pAccountFb">Select a valid active account.</div>
             </div>
             <div class="form-group col-md-5">
@@ -1930,6 +2277,16 @@ function dt_modal_pay(string $today): void
               <label for="pDate">Payment Date <span class="req">*</span></label>
               <input type="date" class="form-control" id="pDate" value="<?= dt_e($today) ?>" max="<?= dt_e($today) ?>" required aria-describedby="pDateFb">
               <div class="invalid-feedback" id="pDateFb">A valid payment date is required.</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="pPayable">Salaries Payable Account (Debit) <span class="req">*</span></label>
+              <select class="form-control" id="pPayable" required aria-describedby="pPayableFb">
+                <option value="">Select account</option>
+              </select>
+              <div class="help-line" id="pPayableHelp"></div>
+              <div class="invalid-feedback" id="pPayableFb">Salaries Payable account is required.</div>
             </div>
           </div>
 
@@ -2088,11 +2445,53 @@ function dt_modal_delete_payment(): void
 }
 
 /* ================================================================
- * 7. REQUEST FLOW
+ * 7. PAGE DATA (ledger accounts for the double entry)
+ * ============================================================== */
+
+/**
+ * Active posting (leaf) accounts of one type, sorted naturally by code, and the preselected one
+ * (the first whose name contains one of DT_ACCOUNT_HINTS; 0 = none).
+ *
+ * @param PDO    $pdo  Connection.
+ * @param string $type Account type (Expense | Liability).
+ *
+ * @return array{accounts:list<array{id:int,text:string}>,default:int} Accounts and the default id.
+ */
+function dt_load_ledger_accounts(PDO $pdo, string $type): array
+{
+    $rows = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accountname FROM accounts a
+          WHERE a.status = 'ON' AND a.accounttype = :t
+            AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)",
+        ['t' => $type]
+    )->fetchAll();
+    usort($rows, static fn(array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+
+    $accounts = [];
+    $default  = 0;
+    foreach ($rows as $r) {
+        $accounts[] = ['id' => (int)$r['accountid'], 'text' => (string)$r['code'] . ' ' . (string)$r['accountname']];
+        if ($default === 0) {
+            $name = strtolower((string)$r['accountname']);
+            foreach (DT_ACCOUNT_HINTS as $hint) {
+                if (str_contains($name, $hint)) {
+                    $default = (int)$r['accountid'];
+                    break;
+                }
+            }
+        }
+    }
+
+    return ['accounts' => $accounts, 'default' => $default];
+}
+
+/* ================================================================
+ * 8. REQUEST FLOW
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission). WRONG NOW: dt_require_login() and dt_require_permission(7, 7) below DO check.
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 7) below check the session and the permission.
  * ============================================================== */
 
 dt_require_login();
@@ -2130,6 +2529,10 @@ if (session_status() === PHP_SESSION_ACTIVE) {
 $employees = [];
 /** @var list<array{id:int,text:string}> $accounts Active Assets sub-accounts, natural sort by code. */
 $accounts = [];
+/** @var array{accounts:list<array{id:int,text:string}>,default:int} $expenseLedger Salary Expense (debit) accounts. */
+$expenseLedger = ['accounts' => [], 'default' => 0];
+/** @var array{accounts:list<array{id:int,text:string}>,default:int} $payableLedger Salaries Payable (credit) accounts. */
+$payableLedger = ['accounts' => [], 'default' => 0];
 
 try {
     $pdoGet = dt_pdo();
@@ -2154,6 +2557,9 @@ try {
     foreach ($accRows as $r) {
         $accounts[] = ['id' => (int)$r['accountid'], 'text' => (string)$r['code'] . ' ' . (string)$r['accountname']];
     }
+
+    $expenseLedger = dt_load_ledger_accounts($pdoGet, 'Expense');
+    $payableLedger = dt_load_ledger_accounts($pdoGet, 'Liability');
 } catch (Throwable $e) {
     dt_log_error('[payrolls page] ' . dt_describe_throwable($e));
 }
@@ -2257,53 +2663,6 @@ foreach (dt_filter_navigation($allNavigation) as $navItem) {
     $navigation[] = [$navItem['key'], $navItem['label'], $navItem['icon'], $navItem['page'], $navSubs];
 }
 
-/* $navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-*/
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
 $userMenu = array_values(array_filter(
     [['Users', 'users.php', 'users', 10, 1], ['Activities', 'activities.php', 'activities', 10, 2]],
@@ -2340,12 +2699,14 @@ dt_modal_delete_payment();
 $cfg = [
     'csrf' => $csrf, 'self' => 'payrolls.php', 'today' => $today,
     'hasAccounts' => $accounts !== [], 'employees' => $employees, 'accounts' => $accounts,
+    'expenseAccounts' => $expenseLedger['accounts'], 'payableAccounts' => $payableLedger['accounts'],
+    'defaultExpense' => $expenseLedger['default'], 'defaultPayable' => $payableLedger['default'],
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
 
 /* ================================================================
- * 8. JAVASCRIPT
+ * 9. JAVASCRIPT
  * ============================================================== */
 ?>
 
@@ -2465,6 +2826,8 @@ $n         = dt_n();
     var EMPLOYEES = CFG.employees;
     var ACCOUNTS = CFG.accounts;
     var HAS_ACCOUNTS = CFG.hasAccounts;
+    var EXPENSE_ACCOUNTS = CFG.expenseAccounts;
+    var PAYABLE_ACCOUNTS = CFG.payableAccounts;
     var MAX_AMOUNT = 1000000000;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
@@ -2522,6 +2885,24 @@ $n         = dt_n();
     function api(data) {
       data.csrf_token = CSRF;
       return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' }).fail(apiFail);
+    }
+
+    // Fill a <select> with [{ id, text }] options (text nodes only)
+    function fillSelect(selector, list) {
+      var s = document.querySelector(selector);
+      $.each(list, function (i, a) {
+        var o = document.createElement('option');
+        o.value = String(a.id);
+        o.appendChild(document.createTextNode(a.text));
+        s.appendChild(o);
+      });
+    }
+
+    // Select a value in a Select2 dropdown ('' clears it)
+    function setSelect(sel, value) {
+      $(sel).val(value ? String(value) : '');
+      if ($(sel).val() === null) { $(sel).val(''); }
+      $(sel).trigger('change.select2');
     }
 </script>
 
@@ -2621,8 +3002,8 @@ $n         = dt_n();
     function rowData(el0) { return table.row($(el0).closest('tr')).data(); }
 
     /* ---------- Invalid-field marking: one FIELDS map per modal (feedback element id = input id + "Fb") ---------- */
-    var BILL_FIELDS = { memo: '#bMemo', billdate: '#bDate' };
-    var PAY_FIELDS  = { accountid: '#pAccount', memo: '#pMemo', paymentdate: '#pDate' };
+    var BILL_FIELDS = { memo: '#bMemo', billdate: '#bDate', expenseaccountid: '#bExpense', payableaccountid: '#bPayable' };
+    var PAY_FIELDS  = { accountid: '#pAccount', memo: '#pMemo', paymentdate: '#pDate', payableaccountid: '#pPayable' };
 
     function captureDefaults(fields) {
       var out = {};
@@ -2647,11 +3028,11 @@ $n         = dt_n();
     }
 
     function focusField(sel) {
-      if (sel === '#pAccount') { $('#pAccount').select2('open'); } else { $(sel).trigger('focus'); }
+      if ($(sel).is('select')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
     }
 
-    $('#bMemo, #bDate').on('input change', function () { $(this).removeClass('is-invalid'); });
-    $('#pAccount, #pMemo, #pDate').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#bMemo, #bDate, #bExpense, #bPayable').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#pAccount, #pMemo, #pDate, #pPayable').on('input change', function () { $(this).removeClass('is-invalid'); });
 
     /* ================================================================
      * BILL MODAL (rows built once with DOM nodes)
@@ -2659,6 +3040,10 @@ $n         = dt_n();
     var billRows = {};      // employee id -> { chk, amt, def }
     var billBusy = false;
     var billReq  = 0;       // discards late answers when editing
+
+    $('#bExpense, #bPayable').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#billModal') });
+    fillSelect('#bExpense', EXPENSE_ACCOUNTS);
+    fillSelect('#bPayable', PAYABLE_ACCOUNTS);
 
     function defaultAmount(emp) {
       var s = parseFloat(emp.salary);
@@ -2731,6 +3116,8 @@ $n         = dt_n();
       $('#bId').val(0);
       $('#bMemo').val('');
       $('#bDate').val(TODAY);
+      setSelect('#bExpense', CFG.defaultExpense);
+      setSelect('#bPayable', CFG.defaultPayable);
       $.each(billRows, function (eid) { setBillRow(eid, false); });
       updateBill();
     }
@@ -2743,6 +3130,8 @@ $n         = dt_n();
 
     $('#btnAdd').on('click', function () {
       if (!EMPLOYEES.length) { toastr.warning('Add an employee first.'); return; }
+      if (!EXPENSE_ACCOUNTS.length) { toastr.warning('Add an active Expense account (for example Salary Expense) in Chart of Accounts first.'); return; }
+      if (!PAYABLE_ACCOUNTS.length) { toastr.warning('Add an active Liability account (for example Salaries Payable) in Chart of Accounts first.'); return; }
       resetBillForm();
       showBillModal('New Payroll Bill');
     });
@@ -2762,6 +3151,8 @@ $n         = dt_n();
         $('#bId').val(res.payrollbillid);
         $('#bMemo').val(res.memo);
         $('#bDate').val(res.billdate);
+        setSelect('#bExpense', res.expenseaccountid > 0 ? res.expenseaccountid : CFG.defaultExpense);
+        setSelect('#bPayable', res.payableaccountid > 0 ? res.payableaccountid : CFG.defaultPayable);
         $.each(res.items, function (i, it) {
           var r = billRows[it.employeeid];
           if (!r) { return; }
@@ -2778,10 +3169,15 @@ $n         = dt_n();
       e.preventDefault();
       clearInvalid(BILL_FIELDS, BILL_FB);
 
-      var memo = $.trim($('#bMemo').val());
-      var date = $('#bDate').val();
+      var memo    = $.trim($('#bMemo').val());
+      var date    = $('#bDate').val();
+      var expense = $('#bExpense').val();
+      var payable = $('#bPayable').val();
       if (memo === '') { focusField(markInvalid(BILL_FIELDS, 'memo')); return; }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { focusField(markInvalid(BILL_FIELDS, 'billdate')); return; }
+      if (!expense) { focusField(markInvalid(BILL_FIELDS, 'expenseaccountid')); return; }
+      if (!payable) { focusField(markInvalid(BILL_FIELDS, 'payableaccountid')); return; }
+      if (expense === payable) { focusField(markInvalid(BILL_FIELDS, 'payableaccountid', 'The Salaries Payable account must be different from the Salary Expense account.')); return; }
 
       var items = [];
       var bad = null;
@@ -2801,7 +3197,10 @@ $n         = dt_n();
 
       billBusy = true;
       updateBill();
-      api({ action: 'save', payrollbillid: $('#bId').val(), memo: memo, billdate: date, items: JSON.stringify(items) }).done(function (res) {
+      api({
+        action: 'save', payrollbillid: $('#bId').val(), memo: memo, billdate: date,
+        expenseaccountid: expense, payableaccountid: payable, items: JSON.stringify(items)
+      }).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
           $('#billModal').modal('hide');
@@ -2822,17 +3221,13 @@ $n         = dt_n();
     var payBusy = false;
     var payReq  = 0;
     var payBillDate = '';
+    var payBalance  = null;  // balance of the chosen account in cents (null = not loaded)
+    var payBalReq   = 0;     // discards late balance answers
+    var payTotalNow = 0;
 
-    $('#pAccount').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#payModal') });
-    (function fillAccounts() {
-      var s = document.getElementById('pAccount');
-      $.each(ACCOUNTS, function (i, a) {
-        var o = document.createElement('option');
-        o.value = String(a.id);
-        o.appendChild(document.createTextNode(a.text));
-        s.appendChild(o);
-      });
-    })();
+    $('#pAccount, #pPayable').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#payModal') });
+    fillSelect('#pAccount', ACCOUNTS);
+    fillSelect('#pPayable', PAYABLE_ACCOUNTS);
 
     function updatePay() {
       var count = 0, total = 0;
@@ -2847,8 +3242,35 @@ $n         = dt_n();
       chkAll.checked = (payRows.length > 0 && count === payRows.length);
       chkAll.indeterminate = (count > 0 && count < payRows.length);
       $('#pTotal').text(fmt(total / 100));
-      $('#btnSavePay').prop('disabled', payBusy || count === 0);
+      payTotalNow = total;
+      var over = (payBalance !== null && total > payBalance);
+      $('#btnSavePay').prop('disabled', payBusy || count === 0 || over);
+      renderPayBalance();
     }
+
+    // Shows the balance of the chosen account; red when the selected total is more than that balance
+    function renderPayBalance() {
+      var $h = $('#pAccountBal');
+      if (payBalance === null) { $h.text('').removeClass('text-danger'); return; }
+      var over = payTotalNow > payBalance;
+      $h.text('Available balance: ' + fmt(payBalance / 100) + (over ? ' - the total is more than the balance.' : ''));
+      $h.toggleClass('text-danger', over);
+    }
+
+    function loadPayBalance() {
+      var account = $('#pAccount').val();
+      var req = ++payBalReq;
+      payBalance = null;
+      renderPayBalance();
+      if (!account) { updatePay(); return; }
+      api({ action: 'account_balance', accountid: account }).done(function (res) {
+        if (req !== payBalReq || !res.success) { return; }
+        payBalance = Math.round(Number(res.balance) * 100);
+        updatePay();
+      });
+    }
+
+    $('#pAccount').on('change', loadPayBalance);
 
     function setPayRow(r, checked) {
       r.chk.checked = checked;
@@ -2909,10 +3331,26 @@ $n         = dt_n();
         if (req !== payReq) { return; }
         if (!res.success) { toastr.error(res.message); return; }
 
+        // The Salaries Payable account comes from the bill entry and is locked; a bill without an entry asks for it.
+        var locked = res.payableaccountid > 0;
+        if (!locked && !PAYABLE_ACCOUNTS.length) {
+          toastr.warning('Add an active Liability account (for example Salaries Payable) in Chart of Accounts first.');
+          return;
+        }
+
         clearInvalid(PAY_FIELDS, PAY_FB);
         payBillDate = res.billdate;
         $('#pBill').val(res.payrollbillid);
+        payBalReq++;
+        payBalance = null;
+        payTotalNow = 0;
+        $('#pAccountBal').text('').removeClass('text-danger');
         $('#pAccount').val('').trigger('change.select2');
+        setSelect('#pPayable', locked ? res.payableaccountid : CFG.defaultPayable);
+        $('#pPayable').prop('disabled', locked);
+        $('#pPayableHelp').text(locked
+          ? 'Taken from the bill. The money we owe the employees goes down.'
+          : 'This bill has no journal entry yet. Select the liability account to debit.');
         $('#pMemo').val(res.memo);
         $('#pDate').val(TODAY);
         buildPayRows(res.items);
@@ -2932,10 +3370,12 @@ $n         = dt_n();
       clearInvalid(PAY_FIELDS, PAY_FB);
 
       var account = $('#pAccount').val();
+      var payable = $('#pPayable').val();
       var memo    = $.trim($('#pMemo').val());
       var date    = $('#pDate').val();
 
       if (!account) { focusField(markInvalid(PAY_FIELDS, 'accountid')); return; }
+      if (!payable) { focusField(markInvalid(PAY_FIELDS, 'payableaccountid')); return; }
       if (memo === '') { focusField(markInvalid(PAY_FIELDS, 'memo')); return; }
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { focusField(markInvalid(PAY_FIELDS, 'paymentdate')); return; }
       if (date > TODAY) { focusField(markInvalid(PAY_FIELDS, 'paymentdate', 'Payment date cannot be in the future.')); return; }
@@ -2956,10 +3396,18 @@ $n         = dt_n();
       if (bad) { $(bad).addClass('is-invalid').trigger('focus'); toastr.error(badMsg); return; }
       if (!items.length) { toastr.error('Select at least one employee.'); return; }
 
+      var payTotal = 0;
+      $.each(items, function (i, it) { payTotal += textToCents(it.amount); });
+      if (payBalance !== null && payTotal > payBalance) {
+        focusField(markInvalid(PAY_FIELDS, 'accountid', 'The total payment (' + fmt(payTotal / 100) + ') is more than the balance of the account (' + fmt(payBalance / 100) + ').'));
+        toastr.error('The total payment is more than the account balance.');
+        return;
+      }
+
       payBusy = true;
       updatePay();
       api({
-        action: 'pay', payrollbillid: $('#pBill').val(), accountid: account, memo: memo,
+        action: 'pay', payrollbillid: $('#pBill').val(), accountid: account, payableaccountid: payable, memo: memo,
         paymentdate: date, items: JSON.stringify(items)
       }).done(function (res) {
         if (res.success) {
@@ -3074,7 +3522,7 @@ $n         = dt_n();
       $('#payDelText').empty().append(
         document.createTextNode('Delete payment '),
         $('<b>').text('#' + p.payrollpaymentid),
-        document.createTextNode(' (' + fmt(p.amount) + ', ' + (p.employeename || '') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(p.amount) + ', ' + (p.employeename || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#payDelModal').modal('show');
     }
@@ -3111,7 +3559,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete payroll bill '),
         $('<b>').text('#' + d.payrollbillid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.employees === 1 ? '1 employee' : d.employees + ' employees') + ')? This cannot be undone.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.employees === 1 ? '1 employee' : d.employees + ' employees') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     });
