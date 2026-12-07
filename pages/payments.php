@@ -11,19 +11,22 @@ declare(strict_types=1);
  * a CUSTOMER (refund / credit returned) or a LENDER (loan repayment). Mirror of pages/receipts.php.
  * A payment can be linked to a purchase only when it is paid to a Supplier. This page NEVER writes to the purchases table.
  *
- * DOUBLE ENTRY (journalentries + journallines, sourcetype 'payment'), posted in the same transaction as the payment:
- *   Debit  Debit account:
- *            Supplier -> Accounts Payable (Liability)
- *            Customer -> Accounts Receivable (Assets)
- *            Lender   -> Loan / Liability account (Liability)   -> skipbalance = 0
- *   Credit Paid From account (Assets, cash / bank)              -> skipbalance = 1 (payments already counts the cash)
+ * EVERY payment is money going OUT, so the entry always has the same shape:
+ *   Credit Paid From account (Assets, cash / bank)   -> skipbalance = 1 (payments already counts the cash)
+ *   Debit  the account of the person that gets smaller:
+ *            Supplier -> Accounts Payable (Liability): we owe the supplier less
+ *            Customer -> Accounts Receivable (Assets): only when we owe the customer money (credit balance, overpaid)
+ *            Lender   -> Loan Payable (Liability):     we owe the lender less      -> skipbalance = 0
+ * The Debit account list is limited to the right kind of account for each type (Lender = loan accounts only,
+ * Supplier = payable accounts, Customer = receivable accounts) and the server checks it again on save.
  * Edit replaces the entry, Delete removes it.
  * Cash rule: a save that would make the Paid From account negative is refused (same formula as
  * pages/chartofaccounts.php, see DT_BALANCE_SOURCES). Deleting a payment gives the money back, so it is always allowed.
  *
  * Limits:
  *   Supplier + purchase : amount <= purchase balance (totalamount - paidamount - other payments of that purchase).
- *   Customer            : amount <= what we owe the customer (credit balance).
+ *   Customer            : amount <= what we owe the customer (credit balance). A customer deposit is returned from
+ *                         the Customer Deposit page, not here.
  *   Lender              : no limit (interest is possible); the outstanding loan is shown as a hint.
  *
  * REQUIRED SCHEMA CHANGE (run once in phpMyAdmin; the page shows this SQL when it is missing):
@@ -45,7 +48,7 @@ declare(strict_types=1);
  * (the line with skipbalance = 0) until they are edited once.
  *
  * Tables used: payments, purchases, suppliers, customers, lenders, accounts, receipts, invoices, salereturns, salerefunds,
- *              customerdepositusages, journalentries, journallines, activitylogs.
+ *              customerdeposits, customerdepositusages, customerdepositrefunds, journalentries, journallines, activitylogs.
  * One page, five AJAX actions (POST, JSON): list (server-side DataTable), purchases, balance, save, delete.
  * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 3). Single tenant: no agency id.
  * ---------------------------------------------------------------
@@ -72,6 +75,9 @@ const DT_JOURNAL_SOURCE = 'payment'; // journalentries.sourcetype (varchar(20))
 
 const BF_WALKIN_NAME      = 'Walk-in';
 const BF_NO_SUPPLIER_NAME = 'None';
+
+/** Words in an account name that mark a loan account (Lender payments). */
+const DT_LOAN_WORDS = ['loan', 'lender', 'borrow', 'debt'];
 
 /**
  * Amount sources of the cash / bank account balance (same formula as pages/chartofaccounts.php and pages/receipts.php,
@@ -676,6 +682,37 @@ function dt_check_posting_account(PDO $pdo, int $id, string $type, string $label
 }
 
 /**
+ * Check that the debit account is the right KIND of account for the person:
+ * Supplier = Accounts Payable, Customer = Accounts Receivable, Lender = a loan account.
+ * The account a saved payment already uses is always accepted (old payments can be edited).
+ *
+ * @param PDO    $pdo     Connection.
+ * @param string $type    Supplier | Customer | Lender.
+ * @param int    $debit   Debit account id.
+ * @param int    $current Debit account already saved on the payment being edited (0 when none or the type changed).
+ *
+ * @return void
+ *
+ * @throws DtFail When the account does not fit the type.
+ */
+function dt_check_debit_choice(PDO $pdo, string $type, int $debit, int $current): void
+{
+    if ($current > 0 && $debit === $current) {
+        return;
+    }
+    $ids = array_column(dt_load_account_choices($pdo)['debits'][$type] ?? [], 'id');
+    if (in_array($debit, $ids, true)) {
+        return;
+    }
+    $message = match ($type) {
+        'Lender'   => 'A payment to a lender must debit a loan account (a Liability account such as Loan Payable). Add one in the Chart of Accounts.',
+        'Customer' => 'A payment to a customer must debit an Accounts Receivable account.',
+        default    => 'A payment to a supplier must debit an Accounts Payable account.',
+    };
+    throw new DtFail($message, false, 'debitaccountid');
+}
+
+/**
  * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction.
  *
  * @param PDO       $pdo Connection.
@@ -813,6 +850,33 @@ function dt_we_owe(PDO $pdo, string $type, int $id, int $skip = 0): int
         + $sum("SELECT COALESCE(SUM(amount), 0) FROM payments WHERE paidto = 'Customer' AND customerid = :id AND paymentid <> :skip", ['id' => $id, 'skip' => $skip]);
 
     return -$owes;
+}
+
+/**
+ * Deposit a customer still holds with us (deposits - usages - refunds), in minor units.
+ * A deposit is returned from the Customer Deposit page, not from this page.
+ *
+ * @param PDO $pdo        Connection.
+ * @param int $customerId Customer id.
+ *
+ * @return int Minor units (0 when the deposit tables do not exist).
+ */
+function dt_deposit_held(PDO $pdo, int $customerId): int
+{
+    try {
+        $sum = static fn (string $table): int => dt_sum_to_minor((string)dt_q(
+            $pdo,
+            "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE customerid = :id",
+            ['id' => $customerId]
+        )->fetchColumn());
+
+        return $sum('customerdeposits') - $sum('customerdepositusages') - $sum('customerdepositrefunds');
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            return 0;
+        }
+        throw $e;
+    }
 }
 
 /**
@@ -1120,6 +1184,7 @@ function dt_act_purchases(PDO $pdo): array
 
 /**
  * AJAX: hint text with what we owe the selected person (the payment being edited is left out).
+ * For a customer the hint also says when nothing can be paid and shows the deposit the customer holds.
  *
  * @param PDO $pdo Connection.
  *
@@ -1135,10 +1200,19 @@ function dt_act_balance(PDO $pdo): array
     $owe = dt_we_owe($pdo, $type, $party, max(0, (int)($_POST['paymentid'] ?? 0)));
 
     $text = match ($type) {
-        'Customer' => $owe >= 0 ? 'We owe customer: ' . dt_money_minor($owe) : 'Customer owes us: ' . dt_money_minor(-$owe),
+        'Customer' => $owe > 0
+            ? 'We owe customer: ' . dt_money_minor($owe) . ' (you can pay up to this amount)'
+            : ($owe < 0 ? 'Customer owes us: ' . dt_money_minor(-$owe) . '. Nothing can be paid to this customer.' : 'We owe this customer nothing.'),
         'Lender'   => $owe >= 0 ? 'Loan outstanding: ' . dt_money_minor($owe) : 'Paid more than borrowed: ' . dt_money_minor(-$owe),
         default    => $owe >= 0 ? 'We owe supplier: ' . dt_money_minor($owe) : 'Supplier holds our advance: ' . dt_money_minor(-$owe),
     };
+
+    if ($type === 'Customer') {
+        $held = dt_deposit_held($pdo, $party);
+        if ($held > 0) {
+            $text .= ' | Deposit held: ' . dt_money_minor($held) . ' (return it from Customer Deposit)';
+        }
+    }
 
     return ['success' => true, 'text' => $text];
 }
@@ -1168,8 +1242,15 @@ function dt_act_save(PDO $pdo): array
         dt_q($pdo, "SELECT `{$pCol}` FROM `{$pTable}` WHERE `{$pCol}` = :id FOR UPDATE", ['id' => $d['party']])->fetchAll();
         $partyName = dt_party_name($pdo, $d['to'], $d['party']);
 
+        $oldMinor   = $old !== null ? dt_decimal_to_minor(dt_minor_to_decimal(dt_sum_to_minor((string)$old['amount']))) : 0;
+        $oldAccount = $old !== null ? (int)($old['accountid'] ?? 0) : 0;
+        $oldDebit   = $old !== null ? (int)($old['debitaccountid'] ?? 0) : 0;
+        $sameType   = $old !== null && (string)$old['paidto'] === $d['to'];
+
         dt_check_posting_account($pdo, $d['account'], 'Assets', 'Paid From account', 'accountid');
         dt_check_posting_account($pdo, $d['debit'], $d['to'] === 'Customer' ? 'Assets' : 'Liability', 'debit account', 'debitaccountid');
+        /* The debit account must fit the person: Supplier = payable, Customer = receivable, Lender = loan account. */
+        dt_check_debit_choice($pdo, $d['to'], $d['debit'], $sameType ? $oldDebit : 0);
 
         /* Supplier payment linked to a purchase: the amount cannot be higher than the purchase balance. */
         if ($d['purchase'] > 0) {
@@ -1186,14 +1267,10 @@ function dt_act_save(PDO $pdo): array
             }
         }
 
-        $oldMinor   = $old !== null ? dt_decimal_to_minor(dt_minor_to_decimal(dt_sum_to_minor((string)$old['amount']))) : 0;
-        $oldAccount = $old !== null ? (int)($old['accountid'] ?? 0) : 0;
-        $oldDebit   = $old !== null ? (int)($old['debitaccountid'] ?? 0) : 0;
-
         /* Customer payment: not more than we owe the customer. An edit that keeps the same person and does not raise the amount is always allowed. */
         if ($d['to'] === 'Customer') {
             $notRaised = $old !== null
-                && (string)$old['paidto'] === $d['to']
+                && $sameType
                 && dt_row_party_id($old) === $d['party']
                 && $d['minor'] <= $oldMinor;
             if (!$notRaised) {
@@ -1429,9 +1506,14 @@ function dt_load_leaf_accounts(PDO $pdo): array
  * Account choices for the modal.
  *   accounts (Paid From, credit): Assets posting accounts; only the ones ticked "paidfrom" when any is ticked,
  *                                 otherwise every Assets posting account that is not inventory or receivable.
- *   debits   (debit): Supplier = payable accounts (Liability), or every Liability posting account when none is marked payable;
- *                     Customer = receivable accounts (Assets); Lender = every Liability posting account (loan accounts).
- *   defaults: preselected debit account per type (0 = none).
+ *   debits   (debit), each type gets ONLY the right kind of account:
+ *              Supplier = Accounts Payable: accounts with the payable role (or ticked), else named "accounts payable",
+ *                         else any "payable" account, else every Liability account;
+ *              Customer = Accounts Receivable (Assets);
+ *              Lender   = loan accounts (Liability) only: role / tick "loan" or a name with loan, lender, borrow or debt.
+ *                         No other liability (salaries, electricity, customer deposits) is offered. When none exists the
+ *                         list is empty and the page asks the user to add a loan account.
+ *   defaults: preselected debit account per type (0 = none: the user must choose).
  *
  * @param PDO $pdo Connection.
  *
@@ -1444,13 +1526,15 @@ function dt_load_account_choices(PDO $pdo): array
     $role = static fn (array $r, string $key): bool => strtolower(trim((string)($r['accountrole'] ?? ''))) === $key;
     $item = static fn (array $r): array => ['id' => (int)$r['accountid'], 'label' => trim((string)$r['code'] . ' ' . (string)$r['accountname'])];
 
-    $rows        = dt_load_leaf_accounts($pdo);
-    $assets      = [];
-    $paidFrom    = [];
-    $receivable  = [];
-    $payable     = [];
-    $liabilities = [];
-    $loans       = [];
+    $rows         = dt_load_leaf_accounts($pdo);
+    $assets       = [];
+    $paidFrom     = [];
+    $receivable   = [];
+    $payableRole  = [];
+    $payableName  = [];
+    $payableAny   = [];
+    $liabilities  = [];
+    $loans        = [];
     foreach ($rows as $r) {
         if ((string)$r['accounttype'] === 'Assets') {
             $assets[] = $r;
@@ -1463,10 +1547,22 @@ function dt_load_account_choices(PDO $pdo): array
             continue;
         }
         $liabilities[] = $r;
-        if ($role($r, 'payable') || $tick($r, 'payable') || $has($r, 'payable')) {
-            $payable[] = $r;
+        if ($role($r, 'payable') || $tick($r, 'payable')) {
+            $payableRole[] = $r;
         }
-        if ($role($r, 'loan') || $tick($r, 'loan') || $has($r, 'loan')) {
+        if ($has($r, 'account payable') || $has($r, 'accounts payable') || $has($r, 'accountspayable')) {
+            $payableName[] = $r;
+        }
+        if ($has($r, 'payable')) {
+            $payableAny[] = $r;
+        }
+        $isLoan = $role($r, 'loan') || $tick($r, 'loan');
+        foreach (DT_LOAN_WORDS as $w) {
+            if ($has($r, $w)) {
+                $isLoan = true;
+            }
+        }
+        if ($isLoan) {
             $loans[] = $r;
         }
     }
@@ -1475,19 +1571,21 @@ function dt_load_account_choices(PDO $pdo): array
         ? $paidFrom
         : array_values(array_filter($assets, static fn (array $r): bool => !$has($r, 'inventory') && !$has($r, 'receivable')));
 
-    $supplierList = $payable !== [] ? $payable : $liabilities;
+    /* Supplier: the most specific list that is not empty. A default is preselected only when the list is a real payable list. */
+    $supplierList    = $payableRole !== [] ? $payableRole : ($payableName !== [] ? $payableName : ($payableAny !== [] ? $payableAny : $liabilities));
+    $supplierDefault = ($payableRole !== [] || $payableName !== []) ? (int)$supplierList[0]['accountid'] : 0;
 
     return [
         'accounts' => array_map($item, $from),
         'debits'   => [
             'Supplier' => array_map($item, $supplierList),
             'Customer' => array_map($item, $receivable),
-            'Lender'   => array_map($item, $liabilities),
+            'Lender'   => array_map($item, $loans),
         ],
         'defaults' => [
-            'Supplier' => $payable !== [] ? (int)$payable[0]['accountid'] : 0,
+            'Supplier' => $supplierDefault,
             'Customer' => $receivable !== [] ? (int)$receivable[0]['accountid'] : 0,
-            'Lender'   => $loans !== [] ? (int)$loans[0]['accountid'] : ($liabilities !== [] ? (int)$liabilities[0]['accountid'] : 0),
+            'Lender'   => $loans !== [] ? (int)$loans[0]['accountid'] : 0,
         ],
     ];
 }
@@ -1680,6 +1778,7 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
 .helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); min-height: 19px; }
+.helper-line.warn { color: var(--warning); font-weight: 500; }
 .journal-hint { border-left: 3px solid var(--brand-accent); background: var(--surface); padding: 8px 12px; font-size: 13px; color: var(--text); }
 .journal-hint strong { color: var(--brand-primary); }
 .setup-sql { background: var(--surface); border: 1px solid var(--line); padding: 12px; font-size: 13px; white-space: pre-wrap; word-break: break-word; margin: 10px 0 0; }
@@ -2597,6 +2696,18 @@ $n         = dt_n();
       DEFAULT_FB.partyid = type + ' is required.';
     }
 
+    /* Every payment is money going OUT: Credit = Paid From (cash), Debit = the account that gets smaller. */
+    var DEBIT_HELP = {
+      Supplier: 'Accounts Payable: what we owe the supplier goes down.',
+      Customer: 'Accounts Receivable: only for money we owe the customer (credit balance). A deposit is returned from Customer Deposit.',
+      Lender:   'Loan account: what we owe the lender goes down.'
+    };
+    var DEBIT_NONE = {
+      Supplier: 'No Accounts Payable account found in the Chart of Accounts.',
+      Customer: 'No Accounts Receivable account found in the Chart of Accounts.',
+      Lender:   'No loan account found. Add a Liability account such as "Loan Payable" in the Chart of Accounts first.'
+    };
+
     function fillDebit(type, selected, selectedName) {
       var $d = $('#pDebit'), list = DEBITS[type] || [];
       $d.empty().append($('<option>').val('').text('Select account'));
@@ -2606,11 +2717,7 @@ $n         = dt_n();
       $d.val(pre ? String(pre) : '');
       if ($d.val() === null) { $d.val(''); }
       $d.trigger('change.select2');
-      var help = { Supplier: 'Accounts Payable: what we owe the supplier goes down.',
-                   Customer: 'Accounts Receivable: money returned to the customer.',
-                   Lender: 'Loan / liability account: the loan we owe goes down.' };
-      var none = { Supplier: 'liability', Customer: 'receivable', Lender: 'liability' };
-      $('#pDebitHelp').text(list.length ? help[type] : 'No ' + none[type] + ' account found in the Chart of Accounts.');
+      $('#pDebitHelp').toggleClass('warn', !list.length).text(list.length ? DEBIT_HELP[type] : DEBIT_NONE[type]);
     }
 
     function togglePurchase(type) {
@@ -2670,21 +2777,24 @@ $n         = dt_n();
     var balanceSeq = 0;
     function showBalance() {
       var seq = ++balanceSeq, type = toType(), party = $('#pParty').val();
-      $('#pBalance').text('');
+      $('#pBalance').removeClass('warn').text('');
       if (!party) { return; }
       api({ action: 'balance', paidto: type, partyid: party, paymentid: $('#pId').val() }).done(function (res) {
         if (seq !== balanceSeq || !res.success) { return; }
-        $('#pBalance').text(res.text);
+        // A customer who owes us (or nothing owed to him) cannot be paid: show the hint as a warning
+        $('#pBalance').toggleClass('warn', type === 'Customer' && /Nothing can be paid|owes this customer nothing/.test(res.text)).text(res.text);
       });
     }
 
+    // A new type starts a clean form: the amount of the previous type must not stay behind
     $('#pTo').on('change', function () {
       var type = toType();
       fillParty(type, 0);
       fillDebit(type, 0);
       togglePurchase(type);
       resetPurchases();
-      $('#pBalance').text('');
+      $('#pBalance').removeClass('warn').text('');
+      $('#pAmount').val('');
       updateJournal();
     });
 
@@ -2711,7 +2821,7 @@ $n         = dt_n();
       togglePurchase('Supplier');
       resetPurchases();
       setSelect('#pAccount', '');
-      $('#pBalance').text('');
+      $('#pBalance').removeClass('warn').text('');
       updateJournal();
       $('#paymentModalTitle').text('Add Payment');
       $('#paymentModal').modal('show');
@@ -2761,7 +2871,10 @@ $n         = dt_n();
 
       if (!party)   { focusField(markInvalid('partyid')); return; }
       if (!account) { focusField(markInvalid('accountid')); return; }
-      if (!debit)   { focusField(markInvalid('debitaccountid')); return; }
+      if (!debit)   {
+        focusField(markInvalid('debitaccountid', (DEBITS[to] || []).length ? '' : DEBIT_NONE[to]));
+        return;
+      }
       if (account === debit) { focusField(markInvalid('debitaccountid', 'The debit account must be different from the Paid From account.')); return; }
       if (!/^\d{1,9}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) { focusField(markInvalid('amount')); return; }
       if (!date) { focusField(markInvalid('paymentdate')); return; }

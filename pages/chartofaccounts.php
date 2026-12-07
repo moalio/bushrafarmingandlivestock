@@ -1573,15 +1573,13 @@ function dt_render_node(array $a, int $level, array $branch, array $balances, ar
 {
     $id          = (int)$a['accountid'];
     $children    = $branch['children'][$id] ?? [];
-    [$d, $c, $b] = dt_node_totals($id, $branch['children'], $balances, $journal, $memo);
+    [, , $b]    = dt_node_totals($id, $branch['children'], $balances, $journal, $memo);
     $class       = 'acc-row' . (($level === 0 || $children) ? ' acc-sub' : '') . ($level > 0 ? ' child-row is-collapsed' : '');
     ?>
                         <tr class="<?= $class ?>"<?= dt_row_attrs($a) ?> data-level="<?= $level ?>">
                           <td class="text-center"><?php if ($children): ?><button type="button" class="toggle-icon" aria-expanded="false" aria-label="Expand <?= dt_e((string)$a['accountname']) ?>">+</button><?php endif; ?></td>
                           <td class="lvl-cell"><?= dt_e((string)$a['code']) ?></td>
                           <td class="lvl-cell"><?= dt_e((string)$a['accountname']) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($d)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($c)) ?></td>
                           <td class="text-right"><?= dt_e(dt_money($b)) ?></td>
                           <td class="text-center"><?= dt_action_buttons() ?></td>
                         </tr>
@@ -1594,15 +1592,11 @@ function dt_render_node(array $a, int $level, array $branch, array $balances, ar
 function dt_render_pane(string $type, array $branch, array $balances, array $journal, bool $active): void
 {
     [$pane, $tableId, $mainLabel] = DT_TYPE_INFO[$type];
-    $memo    = [];
-    $gDebit  = 0.0;
-    $gCredit = 0.0;
-    $gBal    = 0.0;
+    $memo = [];
+    $gBal = 0.0;
     foreach ($branch['groups'] as $g) {
-        [$sd, $sc, $sb] = dt_node_totals((int)$g['accountid'], $branch['children'], $balances, $journal, $memo);
-        $gDebit  += $sd;
-        $gCredit += $sc;
-        $gBal    += $sb;
+        [, , $sb] = dt_node_totals((int)$g['accountid'], $branch['children'], $balances, $journal, $memo);
+        $gBal     += $sb;
     }
     ?>
                   <div class="tab-pane fade<?= $active ? ' show active' : '' ?>" id="<?= dt_e($pane) ?>" role="tabpanel" aria-labelledby="tab-<?= dt_e($pane) ?>">
@@ -1615,8 +1609,6 @@ function dt_render_pane(string $type, array $branch, array $balances, array $jou
                           <th class="px36"></th>
                           <th class="px110">Code</th>
                           <th>Account Name</th>
-                          <th class="text-right px140">Debit</th>
-                          <th class="text-right px140">Credit</th>
                           <th class="text-right px140"><?= $type === 'Assets' ? 'Running Balance' : 'Balance' ?></th>
                           <th class="text-center px120">Action</th>
                         </tr>
@@ -1626,8 +1618,6 @@ function dt_render_pane(string $type, array $branch, array $balances, array $jou
                           <td></td>
                           <td></td>
                           <td><?= dt_e($mainLabel) ?></td>
-                          <td></td>
-                          <td></td>
                           <td></td>
                           <td></td>
                         </tr>
@@ -1638,95 +1628,6 @@ function dt_render_pane(string $type, array $branch, array $balances, array $jou
                           <td></td>
                           <td></td>
                           <td><?= dt_e($mainLabel) ?> TOTAL</td>
-                          <td class="text-right"><?= dt_e(dt_money($gDebit)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($gCredit)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($gBal)) ?></td>
-                          <td></td>
-                        </tr>
-                      </tfoot>
-                    </table>
-<?php endif; ?>
-                  </div>
-<?php
-}
-
-function dt_render_pane_v2_old(string $type, array $branch, array $balances, array $journal, bool $active): void
-{
-    [$pane, $tableId, $mainLabel] = DT_TYPE_INFO[$type];
-    $gDebit  = 0.0;
-    $gCredit = 0.0;
-    $gBal    = 0.0;
-    ?>
-                  <div class="tab-pane fade<?= $active ? ' show active' : '' ?>" id="<?= dt_e($pane) ?>" role="tabpanel" aria-labelledby="tab-<?= dt_e($pane) ?>">
-<?php if ($branch['count'] === 0): ?>
-                    <p class="text-muted mb-0 py-3">No <?= dt_e($type) ?> accounts found.</p>
-<?php else: ?>
-                    <table id="<?= dt_e($tableId) ?>" class="table table-hover table-bordered acc-table" data-type="<?= dt_e($type) ?>">
-                      <thead>
-                        <tr>
-                          <th class="px36"></th>
-                          <th class="px110">Code</th>
-                          <th>Account Name</th>
-                          <th class="text-right px140">Debit</th>
-                          <th class="text-right px140">Credit</th>
-                          <th class="text-right px140"><?= $type === 'Assets' ? 'Running Balance' : 'Balance' ?></th>
-                          <th class="text-center px120">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <tr class="acc-main">
-                          <td></td>
-                          <td><?= dt_e($branch['mainCode']) ?></td>
-                          <td><?= dt_e($mainLabel) ?></td>
-                          <td></td>
-                          <td></td>
-                          <td></td>
-                          <td></td>
-                        </tr>
-<?php foreach ($branch['groups'] as $g):
-    $gid      = (int)$g['accountid'];
-    $children = $branch['children'][$gid] ?? [];
-    $sd       = (float)($journal[$gid]['debit'] ?? 0.0);
-    $sc       = (float)($journal[$gid]['credit'] ?? 0.0);
-    $sb       = (float)($balances[$gid] ?? 0.0);
-    foreach ($children as $c) {
-        $cid = (int)$c['accountid'];
-        $sd += (float)($journal[$cid]['debit'] ?? 0.0);
-        $sc += (float)($journal[$cid]['credit'] ?? 0.0);
-        $sb += (float)($balances[$cid] ?? 0.0);
-    }
-    $gDebit  += $sd;
-    $gCredit += $sc;
-    $gBal    += $sb; ?>
-                        <tr class="acc-sub"<?= dt_row_attrs($g) ?>>
-                          <td class="text-center"><?php if ($children): ?><button type="button" class="toggle-icon" aria-expanded="false" aria-label="Expand <?= dt_e((string)$g['accountname']) ?>">+</button><?php endif; ?></td>
-                          <td><?= dt_e((string)$g['code']) ?></td>
-                          <td><?= dt_e((string)$g['accountname']) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($sd)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($sc)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($sb)) ?></td>
-                          <td class="text-center"><?= dt_action_buttons() ?></td>
-                        </tr>
-<?php foreach ($children as $c): $cid = (int)$c['accountid']; ?>
-                        <tr class="child-row is-collapsed"<?= dt_row_attrs($c) ?>>
-                          <td></td>
-                          <td class="child-cell"><?= dt_e((string)$c['code']) ?></td>
-                          <td class="child-cell"><?= dt_e((string)$c['accountname']) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($journal[$cid]['debit'] ?? 0.0)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($journal[$cid]['credit'] ?? 0.0)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($balances[$cid] ?? 0.0)) ?></td>
-                          <td class="text-center"><?= dt_action_buttons() ?></td>
-                        </tr>
-<?php endforeach; ?>
-<?php endforeach; ?>
-                      </tbody>
-                      <tfoot>
-                        <tr class="acc-main">
-                          <td></td>
-                          <td></td>
-                          <td><?= dt_e($mainLabel) ?> TOTAL</td>
-                          <td class="text-right"><?= dt_e(dt_money($gDebit)) ?></td>
-                          <td class="text-right"><?= dt_e(dt_money($gCredit)) ?></td>
                           <td class="text-right"><?= dt_e(dt_money($gBal)) ?></td>
                           <td></td>
                         </tr>
@@ -2435,9 +2336,9 @@ $n         = dt_n();
             var tbl = null;
             $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
             if (!tbl) { return; }
-            tbl.widths = [60, '*', 70, 70, 70];
+            tbl.widths = [70, '*', 100];
             $.each(tbl.body, function (_, row) {
-              $.each([2, 3, 4], function (__, k) { if (row[k]) { row[k].alignment = 'right'; } });
+              if (row[2]) { row[2].alignment = 'right'; }
             });
           }
         }),
@@ -2473,7 +2374,7 @@ $n         = dt_n();
       var $t       = $(this);
       var label    = $t.attr('data-type');
       var isAssets = (label === 'Assets');
-      var lastCol  = 6;
+      var lastCol  = 4;
 
       var dt = $t.DataTable({
         paging: false,
@@ -2484,7 +2385,7 @@ $n         = dt_n();
         columnDefs: [{ targets: [0, lastCol], searchable: false }],
         dom: "<'dt-top'<'dt-len'><'dt-btns'B><'dt-find'f>>" +
              "<'table-scroll'tr>",
-        buttons: exportButtons(label, [1, 2, 3, 4, 5]),
+        buttons: exportButtons(label, [1, 2, 3]),
         language: { search: 'Search:', searchPlaceholder: 'Search account...', zeroRecords: 'No accounts found' }
       });
 

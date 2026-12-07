@@ -37,6 +37,12 @@ declare(strict_types=1);
  *     ADD CONSTRAINT `fkreceiptslenderid` FOREIGN KEY (`lenderid`) REFERENCES `lenders` (`lenderid`) ON UPDATE CASCADE,
  *     ADD CONSTRAINT `fkreceiptscreditaccountid` FOREIGN KEY (`creditaccountid`) REFERENCES `accounts` (`accountid`) ON UPDATE CASCADE;
  *
+ * PAY FROM DEPOSIT (same Add Receipt form): when the customer has a deposit, "Receipt To Account" also offers the
+ * Customer Deposit account. No money moves, so it is saved in customerdepositusages (oldest unpaid invoice first),
+ * posted Debit Customer Deposit / Credit Accounts Receivable (sourcetype 'receiptdeposit'), and listed with the
+ * receipts as "From deposit" (number D-1, D-2 ...). It can be deleted, not edited.
+ *
+ * Also used: customerdeposits, customerdepositusages, customerdepositrefunds, invoices.
  * Tables used: receipts, customers, suppliers, lenders, accounts, journalentries, journallines, activitylogs.
  * One page, four AJAX actions (POST, JSON): list (server-side DataTable), save, delete.
  * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 2). Single tenant: no agency id.
@@ -61,6 +67,10 @@ const DT_PARTY_TYPES = ['Customer', 'Supplier', 'Lender'];
 const DT_AUTO_NOTE = 'Received with invoice';
 
 const DT_JOURNAL_SOURCE = 'receipt'; // journalentries.sourcetype (varchar(20))
+
+/** Receipt paid from the deposit: journalentries.sourcetype (sourceid = customerdepositusages.usageid) and default note. */
+const DT_USAGE_SOURCE = 'receiptdeposit';
+const DT_USAGE_NOTE   = 'Paid from deposit';
 
 const BF_WALKIN_NAME      = 'Walk-in';
 const BF_NO_SUPPLIER_NAME = 'None';
@@ -104,7 +114,12 @@ function dt_act_balance(PDO $pdo): array
     }
     $minor = dt_party_balance($pdo, $type, $party, max(0, (int)($_POST['receiptid'] ?? 0)));
 
-    return ['success' => true, 'balance' => dt_format_minor($minor)];
+    $deposit = $type === 'Customer' ? dt_deposit_balance($pdo, $party) : 0;
+
+    return [
+        'success' => true, 'balance' => dt_format_minor($minor),
+        'deposit' => $deposit > 0 ? dt_format_minor($deposit) : '',
+    ];
 }
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
@@ -956,14 +971,25 @@ function dt_act_list(PDO $pdo): array
     }
     $orderCol = $orderMap[$colIdx] ?? 'r.receiptid';
 
-    $from = 'FROM receipts r
+    $source = "(SELECT receiptid, receivedfrom, customerid, supplierid, lenderid, accountid, creditaccountid,
+                       invoiceid, amount, receiptdate, note, 0 AS fromdeposit
+                  FROM receipts
+                UNION ALL
+                SELECT u.usageid, 'Customer', u.customerid, NULL, NULL, dl.accountid, cl.accountid,
+                       NULL, u.amount, u.usagedate, u.note COLLATE utf8mb4_unicode_ci, 1
+                  FROM customerdepositusages u
+                 INNER JOIN journalentries e ON e.sourcetype = '" . DT_USAGE_SOURCE . "' AND e.sourceid = u.usageid
+                 INNER JOIN journallines dl ON dl.journalentryid = e.journalentryid AND dl.debit > 0
+                 INNER JOIN journallines cl ON cl.journalentryid = e.journalentryid AND cl.credit > 0)";
+
+    $from = 'FROM ' . $source . ' r
              LEFT JOIN customers c ON c.customerid = r.customerid
              LEFT JOIN suppliers s ON s.supplierid = r.supplierid
              LEFT JOIN lenders l ON l.lenderid = r.lenderid
              LEFT JOIN accounts a ON a.accountid = r.accountid
              LEFT JOIN accounts ca ON ca.accountid = r.creditaccountid';
 
-    $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM receipts')->fetchColumn();
+    $recordsTotal = (int)dt_q($pdo, "SELECT COUNT(*) FROM {$source} r")->fetchColumn();
 
     $where  = '';
     $params = [];
@@ -989,7 +1015,7 @@ function dt_act_list(PDO $pdo): array
         "SELECT r.receiptid, r.receivedfrom, r.customerid, r.supplierid, r.lenderid, {$party} AS partyname,
                 r.accountid, a.code AS accountcode, a.accountname,
                 r.creditaccountid, ca.code AS creditcode, ca.accountname AS creditaccountname,
-                r.invoiceid, r.amount, r.receiptdate, r.note
+                r.invoiceid, r.amount, r.receiptdate, r.note, r.fromdeposit
            {$from} {$where}
        ORDER BY {$orderCol} {$dir}, r.receiptid DESC" . $limit,
         $params
@@ -1012,6 +1038,7 @@ function dt_act_list(PDO $pdo): array
             'receiptdate'     => substr((string)$r['receiptdate'], 0, 10),
             'note'            => (string)($r['note'] ?? ''),
             'locked'          => dt_is_locked($r),
+            'fromdeposit'     => (int)$r['fromdeposit'] === 1,
         ];
     }
 
@@ -1032,6 +1059,9 @@ function dt_act_list(PDO $pdo): array
  */
 function dt_act_save(PDO $pdo): array
 {
+    if (!empty($_POST['fromdeposit'])) {
+        return dt_save_from_deposit($pdo);
+    }
     $d = dt_read_receipt_input();
 
     return dt_transaction(static function (PDO $pdo) use ($d): array {
@@ -1138,6 +1168,9 @@ function dt_act_save(PDO $pdo): array
  */
 function dt_act_delete(PDO $pdo): array
 {
+    if (!empty($_POST['fromdeposit'])) {
+        return dt_delete_from_deposit($pdo);
+    }
     $receiptId = max(0, (int)($_POST['receiptid'] ?? 0));
 
     return dt_transaction(static function (PDO $pdo) use ($receiptId): array {
@@ -1161,6 +1194,223 @@ function dt_act_delete(PDO $pdo): array
         dt_assert_balance_ok($pdo, $account, 'delete');
 
         dt_log_receipt($pdo, 'Delete', dt_receipt_text('deleted', $receiptId, $type, $partyName));
+
+        return ['success' => true, 'message' => 'Receipt deleted successfully.'];
+    });
+}
+
+/* ---------- Pay a customer's due balance from his deposit ---------- */
+
+/** Deposit still available for a customer (deposits - usages - refunds), in minor units. */
+function dt_deposit_balance(PDO $pdo, int $customerId): int
+{
+    $sum = static fn (string $table): int => dt_sum_to_minor((string)dt_q(
+        $pdo,
+        "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE customerid = :id",
+        ['id' => $customerId]
+    )->fetchColumn());
+
+    return $sum('customerdeposits') - $sum('customerdepositusages') - $sum('customerdepositrefunds');
+}
+
+/**
+ * Unpaid invoices of a customer, oldest first. Receipts without an invoice (made on this page) pay the oldest ones.
+ *
+ * @return list<array{id:int,date:string,open:int}> Open amount in minor units.
+ */
+function dt_open_invoices(PDO $pdo, int $customerId): array
+{
+    $rows = dt_q(
+        $pdo,
+        'SELECT i.invoiceid, i.invoicedate, i.totalamount,
+                (SELECT COALESCE(SUM(r.amount), 0) FROM receipts r WHERE r.invoiceid = i.invoiceid) AS received,
+                (SELECT COALESCE(SUM(u.amount), 0) FROM customerdepositusages u WHERE u.invoiceid = i.invoiceid) AS used,
+                (SELECT COALESCE(SUM(t.totalamount), 0) FROM salereturns t WHERE t.invoiceid = i.invoiceid) AS returned,
+                (SELECT COALESCE(SUM(f.amount), 0) FROM salerefunds f WHERE f.invoiceid = i.invoiceid) AS refunded
+           FROM invoices i WHERE i.customerid = :id ORDER BY i.invoicedate ASC, i.invoiceid ASC',
+        ['id' => $customerId]
+    )->fetchAll();
+
+    $pool = dt_sum_to_minor((string)dt_q(
+        $pdo,
+        "SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE receivedfrom = 'Customer' AND customerid = :id AND invoiceid IS NULL",
+        ['id' => $customerId]
+    )->fetchColumn());
+
+    $list = [];
+    foreach ($rows as $r) {
+        $open = dt_sum_to_minor((string)$r['totalamount']) - dt_sum_to_minor((string)$r['received'])
+            - dt_sum_to_minor((string)$r['used']) - dt_sum_to_minor((string)$r['returned'])
+            + dt_sum_to_minor((string)$r['refunded']);
+        if ($open < 0) {
+            $pool -= $open; // over-paid invoice: the extra pays other invoices
+            continue;
+        }
+        $list[] = ['id' => (int)$r['invoiceid'], 'date' => substr((string)$r['invoicedate'], 0, 10), 'open' => $open];
+    }
+
+    $out = [];
+    foreach ($list as $inv) {
+        $take = max(0, min($pool, $inv['open']));
+        $pool -= $take;
+        $inv['open'] -= $take;
+        if ($inv['open'] > 0) {
+            $out[] = $inv;
+        }
+    }
+
+    return $out;
+}
+
+/** Customer Deposit accounts: Liability posting accounts named / ticked "deposit", or already used by a deposit. */
+function dt_load_deposit_accounts(PDO $pdo): array
+{
+    $used = array_map('intval', array_column(dt_q(
+        $pdo,
+        "SELECT DISTINCT l.accountid FROM journalentries e
+           INNER JOIN journallines l ON l.journalentryid = e.journalentryid AND l.skipbalance = 0
+          WHERE e.sourcetype = 'customerdeposit'"
+    )->fetchAll(), 'accountid'));
+
+    $items = [];
+    foreach (dt_load_leaf_accounts($pdo) as $r) {
+        $roles = array_map('trim', explode(',', strtolower((string)($r['dropdownroles'] ?? ''))));
+        if ((string)$r['accounttype'] === 'Liability'
+            && (in_array((int)$r['accountid'], $used, true) || in_array('deposit', $roles, true) || stripos((string)$r['accountname'], 'deposit') !== false)) {
+            $items[] = ['id' => (int)$r['accountid'], 'label' => trim((string)$r['code'] . ' ' . (string)$r['accountname'])];
+        }
+    }
+
+    return $items;
+}
+
+/** Add Receipt paid from the deposit (called by dt_act_save, one transaction). */
+function dt_save_from_deposit(PDO $pdo): array
+{
+    $customer   = (int)($_POST['partyid'] ?? 0);
+    $depositAcc = (int)($_POST['accountid'] ?? 0);
+    $receivable = (int)($_POST['creditaccountid'] ?? 0);
+    $rawAmount  = trim((string)($_POST['amount'] ?? ''));
+    $date       = trim((string)($_POST['receiptdate'] ?? ''));
+    $note       = trim((string)($_POST['note'] ?? ''));
+
+    if ((int)($_POST['receiptid'] ?? 0) > 0) {
+        throw new DtFail('To pay from the deposit, add a new receipt.', false, 'accountid');
+    }
+    if ((string)($_POST['receivedfrom'] ?? '') !== 'Customer') {
+        throw new DtFail('Only a customer can pay from a deposit.', false, 'receivedfrom');
+    }
+    if ($customer <= 0) {
+        throw new DtFail('Customer is required.', false, 'partyid');
+    }
+    if ($receivable <= 0) {
+        throw new DtFail('Credit account is required.', false, 'creditaccountid');
+    }
+    if ($depositAcc <= 0) {
+        throw new DtFail('Customer Deposit account is required.', false, 'accountid');
+    }
+    if (preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $rawAmount) !== 1 || dt_decimal_to_minor($rawAmount) <= 0) {
+        throw new DtFail('Amount must be greater than 0, with up to 2 decimals.', false, 'amount');
+    }
+    if (!dt_valid_date($date)) {
+        throw new DtFail('A valid date is required.', false, 'receiptdate');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('The note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+    $amount = dt_decimal_to_minor($rawAmount);
+    $note   = $note !== '' ? $note : DT_USAGE_NOTE;
+
+    return dt_transaction(static function (PDO $pdo) use ($customer, $depositAcc, $receivable, $amount, $date, $note): array {
+        /* Lock the customer first, so the same deposit or due cannot be used twice. */
+        dt_q($pdo, 'SELECT customerid FROM customers WHERE customerid = :id FOR UPDATE', ['id' => $customer])->fetchAll();
+        $name = dt_party_name($pdo, 'Customer', $customer);
+
+        if (!in_array($receivable, array_column(dt_load_account_choices($pdo)['credits']['Customer'], 'id'), true)) {
+            throw new DtFail('Select an Accounts Receivable account.', false, 'creditaccountid');
+        }
+        dt_check_posting_account($pdo, $receivable, 'Assets', 'credit account', 'creditaccountid');
+        dt_check_posting_account($pdo, $depositAcc, 'Liability', 'Customer Deposit account', 'accountid');
+        if (!in_array($depositAcc, array_column(dt_load_deposit_accounts($pdo), 'id'), true)) {
+            throw new DtFail('Select a Customer Deposit account.', false, 'accountid');
+        }
+        dt_lock_accounts($pdo, [$depositAcc, $receivable]);
+
+        $deposit = dt_deposit_balance($pdo, $customer);
+        if ($amount > $deposit) {
+            throw new DtFail('Amount is higher than the deposit of ' . $name . ' (' . dt_format_minor($deposit) . ').', false, 'amount');
+        }
+        $due = dt_party_balance($pdo, 'Customer', $customer);
+        if ($amount > $due) {
+            throw new DtFail('Amount is higher than the balance of ' . $name . ' (' . dt_format_minor($due) . ').', false, 'amount');
+        }
+
+        $left = $amount;
+        foreach (dt_open_invoices($pdo, $customer) as $inv) {
+            if ($left <= 0) {
+                break;
+            }
+            if ($inv['date'] > $date) {
+                continue; // deposit cannot pay an invoice dated after the usage date
+            }
+            $part  = min($left, $inv['open']);
+            $left -= $part;
+            $money = dt_minor_to_decimal($part);
+
+            dt_q(
+                $pdo,
+                'INSERT INTO customerdepositusages (customerid, invoiceid, amount, usagedate, note) VALUES (:c, :i, :a, :d, :n)',
+                ['c' => $customer, 'i' => $inv['id'], 'a' => $money, 'd' => $date, 'n' => $note]
+            );
+            $usageId = (int)$pdo->lastInsertId();
+
+            dt_q(
+                $pdo,
+                'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+                ['d' => $date, 't' => DT_USAGE_SOURCE, 's' => $usageId, 'a' => $money,
+                 'x' => mb_substr('Deposit used #' . $usageId . ' by ' . $name . ' for invoice #' . $inv['id'], 0, 255)]
+            );
+            $entryId = (int)$pdo->lastInsertId();
+            /* No cash moves, so both lines count in the account balances (skipbalance = 0). */
+            $line = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)');
+            $line->execute(['j' => $entryId, 'a' => $depositAcc, 'dr' => $money, 'cr' => '0.00']);
+            $line->execute(['j' => $entryId, 'a' => $receivable, 'dr' => '0.00', 'cr' => $money]);
+        }
+        if ($left > 0) {
+            throw new DtFail('The date is before the invoice date of part of this balance. Choose a later date.', false, 'receiptdate');
+        }
+
+        dt_log_receipt($pdo, 'Add', 'Deposit used: ' . dt_format_minor($amount) . ' of customer ' . $name . ' against the due balance');
+
+        return ['success' => true, 'message' => 'Receipt paid from the deposit successfully.'];
+    });
+}
+
+/** Delete a receipt paid from the deposit (the deposit and the due balance come back). */
+function dt_delete_from_deposit(PDO $pdo): array
+{
+    $usageId = max(0, (int)($_POST['receiptid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($usageId): array {
+        $customer = (int)dt_q($pdo, 'SELECT customerid FROM customerdepositusages WHERE usageid = :id', ['id' => $usageId])->fetchColumn();
+        dt_q($pdo, 'SELECT customerid FROM customers WHERE customerid = :id FOR UPDATE', ['id' => $customer])->fetchAll();
+
+        $entryId = (int)dt_q(
+            $pdo,
+            'SELECT e.journalentryid FROM journalentries e
+               INNER JOIN customerdepositusages u ON u.usageid = e.sourceid
+              WHERE e.sourcetype = :t AND u.usageid = :id FOR UPDATE',
+            ['t' => DT_USAGE_SOURCE, 'id' => $usageId]
+        )->fetchColumn();
+        if ($entryId <= 0) {
+            throw new DtFail('Receipt not found.');
+        }
+
+        dt_q($pdo, 'DELETE FROM journallines WHERE journalentryid = :j', ['j' => $entryId]);
+        dt_q($pdo, 'DELETE FROM journalentries WHERE journalentryid = :j', ['j' => $entryId]);
+        dt_q($pdo, 'DELETE FROM customerdepositusages WHERE usageid = :id', ['id' => $usageId]);
+
+        dt_log_receipt($pdo, 'Delete', 'Deposit usage deleted: #' . $usageId . ' of customer ' . dt_party_name($pdo, 'Customer', $customer));
 
         return ['success' => true, 'message' => 'Receipt deleted successfully.'];
     });
@@ -1874,6 +2124,14 @@ function dt_modal_receipt(array $accounts, string $today): void
           </div>
           <div class="form-row">
             <div class="form-group col-md-6">
+              <label for="rCredit">Credit Account <span class="req">*</span></label>
+              <select class="form-control" id="rCredit" required>
+                <option value="">Select account</option>
+              </select>
+              <div class="helper-line" id="rCreditHelp"></div>
+              <div class="invalid-feedback" id="rCreditFb">Credit account is required.</div>
+            </div>
+            <div class="form-group col-md-6">
               <label for="rAccount">Receipt To Account (Debit) <span class="req">*</span></label>
               <select class="form-control" id="rAccount" required>
                 <option value="">Select account</option>
@@ -1882,14 +2140,6 @@ function dt_modal_receipt(array $accounts, string $today): void
                 <?php endforeach; ?>
               </select>
               <div class="invalid-feedback" id="rAccountFb">Receipt To account is required.</div>
-            </div>
-            <div class="form-group col-md-6">
-              <label for="rCredit">Credit Account <span class="req">*</span></label>
-              <select class="form-control" id="rCredit" required>
-                <option value="">Select account</option>
-              </select>
-              <div class="helper-line" id="rCreditHelp"></div>
-              <div class="invalid-feedback" id="rCreditFb">Credit account is required.</div>
             </div>
           </div>
           <div class="form-row">
@@ -1983,7 +2233,8 @@ $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $today      = date('Y-m-d');
 
-$ready   = false;
+$ready    = false;
+$deposits = [];
 $parties = [];
 $choices = ['accounts' => [], 'credits' => ['Customer' => [], 'Supplier' => [], 'Lender' => []]];
 try {
@@ -1992,6 +2243,7 @@ try {
     if ($ready) {
         $parties = dt_load_parties($pdo);
         $choices = dt_load_account_choices($pdo);
+        $deposits = dt_load_deposit_accounts($pdo);
     }
 } catch (Throwable $e) {
     dt_log_error('[receipts view] ' . dt_describe_throwable($e));
@@ -2100,7 +2352,7 @@ dt_modal_delete();
 $cfg = [
     'csrf' => $csrf, 'self' => 'receipts.php', 'today' => $today,
     'hasAccounts' => count($choices['accounts']) > 0,
-    'parties' => $parties, 'credits' => $choices['credits'],
+    'parties' => $parties, 'credits' => $choices['credits'], 'deposits' => $deposits,
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
@@ -2317,7 +2569,7 @@ $n         = dt_n();
           data: null, orderable: false, searchable: false,
           render: function (d, type, row, meta) { return meta.row + meta.settings._iDisplayStart + 1; }
         },
-        { data: 'receiptid',   render: function (d) { return esc(d); } },
+        { data: 'receiptid',   render: function (d, type, row) { return (row.fromdeposit ? 'D-' : '') + esc(d); } },
         { data: 'receivedfrom', render: function (d, type) { return type === 'display' ? fromBadge(d) : d; } },
         { data: 'partyname',   render: function (d) { return esc(d); } },
         { data: 'accountname', render: function (d) { return esc(d); } },
@@ -2326,7 +2578,8 @@ $n         = dt_n();
         { data: 'receiptdate', render: function (d) { return esc(d); } },
         {
           data: 'locked', orderable: false, searchable: false,
-          render: function (d) {
+          render: function (d, type, row) {
+            if (row.fromdeposit) { return '<span class="badge badge-auto">From deposit</span>'; }
             return d ? '<span class="badge badge-auto">With sale</span>' : '<span class="badge badge-manual">Manual</span>';
           }
         },
@@ -2336,12 +2589,13 @@ $n         = dt_n();
             if (row.locked) {
               return '<span class="lock-note"><i class="fas fa-lock" aria-hidden="true"></i> Change it in Sales</span>';
             }
-            return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit receipt"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+            var edit = row.fromdeposit ? '' : '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit receipt"><i class="fas fa-edit" aria-hidden="true"></i></button> ';
+            return edit +
                    '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete receipt"><i class="fas fa-trash" aria-hidden="true"></i></button>';
           }
         }
       ],
-      order: [[1, 'desc']],
+      order: [[7, 'desc']],
       pageLength: 10,
       lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
       dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" +
@@ -2521,11 +2775,13 @@ $n         = dt_n();
       var date    = $('#rDate').val();
 
       if (!party)   { focusField(markInvalid('partyid')); return; }
-      if (!account) { focusField(markInvalid('accountid')); return; }
       if (!credit)  { focusField(markInvalid('creditaccountid')); return; }
+      if (!account) { focusField(markInvalid('accountid')); return; }
       if (account === credit) { focusField(markInvalid('creditaccountid', 'The credit account must be different from the Receipt To account.')); return; }
       if (!/^\d{1,9}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) { focusField(markInvalid('amount')); return; }
       if (!date) { focusField(markInvalid('receiptdate')); return; }
+
+      var fromDeposit = String(account).indexOf('dep:') === 0;
 
       var $btn = $('#btnSaveReceipt').prop('disabled', true);
       api({
@@ -2533,7 +2789,8 @@ $n         = dt_n();
         receiptid: $('#rId').val(),
         receivedfrom: from,
         partyid: party,
-        accountid: account,
+        accountid: fromDeposit ? account.substring(4) : account,
+        fromdeposit: fromDeposit ? 1 : 0,
         creditaccountid: credit,
         amount: amount,
         receiptdate: date,
@@ -2555,28 +2812,45 @@ $n         = dt_n();
     /* ---------- Delete (manual receipts only) ---------- */
     /* ---------- Balance of the selected person ---------- */
     var balanceSeq = 0;
+
+    // "Receipt To Account" also offers the Customer Deposit account while the selected customer has a deposit
+    function setDepositOptions(show) {
+      var $a = $('#rAccount');
+      $a.find('optgroup').remove();
+      if (show && CFG.deposits.length) {
+        var $g = $('<optgroup>').attr('label', 'Pay from customer deposit');
+        $.each(CFG.deposits, function (i, r) { $g.append($('<option>').val('dep:' + r.id).text(r.label)); });
+        $a.append($g);
+      }
+      if ($a.val() === null) { $a.val(''); }
+      $a.trigger('change.select2');
+      updateJournal();
+    }
     function showBalance() {
       var seq = ++balanceSeq, type = fromType(), party = $('#rParty').val();
       $('#rBalance').text('');
+      setDepositOptions(false);
       if (!party) { return; }
       api({ action: 'balance', receivedfrom: type, partyid: party, receiptid: $('#rId').val() }).done(function (res) {
         if (seq !== balanceSeq || !res.success) { return; }
         var label = { Customer: 'Customer owes: ', Supplier: 'Supplier holds: ', Lender: 'Already received: ' };
-        $('#rBalance').text(label[type] + res.balance);
+        $('#rBalance').text(label[type] + res.balance + (res.deposit ? '  \u2022  Deposit available: ' + res.deposit : ''));
+        setDepositOptions(Boolean(res.deposit) && String($('#rId').val()) === '0');
       });
     }
     $('#rFrom, #rParty').on('change', showBalance);
     $('#receiptModal').on('show.bs.modal', showBalance);
 
-    var deleteId = 0;
+    var deleteId = 0, deleteDeposit = 0;
 
     $('#receiptsTable tbody').on('click', '.btn-del', function () {
       var d = rowData(this);
       if (!d || d.locked) { return; }
       deleteId = d.receiptid;
+      deleteDeposit = d.fromdeposit ? 1 : 0;
       $('#delText').empty().append(
         document.createTextNode('Delete receipt '),
-        $('<b>').text('#' + d.receiptid),
+        $('<b>').text((d.fromdeposit ? 'D-' : '#') + d.receiptid),
         document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.partyname || '') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
@@ -2584,7 +2858,7 @@ $n         = dt_n();
 
     $('#btnConfirmDelete').on('click', function () {
       var $btn = $(this).prop('disabled', true);
-      api({ action: 'delete', receiptid: deleteId }).done(function (res) {
+      api({ action: 'delete', receiptid: deleteId, fromdeposit: deleteDeposit }).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
           table.ajax.reload(null, false);

@@ -6,22 +6,27 @@ declare(strict_types=1);
  * pages/expenses.php
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Expenses (sidebar > Accounting > Expenses).
+ * Same workflow as pages/payrolls.php: charge an expense bill, then pay it (fully or in parts).
  *
- * Money spent by the business and paid to someone who is not a supplier of a purchase (rent, fuel, repairs, ...).
- * One page, three AJAX actions (POST, JSON): list (server-side DataTable), save, delete.
- * Expense accounts, paid-from accounts and payee suggestions are rendered by PHP on GET.
+ * Tables written: expensebills (header), expensebillitems (one line per payee), expensepayments,
+ * journalentries, journallines, activitylogs. The old table `expenses` is never written (old rows stay in the books).
  *
- * DOUBLE ENTRY (journalentries + journallines, sourcetype 'expense'), posted in the same transaction as the expense:
- *   Debit  Expense account (Expense)              -> skipbalance = 0
- *   Credit Paid From account (Assets, cash / bank) -> skipbalance = 1 (expenses already counts the cash)
- * Edit replaces the entry, Delete removes it. No schema change.
- * Cash rule: a save that would make the Paid From account negative is refused (same formula as
- * pages/chartofaccounts.php, see DT_BALANCE_SOURCES). Deleting an expense gives the money back, so it is always allowed.
- * Expenses saved before this version have no journal entry; saving them once creates it
- * (or run the optional backfill SQL that came with this file).
+ * One page, eight AJAX actions (POST, JSON): list, bill, bill_pay, account_balance, save, delete, pay, pay_delete.
+ * Money is compared in integer cents. amountpaid and status of a line are recomputed from the sum of its payments.
+ * A bill with payments is frozen. Lock order: bill, then its lines, then payments (pay_delete: line first, then payment).
  *
- * Tables used: expenses, accounts, journalentries, journallines, activitylogs.
- * This page never writes to purchases, payments or accounts.
+ * DOUBLE ENTRY (journalentries + journallines):
+ *   Expense bill    (sourcetype 'expensebill', sourceid = expensebillid, dated billdate):
+ *     Debit   Expense account (Expense)               total of the bill, skipbalance = 0
+ *     Credit  Expenses Payable account (Liability)    total of the bill, skipbalance = 0
+ *   Expense payment (sourcetype 'expensepayment', sourceid = expensepaymentid, dated paymentdate):
+ *     Debit   Expenses Payable account (Liability)    amount paid, skipbalance = 0
+ *     Credit  Paid From account (Assets)              amount paid, skipbalance = 0
+ *   expensepayments is not a cash source of chartofaccounts.php, so the cash line has skipbalance = 0.
+ *
+ * Cash rule: the total of a payment can never be more than the balance of the Paid From account.
+ * The Expense and Payable accounts of a bill are read back from its journal entry (debit line / credit line).
+ *
  * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 4). Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
@@ -36,19 +41,22 @@ require_once __DIR__ . '/../db.php';
  * 1. CONSTANTS AND CONFIG
  * ============================================================== */
 
-const DT_MAX_DESC  = 255;
-const DT_MAX_PAYEE = 150;
-const DT_MAX_PAGE  = 1000;
+const DT_MAX_MEMO   = 255;
+const DT_MAX_PAYEE  = 150;
+const DT_MAX_DESC   = 255;
+const DT_MAX_AMOUNT = 1000000000; // exclusive upper limit of one amount
+const DT_MAX_LINES  = 1000;
+const DT_MAX_PAGE   = 1000;
 
-const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
-const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
+const DT_SRC_BILL    = 'expensebill';    // journalentries.sourcetype (varchar(20))
+const DT_SRC_PAYMENT = 'expensepayment';
 
-const DT_JOURNAL_SOURCE = 'expense'; // journalentries.sourcetype (varchar(20))
+/** Words that preselect the Expenses Payable account in the modals (lower case, part of the name). */
+const DT_PAYABLE_HINTS = ['payable'];
 
 /**
- * Amount sources of the cash / bank account balance (same formula as pages/chartofaccounts.php, pages/receipts.php
- * and pages/payments.php): [table, account column, sign (1 adds, -1 subtracts)].
- * A missing table or column is logged and skipped.
+ * Amount sources of the cash / bank account balance: [table, account column, sign].
+ * Journal lines with skipbalance = 0 are added on top. A missing table or column is logged and skipped.
  */
 const DT_BALANCE_SOURCES = [
     ['receipts', 'accountid', 1],
@@ -60,6 +68,9 @@ const DT_BALANCE_SOURCES = [
     ['customerdeposits', 'accountid', 1],
     ['customerdepositrefunds', 'accountid', -1],
 ];
+
+const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png';
+const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
 final class DtFail extends RuntimeException
@@ -74,26 +85,13 @@ final class DtFail extends RuntimeException
  * 2. HELPERS
  * ============================================================== */
 
-/* Fallbacks: only defined when ../db.php does not already provide them. */
 if (!function_exists('dt_e')) {
-    /**
-     * Escape a value for HTML output.
-     *
-     * @param mixed $v Value.
-     *
-     * @return string Escaped text.
-     */
     function dt_e(mixed $v): string
     {
         return htmlspecialchars((string)$v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 }
 if (!function_exists('dt_nonce')) {
-    /**
-     * CSP nonce of the request.
-     *
-     * @return string Nonce.
-     */
     function dt_nonce(): string
     {
         static $n = null;
@@ -102,11 +100,6 @@ if (!function_exists('dt_nonce')) {
     }
 }
 if (!function_exists('dt_security_headers')) {
-    /**
-     * Send the security headers (CSP allows the vetted CDN hosts when DT_ALLOW_CDN is true).
-     *
-     * @return void
-     */
     function dt_security_headers(): void
     {
         $n       = dt_nonce();
@@ -121,39 +114,18 @@ if (!function_exists('dt_security_headers')) {
     }
 }
 if (!function_exists('dt_log_error')) {
-    /**
-     * Write a line to the error log.
-     *
-     * @param string $m Message.
-     *
-     * @return void
-     */
     function dt_log_error(string $m): void
     {
         error_log($m);
     }
 }
 if (!function_exists('dt_describe_throwable')) {
-    /**
-     * Short description of a throwable for the log.
-     *
-     * @param Throwable $e Throwable.
-     *
-     * @return string Class and message.
-     */
     function dt_describe_throwable(Throwable $e): string
     {
         return get_class($e) . ': ' . $e->getMessage();
     }
 }
 if (!function_exists('dt_pdo')) {
-    /**
-     * The PDO connection created by ../db.php.
-     *
-     * @return PDO Connection.
-     *
-     * @throws RuntimeException When db.php exposes no PDO.
-     */
     function dt_pdo(): PDO
     {
         foreach (['pdo', 'conn', 'db'] as $k) {
@@ -165,15 +137,6 @@ if (!function_exists('dt_pdo')) {
     }
 }
 if (!function_exists('dt_transaction')) {
-    /**
-     * Run a callback inside a transaction: commit on success, roll back and rethrow on any failure.
-     *
-     * @param callable $fn Callback receiving the PDO connection.
-     *
-     * @return mixed Callback result.
-     *
-     * @throws Throwable Anything the callback throws (after the rollback).
-     */
     function dt_transaction(callable $fn): mixed
     {
         $pdo = dt_pdo();
@@ -192,11 +155,6 @@ if (!function_exists('dt_transaction')) {
     }
 }
 if (!function_exists('dt_csrf_token')) {
-    /**
-     * The CSRF token of the session (created on first use).
-     *
-     * @return string Token.
-     */
     function dt_csrf_token(): string
     {
         if (session_status() !== PHP_SESSION_ACTIVE) {
@@ -210,13 +168,6 @@ if (!function_exists('dt_csrf_token')) {
     }
 }
 if (!function_exists('dt_csrf_valid')) {
-    /**
-     * Check a posted CSRF token against the session token.
-     *
-     * @param mixed $token Posted token.
-     *
-     * @return bool True when valid.
-     */
     function dt_csrf_valid(mixed $token): bool
     {
         if (session_status() !== PHP_SESSION_ACTIVE) {
@@ -228,22 +179,12 @@ if (!function_exists('dt_csrf_valid')) {
     }
 }
 if (!function_exists('dt_csrf_field')) {
-    /**
-     * Hidden CSRF input for forms.
-     *
-     * @return string HTML.
-     */
     function dt_csrf_field(): string
     {
         return '<input type="hidden" name="csrf_token" value="' . dt_e(dt_csrf_token()) . '">';
     }
 }
 if (!function_exists('dt_current_user_id')) {
-    /**
-     * Signed-in user id for the activity log (null when unknown).
-     *
-     * @return int|null User id.
-     */
     function dt_current_user_id(): ?int
     {
         if (session_status() !== PHP_SESSION_ACTIVE) {
@@ -258,15 +199,30 @@ if (!function_exists('dt_current_user_id')) {
         return null;
     }
 }
+if (!function_exists('dt_valid_date')) {
+    function dt_valid_date(mixed $value): bool
+    {
+        $value = trim((string)$value);
+        $date  = DateTime::createFromFormat('Y-m-d', $value);
+
+        return $date !== false && $date->format('Y-m-d') === $value;
+    }
+}
+if (!function_exists('dt_money')) {
+    function dt_money(mixed $value): string
+    {
+        $value = round((float)$value, 2);
+        if ($value == 0) {
+            $value = 0.0;
+        }
+
+        return number_format($value, 2, '.', ',');
+    }
+}
 
 /**
- * Run a prepared query. Placeholders are named, each name used once per statement.
- *
- * @param PDO                 $pdo    Connection.
- * @param string              $sql    SQL with named placeholders (each name used once).
- * @param array<string,mixed> $params Bound values.
- *
- * @return PDOStatement Executed statement.
+ * Run a prepared query. Placeholders are named, each name used once per statement
+ * (positional placeholders only in statements that use no named ones).
  */
 function dt_q(PDO $pdo, string $sql, array $params = []): PDOStatement
 {
@@ -276,14 +232,6 @@ function dt_q(PDO $pdo, string $sql, array $params = []): PDOStatement
     return $stmt;
 }
 
-/**
- * Send a JSON answer and stop.
- *
- * @param array<string,mixed> $data Payload.
- * @param int                 $code HTTP status.
- *
- * @return never
- */
 function dt_json(array $data, int $code = 200): never
 {
     http_response_code($code);
@@ -292,37 +240,17 @@ function dt_json(array $data, int $code = 200): never
     exit;
 }
 
-/**
- * Standard failure payload.
- *
- * @param string $message User-facing message.
- *
- * @return array<string,mixed> Payload.
- */
 function dt_fail(string $message): array
 {
     return ['success' => false, 'message' => $message];
 }
 
-/**
- * CSP nonce, already escaped for attributes.
- *
- * @return string Nonce.
- */
 function dt_n(): string
 {
     return dt_e(dt_nonce());
 }
 
-/**
- * Find the logo and return its URL.
- * Searches each folder of DT_LOGO_DIRS: the preferred file name first (exact,
- * then case-insensitive), then any image whose name contains "logo".
- *
- * @param string $preferred Preferred file name.
- *
- * @return string Relative URL, or an empty string when no logo file exists.
- */
+/** Find the logo and return its relative URL ('' when none). */
 function dt_find_logo(string $preferred): string
 {
     $extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif'];
@@ -335,13 +263,11 @@ function dt_find_logo(string $preferred): string
         if (is_file($dir . $preferred)) {
             return '../' . $folder . '/' . rawurlencode($preferred);
         }
-
         $files = scandir($dir);
         if ($files === false) {
             continue;
         }
         sort($files);
-
         $fallback = '';
         foreach ($files as $file) {
             if (!is_file($dir . $file)) {
@@ -363,13 +289,7 @@ function dt_find_logo(string $preferred): string
     return '';
 }
 
-/**
- * Inline SVG icon (no icon fonts, CSP safe). Used by the shell.
- *
- * @param string $name Icon key.
- *
- * @return string SVG markup.
- */
+/** Inline SVG icon (no icon fonts, CSP safe). */
 function dt_icon(string $name): string
 {
     static $paths = [
@@ -393,410 +313,306 @@ function dt_icon(string $name): string
         . ($paths[$name] ?? '') . '</svg>';
 }
 
-/**
- * Keep only the sidebar entries the signed-in user may open.
- * A group is kept when at least one of its submenu links is allowed.
- *
- * @param list<array<string,mixed>> $menu Sidebar definition (see $allNavigation below).
- *
- * @return list<array<string,mixed>> Allowed entries.
- */
-function dt_filter_navigation(array $menu): array
-{
-    $allowed = [];
-
-    foreach ($menu as $item) {
-        if ($item['subs'] === []) {
-            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
-                $allowed[] = $item;
+if (!function_exists('dt_filter_navigation')) {
+    /** Keep only the sidebar entries the signed-in user may open. */
+    function dt_filter_navigation(array $menu): array
+    {
+        $allowed = [];
+        foreach ($menu as $item) {
+            if ($item['subs'] === []) {
+                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                    $allowed[] = $item;
+                }
+                continue;
             }
-            continue;
+            $subs = array_values(array_filter(
+                $item['subs'],
+                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+            ));
+            if ($subs !== []) {
+                $item['subs'] = $subs;
+                $allowed[]    = $item;
+            }
         }
 
-        $subs = array_values(array_filter(
-            $item['subs'],
-            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
-        ));
-        if ($subs !== []) {
-            $item['subs'] = $subs;
-            $allowed[]    = $item;
-        }
-    }
-
-    return $allowed;
-}
-
-/**
- * Whether a string is a real Y-m-d date.
- *
- * @param mixed $value Raw value.
- *
- * @return bool True when valid.
- */
-function dt_valid_date(mixed $value): bool
-{
-    $value = trim((string)$value);
-    $date  = DateTime::createFromFormat('Y-m-d', $value);
-
-    return $date !== false && $date->format('Y-m-d') === $value;
-}
-
-/**
- * Convert a validated decimal string (digits, optional dot) to integer minor units (scale 2). No float involved.
- *
- * @param string $raw Validated decimal string.
- *
- * @return int Minor units.
- */
-function dt_decimal_to_minor(string $raw): int
-{
-    $parts = explode('.', $raw, 2);
-    $frac  = str_pad($parts[1] ?? '', 2, '0');
-
-    return (int)$parts[0] * 100 + (int)substr($frac, 0, 2);
-}
-
-/**
- * Convert minor units back to a 2-decimal string ("1250" gives "12.50").
- *
- * @param int $minor Minor units.
- *
- * @return string Decimal string.
- */
-function dt_minor_to_decimal(int $minor): string
-{
-    return intdiv($minor, 100) . '.' . str_pad((string)($minor % 100), 2, '0', STR_PAD_LEFT);
-}
-
-/**
- * Convert a database SUM text (optional sign, digits, optional dot) to signed minor units.
- *
- * @param string $raw SUM text such as "1234.50" or "-3.1".
- *
- * @return int Signed minor units.
- */
-function dt_sum_to_minor(string $raw): int
-{
-    $raw = trim($raw);
-    if ($raw === '') {
-        return 0;
-    }
-    $neg   = $raw[0] === '-';
-    $raw   = ltrim($raw, '+-');
-    $parts = explode('.', $raw, 2);
-    $int   = preg_match('/^\d+$/', $parts[0]) === 1 ? (int)$parts[0] : 0;
-    $frac  = substr(str_pad(preg_match('/^\d+$/', $parts[1] ?? '') === 1 ? $parts[1] : '', 2, '0'), 0, 2);
-    $minor = $int * 100 + (int)$frac;
-
-    return $neg ? -$minor : $minor;
-}
-
-/**
- * Format signed minor units for display and messages: "1,234.50" (a negative amount gives "-5.00"). No currency symbol.
- *
- * @param int $minor Signed minor units.
- *
- * @return string Formatted amount.
- */
-function dt_money_minor(int $minor): string
-{
-    $abs = abs($minor);
-
-    return ($minor < 0 ? '-' : '') . number_format(intdiv($abs, 100)) . '.' . str_pad((string)($abs % 100), 2, '0', STR_PAD_LEFT);
-}
-
-/**
- * Whether an account row is inactive.
- *
- * @param array<string,mixed> $row Account row.
- *
- * @return bool True when status is not ON.
- */
-function dt_is_off(array $row): bool
-{
-    return strtoupper((string)($row['status'] ?? '')) !== 'ON';
-}
-
-/**
- * Option label of an account ("CODE NAME", with " (inactive)" when off).
- *
- * @param array<string,mixed> $row Account row.
- *
- * @return string Label.
- */
-function dt_account_label(array $row): string
-{
-    return $row['code'] . ' ' . $row['accountname'] . (dt_is_off($row) ? ' (inactive)' : '');
-}
-
-/**
- * Extra option attributes of an account (inactive options are disabled until the JS unlocks the one in use).
- *
- * @param array<string,mixed> $row Account row.
- *
- * @return string Attribute string (static, trusted).
- */
-function dt_account_attrs(array $row): string
-{
-    return dt_is_off($row) ? ' data-off="1" disabled' : '';
-}
-
-/**
- * Whether at least one account of the list is active.
- *
- * @param array<int,array<string,mixed>> $rows Account rows.
- *
- * @return bool True when an active account exists.
- */
-function dt_has_active(array $rows): bool
-{
-    foreach ($rows as $r) {
-        if (!dt_is_off($r)) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-/**
- * Print the <option> list of a select (escaped).
- *
- * @param array<int,array<string,mixed>> $rows  Source rows.
- * @param string                         $idKey Key holding the option value.
- * @param Closure                        $label Builds the option text from a row.
- * @param Closure|null                   $attrs Optional: returns extra (static, trusted) attributes from a row.
- *
- * @return void
- */
-function dt_render_options(array $rows, string $idKey, Closure $label, ?Closure $attrs = null): void
-{
-    foreach ($rows as $r) {
-        echo '<option value="' . (int)$r[$idKey] . '"' . ($attrs !== null ? $attrs($r) : '') . '>'
-            . dt_e($label($r)) . '</option>', "\n";
+        return $allowed;
     }
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, check accounts, lock, balance, journal, log)
+ * 3. SHARED BUSINESS RULES
  * ============================================================== */
 
+function dt_cents(mixed $value): int
+{
+    return (int)round((float)$value * 100);
+}
+
+function dt_cents_text(int $cents): string
+{
+    return number_format($cents / 100, 2, '.', '');
+}
+
+function dt_cents_money(int $cents): string
+{
+    return dt_money($cents / 100);
+}
+
+function dt_payees_text(int $n): string
+{
+    return $n === 1 ? '1 line' : $n . ' lines';
+}
+
+/** Balance of a line in cents: 0 when PAID, otherwise amount minus amountpaid, never below 0. */
+function dt_line_balance(int $amountCents, int $paidCents, string $status): int
+{
+    return $status === 'PAID' ? 0 : max(0, $amountCents - $paidCents);
+}
+
+/** Label of a line: PAID, PARTIALLY PAID or UNPAID. */
+function dt_line_label(string $status, int $paidCents): string
+{
+    if ($status === 'PAID') {
+        return 'PAID';
+    }
+
+    return $paidCents > 0 ? 'PARTIALLY PAID' : 'UNPAID';
+}
+
 /**
- * Read and validate the posted expense fields (used by save, before the transaction).
+ * Parse a posted amount to cents.
  *
- * @return array{id:int,payee:string,expaccount:int,paidfrom:int,minor:int,date:string,desc:string} Clean fields (amount in minor units).
+ * @throws DtFail When not a valid amount.
+ */
+function dt_amount_cents(mixed $raw): int
+{
+    if (is_int($raw) || is_float($raw)) {
+        $raw = (string)$raw;
+    }
+    $raw = is_string($raw) ? trim($raw) : '';
+    if ($raw === '' || !is_numeric($raw)) {
+        throw new DtFail('Enter a valid amount for every line.');
+    }
+    $f = (float)$raw;
+    if (!is_finite($f)) {
+        throw new DtFail('Enter a valid amount for every line.');
+    }
+    if ($f <= 0) {
+        throw new DtFail('Every amount must be greater than 0.');
+    }
+    if ($f >= DT_MAX_AMOUNT) {
+        throw new DtFail('Amount is too large.');
+    }
+    $cents = (int)round($f * 100);
+    if ($cents <= 0) {
+        throw new DtFail('Every amount must be greater than 0.');
+    }
+
+    return $cents;
+}
+
+/**
+ * Read and validate the posted bill header (save).
+ *
+ * @return array{id:int,memo:string,date:string,expense:int,payable:int}
  *
  * @throws DtFail On invalid input.
  */
-function dt_read_expense_input(): array
+function dt_read_bill_input(): array
 {
-    $id         = max(0, (int)($_POST['expenseid'] ?? 0));
-    $payee      = trim((string)($_POST['payee'] ?? ''));
-    $expAccount = (int)($_POST['expenseaccountid'] ?? 0);
-    $paidFrom   = (int)($_POST['paidfromaccountid'] ?? 0);
-    $rawAmount  = trim((string)($_POST['amount'] ?? ''));
-    $date       = trim((string)($_POST['expensedate'] ?? ''));
-    $desc       = trim((string)($_POST['description'] ?? ''));
+    $id      = max(0, (int)($_POST['expensebillid'] ?? 0));
+    $memo    = trim((string)($_POST['memo'] ?? ''));
+    $date    = trim((string)($_POST['billdate'] ?? ''));
+    $expense = max(0, (int)($_POST['expenseaccountid'] ?? 0));
+    $payable = max(0, (int)($_POST['payableaccountid'] ?? 0));
 
-    if ($payee === '') {
-        throw new DtFail('Payee is required.', false, 'payee');
+    if ($memo === '') {
+        throw new DtFail('Memo is required.', false, 'memo');
     }
-    if (mb_strlen($payee) > DT_MAX_PAYEE) {
-        throw new DtFail('The payee is too long (maximum ' . DT_MAX_PAYEE . ' characters).', false, 'payee');
-    }
-    if ($expAccount <= 0) {
-        throw new DtFail('Select a valid expense account.', false, 'expenseaccountid');
-    }
-    if ($paidFrom <= 0) {
-        throw new DtFail('Select a valid account.', false, 'paidfromaccountid');
-    }
-    if (preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $rawAmount) !== 1 || dt_decimal_to_minor($rawAmount) <= 0) {
-        throw new DtFail('Amount must be greater than 0, with up to 2 decimals (maximum 999,999,999.99).', false, 'amount');
+    if (mb_strlen($memo) > DT_MAX_MEMO) {
+        throw new DtFail('The memo is too long (maximum ' . DT_MAX_MEMO . ' characters).', false, 'memo');
     }
     if (!dt_valid_date($date)) {
-        throw new DtFail('A valid date is required.', false, 'expensedate');
+        throw new DtFail('A valid bill date is required.', false, 'billdate');
     }
-    if ($desc === '') {
-        throw new DtFail('Description is required.', false, 'description');
+    if ($expense <= 0) {
+        throw new DtFail('Expense account is required.', false, 'expenseaccountid');
     }
-    if (mb_strlen($desc) > DT_MAX_DESC) {
-        throw new DtFail('The description is too long (maximum ' . DT_MAX_DESC . ' characters).', false, 'description');
+    if ($payable <= 0) {
+        throw new DtFail('Expenses Payable account is required.', false, 'payableaccountid');
+    }
+    if ($expense === $payable) {
+        throw new DtFail('The Expenses Payable account must be different from the Expense account.', false, 'payableaccountid');
     }
 
-    return [
-        'id' => $id, 'payee' => $payee, 'expaccount' => $expAccount, 'paidfrom' => $paidFrom,
-        'minor' => dt_decimal_to_minor($rawAmount), 'date' => $date, 'desc' => $desc,
-    ];
+    return ['id' => $id, 'memo' => $memo, 'date' => $date, 'expense' => $expense, 'payable' => $payable];
 }
 
 /**
- * Check that an account is a posting (leaf) sub-account of the given type that is active, or the one the edited row already uses.
+ * Read and validate the posted bill lines (JSON array "items" of {payee, description, amount}).
  *
- * @param PDO    $pdo       Connection.
- * @param int    $accountId Account id.
- * @param string $type      Expense | Assets.
- * @param int    $currentId Account currently used by the row being edited (0 = none).
- * @param string $message   Message when the account is not valid.
- * @param string $field     Field name sent with the message.
+ * @return list<array{payee:string,desc:string,cents:int}>
  *
- * @return string Account name.
+ * @throws DtFail On invalid input.
+ */
+function dt_read_lines(): array
+{
+    $raw  = $_POST['items'] ?? '[]';
+    $list = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($list) || !array_is_list($list) || $list === []) {
+        throw new DtFail('Add at least one line.');
+    }
+    if (count($list) > DT_MAX_LINES) {
+        throw new DtFail('A bill can have at most ' . DT_MAX_LINES . ' lines.');
+    }
+
+    $out = [];
+    foreach ($list as $item) {
+        if (!is_array($item)) {
+            throw new DtFail('Invalid line.');
+        }
+        $payee = trim((string)($item['payee'] ?? ''));
+        $desc  = trim((string)($item['description'] ?? ''));
+        if ($payee === '') {
+            throw new DtFail('Payee is required on every line.');
+        }
+        if (mb_strlen($payee) > DT_MAX_PAYEE) {
+            throw new DtFail('The payee is too long (maximum ' . DT_MAX_PAYEE . ' characters).');
+        }
+        if ($desc === '') {
+            throw new DtFail('Description is required on every line.');
+        }
+        if (mb_strlen($desc) > DT_MAX_DESC) {
+            throw new DtFail('The description is too long (maximum ' . DT_MAX_DESC . ' characters).');
+        }
+        $out[] = ['payee' => $payee, 'desc' => $desc, 'cents' => dt_amount_cents($item['amount'] ?? '')];
+    }
+
+    return $out;
+}
+
+/**
+ * Read and validate the posted payment lines (JSON array "items" of {itemid, amount}).
+ *
+ * @return list<array{itemid:int,cents:int}>
+ *
+ * @throws DtFail On invalid input.
+ */
+function dt_read_pay_lines(): array
+{
+    $raw  = $_POST['items'] ?? '[]';
+    $list = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($list) || !array_is_list($list) || $list === []) {
+        throw new DtFail('Select at least one line.');
+    }
+    $seen = [];
+    $out  = [];
+    foreach ($list as $item) {
+        if (!is_array($item)) {
+            throw new DtFail('Select a valid line.');
+        }
+        $iid = $item['itemid'] ?? null;
+        $iid = (is_int($iid) || (is_string($iid) && ctype_digit($iid))) ? (int)$iid : 0;
+        if ($iid <= 0) {
+            throw new DtFail('Select a valid line.');
+        }
+        if (isset($seen[$iid])) {
+            throw new DtFail('A line can appear only once in a payment.');
+        }
+        $seen[$iid] = true;
+        $out[]      = ['itemid' => $iid, 'cents' => dt_amount_cents($item['amount'] ?? '')];
+    }
+
+    return $out;
+}
+
+/** Sum of the cents of a list of lines. */
+function dt_lines_cents(array $lines): int
+{
+    $total = 0;
+    foreach ($lines as $l) {
+        $total += $l['cents'];
+    }
+
+    return $total;
+}
+
+/**
+ * Check a posting (leaf) account of one type: exists, is ON, has the type, has no sub-accounts.
+ * Locked IN SHARE MODE so it cannot change before the commit.
  *
  * @throws DtFail When the account is not valid.
  */
-function dt_check_account(PDO $pdo, int $accountId, string $type, int $currentId, string $message, string $field): string
-{
-    $name = dt_q(
-        $pdo,
-        "SELECT a.accountname FROM accounts a
-          WHERE a.accountid = :id AND a.accounttype = :t AND a.parentaccountid IS NOT NULL
-            AND (a.accountid = :cur
-                 OR (a.status = 'ON' AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)))",
-        ['id' => $accountId, 't' => $type, 'cur' => $currentId]
-    )->fetchColumn();
-    if ($name === false) {
-        throw new DtFail($message, false, $field);
-    }
-
-    return (string)$name;
-}
-
-/**
- * Name of an account.
- *
- * @param PDO $pdo Connection.
- * @param int $id  Account id.
- *
- * @return string|null Name, or null when the account does not exist.
- */
-function dt_account_name(PDO $pdo, int $id): ?string
-{
-    $name = dt_q($pdo, 'SELECT accountname FROM accounts WHERE accountid = :id', ['id' => $id])->fetchColumn();
-
-    return $name === false ? null : (string)$name;
-}
-
-/**
- * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction.
- *
- * @param PDO       $pdo Connection.
- * @param list<int> $ids Account ids (any order, duplicates allowed).
- *
- * @return void
- */
-function dt_lock_accounts(PDO $pdo, array $ids): void
-{
-    $ids = array_values(array_unique(array_filter(array_map('intval', $ids), static fn (int $i): bool => $i > 0)));
-    if ($ids === []) {
-        return;
-    }
-    sort($ids);
-    $marks  = [];
-    $params = [];
-    foreach ($ids as $k => $id) {
-        $marks[]          = ':a' . $k;
-        $params['a' . $k] = $id;
-    }
-    dt_q($pdo, 'SELECT accountid FROM accounts WHERE accountid IN (' . implode(', ', $marks) . ') ORDER BY accountid ASC FOR UPDATE', $params)->fetchAll();
-}
-
-/**
- * Load and lock (FOR UPDATE) an expense. Call inside a transaction.
- *
- * @param PDO $pdo       Connection.
- * @param int $expenseId Expense id.
- *
- * @return array<string,mixed> Row (expenseid, payee, expenseaccountid, paidfromaccountid, amount).
- *
- * @throws DtFail When not found.
- */
-function dt_lock_expense(PDO $pdo, int $expenseId): array
+function dt_check_leaf_account(PDO $pdo, int $id, string $type, string $field, string $label): void
 {
     $row = dt_q(
         $pdo,
-        'SELECT expenseid, payee, expenseaccountid, paidfromaccountid, amount FROM expenses WHERE expenseid = :id FOR UPDATE',
-        ['id' => $expenseId]
+        'SELECT a.accounttype, a.status, (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id LOCK IN SHARE MODE',
+        ['id' => $id]
     )->fetch();
     if (!is_array($row)) {
-        throw new DtFail('Expense not found.');
+        throw new DtFail('The selected ' . $label . ' account does not exist.', false, $field);
     }
-
-    return $row;
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The selected ' . $label . ' account is OFF in the Chart of Accounts.', false, $field);
+    }
+    if ((string)$row['accounttype'] !== $type) {
+        throw new DtFail('The ' . $label . ' account must be an ' . $type . ' account.', false, $field);
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The ' . $label . ' account is a group account. Select one of its sub-accounts.', false, $field);
+    }
 }
 
 /**
- * Balance of one cash / bank account in signed minor units (see DT_BALANCE_SOURCES).
- * A missing table or column (SQLSTATE 42S02 / 42S22) is logged and skipped.
+ * Read back the two accounts of the journal entry of a bill (debit line = expense, credit line = payable).
  *
- * @param PDO $pdo       Connection.
- * @param int $accountId Account id.
- *
- * @return int Balance in minor units.
+ * @return array{expense:int,payable:int} Account ids (0 = unknown).
  *
  * @throws PDOException On a database error other than a missing table or column.
  */
-function dt_account_balance(PDO $pdo, int $accountId): int
+function dt_bill_accounts(PDO $pdo, int $billId): array
 {
-    $balance = 0;
-    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
-        try {
-            $raw = dt_q($pdo, "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $accountId])->fetchColumn();
-        } catch (PDOException $e) {
-            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
-                dt_log_error('[expenses balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
-                continue;
-            }
-            throw $e;
+    $out = ['expense' => 0, 'payable' => 0];
+    try {
+        $rows = dt_q(
+            $pdo,
+            'SELECT jl.accountid, jl.debit, jl.credit
+               FROM journalentries je JOIN journallines jl ON jl.journalentryid = je.journalentryid
+              WHERE je.sourcetype = :t AND je.sourceid = :s ORDER BY jl.journallineid',
+            ['t' => DT_SRC_BILL, 's' => $billId]
+        )->fetchAll();
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[expenses journal read] skipped: ' . dt_describe_throwable($e));
+
+            return $out;
         }
-        $balance += $sign * dt_sum_to_minor((string)$raw);
+        throw $e;
+    }
+    foreach ($rows as $r) {
+        if (dt_cents($r['debit']) > 0) {
+            $out['expense'] = (int)$r['accountid'];
+        } elseif (dt_cents($r['credit']) > 0) {
+            $out['payable'] = (int)$r['accountid'];
+        }
     }
 
-    return $balance;
+    return $out;
 }
 
-/**
- * Refuse a save that would leave the Paid From account with a negative balance (call after the change, inside the transaction).
- *
- * @param PDO $pdo       Connection.
- * @param int $accountId Account id.
- *
- * @return void
- *
- * @throws DtFail When the balance would be negative.
- */
-function dt_assert_balance_ok(PDO $pdo, int $accountId): void
-{
-    if ($accountId <= 0) {
-        return;
-    }
-    $balance = dt_account_balance($pdo, $accountId);
-    if ($balance >= 0) {
-        return;
-    }
-    $a     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
-    $label = is_array($a) ? (string)$a['code'] . ' ' . (string)$a['accountname'] : '#' . $accountId;
-    throw new DtFail('Cannot save: the balance of ' . $label . ' would be ' . dt_money_minor($balance) . '. There is not enough money in the account.', false, 'paidfromaccountid');
-}
-
-/**
- * Remove the journal entry (and its lines) of an expense. A missing journal table is logged and skipped.
- *
- * @param PDO $pdo       Connection.
- * @param int $expenseId Expense id.
- *
- * @return void
- *
- * @throws PDOException On a database error other than a missing table or column.
- */
-function dt_journal_delete(PDO $pdo, int $expenseId): void
+/** Remove the journal entry (and its lines) of a bill or a payment. */
+function dt_journal_delete(PDO $pdo, string $source, int $id): void
 {
     try {
         dt_q(
             $pdo,
             'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
               WHERE e.sourcetype = :t AND e.sourceid = :s',
-            ['t' => DT_JOURNAL_SOURCE, 's' => $expenseId]
+            ['t' => $source, 's' => $id]
         );
-        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => DT_JOURNAL_SOURCE, 's' => $expenseId]);
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', ['t' => $source, 's' => $id]);
     } catch (PDOException $e) {
         if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
             dt_log_error('[expenses journal delete] skipped: ' . dt_describe_throwable($e));
@@ -808,33 +624,22 @@ function dt_journal_delete(PDO $pdo, int $expenseId): void
 }
 
 /**
- * Post the balanced double entry of an expense (inside the expense transaction):
- * Debit the expense account (skipbalance = 0), Credit the Paid From account (skipbalance = 1, the expenses table already counts the cash).
- *
- * @param PDO    $pdo         Connection.
- * @param int    $expenseId   Expense id.
- * @param string $date        Entry date (Y-m-d).
- * @param string $description Text.
- * @param int    $debit       Expense account id.
- * @param int    $credit      Paid From account id.
- * @param int    $minor       Amount in minor units.
- *
- * @return void
+ * Post the balanced double entry of a bill or a payment (same transaction). Both lines get skipbalance = 0.
  *
  * @throws DtFail When the journal tables are missing.
  */
-function dt_journal_post(PDO $pdo, int $expenseId, string $date, string $description, int $debit, int $credit, int $minor): void
+function dt_journal_post(PDO $pdo, string $source, int $id, string $date, string $description, int $debit, int $credit, int $cents): void
 {
     try {
         dt_q(
             $pdo,
             'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
-            ['d' => $date, 't' => DT_JOURNAL_SOURCE, 's' => $expenseId, 'x' => mb_substr($description, 0, 255), 'a' => dt_minor_to_decimal($minor)]
+            ['d' => $date, 't' => $source, 's' => $id, 'x' => mb_substr($description, 0, 255), 'a' => dt_cents_text($cents)]
         );
         $entryId = (int)$pdo->lastInsertId();
-        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
-        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => dt_minor_to_decimal($minor), 'cr' => '0.00', 'sk' => 0]);
-        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => dt_minor_to_decimal($minor), 'sk' => 1]);
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)');
+        $ins->execute(['j' => $entryId, 'a' => $debit, 'dr' => dt_cents_text($cents), 'cr' => '0.00']);
+        $ins->execute(['j' => $entryId, 'a' => $credit, 'dr' => '0.00', 'cr' => dt_cents_text($cents)]);
     } catch (PDOException $e) {
         if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
             dt_log_error('[expenses journal] ' . dt_describe_throwable($e));
@@ -844,21 +649,87 @@ function dt_journal_post(PDO $pdo, int $expenseId, string $date, string $descrip
     }
 }
 
-/**
- * Write an expense activity row (call before commit) with the signed-in user (NULL when the session has none).
- *
- * @param PDO    $pdo     Connection.
- * @param string $action  Add | Update | Delete.
- * @param string $verb    added | updated | deleted.
- * @param int    $minor   Amount in minor units.
- * @param string $payee   Payee.
- * @param string $purpose Expense account name.
- *
- * @return void
- */
-function dt_log_expense(PDO $pdo, string $action, string $verb, int $minor, string $payee, string $purpose): void
+/** Load and lock (FOR UPDATE) a bill row. First lock of every action. */
+function dt_lock_bill(PDO $pdo, int $id): ?array
 {
-    $text = 'Expense ' . $verb . ': ' . dt_money_minor($minor) . ' to ' . $payee . ' (' . $purpose . ')';
+    $row = dt_q(
+        $pdo,
+        'SELECT expensebillid, memo, billdate FROM expensebills WHERE expensebillid = :id FOR UPDATE',
+        ['id' => $id]
+    )->fetch();
+
+    return is_array($row) ? $row : null;
+}
+
+/** Lock (FOR UPDATE) the lines of a bill, ordered by line id. */
+function dt_lock_lines(PDO $pdo, int $billId): array
+{
+    return dt_q(
+        $pdo,
+        'SELECT expensebillitemid, payee, description, amount, amountpaid, status
+           FROM expensebillitems WHERE expensebillid = :b ORDER BY expensebillitemid FOR UPDATE',
+        ['b' => $billId]
+    )->fetchAll();
+}
+
+/**
+ * Assert that no line of a bill has a payment.
+ *
+ * @throws DtFail When the bill has any payment.
+ */
+function dt_assert_unpaid(PDO $pdo, int $billId, array $lines, string $message): void
+{
+    foreach ($lines as $l) {
+        if (dt_cents($l['amountpaid']) !== 0 || (string)$l['status'] !== 'UNPAID') {
+            throw new DtFail($message);
+        }
+    }
+    $count = (int)dt_q(
+        $pdo,
+        'SELECT COUNT(*) FROM expensepayments p JOIN expensebillitems i ON i.expensebillitemid = p.expensebillitemid WHERE i.expensebillid = :b',
+        ['b' => $billId]
+    )->fetchColumn();
+    if ($count > 0) {
+        throw new DtFail($message);
+    }
+}
+
+/**
+ * Assert that the stored amountpaid of a line equals the sum of its payments (cents).
+ *
+ * @throws DtFail When they differ.
+ */
+function dt_assert_reconciled(PDO $pdo, int $lineId, int $storedCents): void
+{
+    $sum = dt_cents(dt_q(
+        $pdo,
+        'SELECT COALESCE(SUM(amount), 0) FROM expensepayments WHERE expensebillitemid = :i',
+        ['i' => $lineId]
+    )->fetchColumn());
+    if ($sum !== $storedCents) {
+        throw new DtFail('This bill has payments recorded outside this page and cannot be changed here.');
+    }
+}
+
+/** Recompute amountpaid and status of a line from the sum of its payments. */
+function dt_recompute_line(PDO $pdo, int $lineId, int $amountCents): void
+{
+    $paid = dt_cents(dt_q(
+        $pdo,
+        'SELECT COALESCE(SUM(amount), 0) FROM expensepayments WHERE expensebillitemid = :i',
+        ['i' => $lineId]
+    )->fetchColumn());
+
+    dt_q(
+        $pdo,
+        'UPDATE expensebillitems SET amountpaid = :p, status = :s WHERE expensebillitemid = :id',
+        ['p' => dt_cents_text($paid), 's' => $paid >= $amountCents ? 'PAID' : 'UNPAID', 'id' => $lineId]
+    );
+}
+
+/** Write an activity row (call before commit). */
+function dt_log_expense(PDO $pdo, string $action, string $text): void
+{
     dt_q(
         $pdo,
         'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
@@ -866,20 +737,89 @@ function dt_log_expense(PDO $pdo, string $action, string $verb, int $minor, stri
     );
 }
 
-/* ================================================================
- * 4. AJAX ACTIONS (one small function per action)
- * ============================================================== */
+/**
+ * Balance of one cash / bank account in signed cents: the amount sources of DT_BALANCE_SOURCES
+ * plus (debit - credit) of its journal lines with skipbalance = 0.
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_account_balance_cents(PDO $pdo, int $accountId): int
+{
+    $balance = 0;
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $raw = dt_q($pdo, "SELECT COALESCE(SUM(amount), 0) FROM `{$table}` WHERE `{$column}` = :id", ['id' => $accountId])->fetchColumn();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[expenses balance] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $balance += $sign * dt_cents($raw);
+    }
+
+    try {
+        $net = dt_q(
+            $pdo,
+            'SELECT COALESCE(SUM(debit), 0) - COALESCE(SUM(credit), 0) FROM journallines WHERE accountid = :id AND skipbalance = 0',
+            ['id' => $accountId]
+        )->fetchColumn();
+        $balance += dt_cents($net);
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[expenses balance] skipped journallines: ' . dt_describe_throwable($e));
+    }
+
+    return $balance;
+}
 
 /**
- * List expenses (DataTables server-side).
+ * Read and validate the posted payment header (pay).
  *
- * @param PDO $pdo Connection.
+ * @return array{bill:int,account:int,payable:int,memo:string,date:string}
  *
- * @return array<string,mixed> Payload.
+ * @throws DtFail On invalid input.
  */
-function dt_act_list(PDO $pdo): array
+function dt_read_pay_input(): array
 {
-    $draw   = (int)($_POST['draw'] ?? 0);
+    $bill    = max(0, (int)($_POST['expensebillid'] ?? 0));
+    $account = max(0, (int)($_POST['accountid'] ?? 0));
+    $payable = max(0, (int)($_POST['payableaccountid'] ?? 0));
+    $memo    = trim((string)($_POST['memo'] ?? ''));
+    $date    = trim((string)($_POST['paymentdate'] ?? ''));
+
+    if ($bill <= 0) {
+        throw new DtFail('Bill not found.');
+    }
+    if ($account <= 0) {
+        throw new DtFail('Select a valid active account.', false, 'accountid');
+    }
+    if ($memo === '') {
+        throw new DtFail('Memo is required.', false, 'memo');
+    }
+    if (mb_strlen($memo) > DT_MAX_MEMO) {
+        throw new DtFail('The memo is too long (maximum ' . DT_MAX_MEMO . ' characters).', false, 'memo');
+    }
+    if (!dt_valid_date($date)) {
+        throw new DtFail('A valid payment date is required.', false, 'paymentdate');
+    }
+    if ($date > date('Y-m-d')) {
+        throw new DtFail('Payment date cannot be in the future.', false, 'paymentdate');
+    }
+
+    return ['bill' => $bill, 'account' => $account, 'payable' => $payable, 'memo' => $memo, 'date' => $date];
+}
+
+/* ================================================================
+ * 4. AJAX ACTIONS
+ * ============================================================== */
+
+/** Read the DataTables paging, search and order input (never trusted). */
+function dt_read_table_input(): array
+{
     $start  = max(0, (int)($_POST['start'] ?? 0));
     $length = (int)($_POST['length'] ?? 10);
     if ($length !== -1) {
@@ -889,201 +829,514 @@ function dt_act_list(PDO $pdo): array
     if (isset($_POST['search']) && is_array($_POST['search'])) {
         $search = trim((string)($_POST['search']['value'] ?? ''));
     }
+    $col = -1;
+    $dir = 'DESC';
+    if (isset($_POST['order']) && is_array($_POST['order']) && isset($_POST['order'][0]) && is_array($_POST['order'][0])) {
+        $col = (int)($_POST['order'][0]['column'] ?? -1);
+        $dir = ((string)($_POST['order'][0]['dir'] ?? '') === 'asc') ? 'ASC' : 'DESC';
+    }
+
+    return [
+        'draw'   => (int)($_POST['draw'] ?? 0),
+        'search' => $search,
+        'col'    => $col,
+        'dir'    => $dir,
+        'limit'  => $length > 0 ? ' LIMIT ' . $length . ' OFFSET ' . $start : '',
+    ];
+}
+
+/** List the bills (DataTables server-side), one row per bill. */
+function dt_act_list(PDO $pdo): array
+{
+    $in = dt_read_table_input();
+
+    $amtE    = 'COALESCE(t.totalamount, 0)';
+    $paidE   = 'COALESCE(t.totalpaid, 0)';
+    $balE    = 'COALESCE(t.totalbalance, 0)';
+    $statusE = "CASE WHEN {$paidE} = 0 THEN 'UNPAID' WHEN COALESCE(t.unpaidcount, 0) = 0 THEN 'PAID' ELSE 'PARTIALLY PAID' END";
 
     $orderMap = [
-        1 => 'e.expenseid', 2 => 'e.payee', 3 => 'ea.accountname', 4 => 'pa.accountname',
-        5 => 'e.description', 6 => 'e.amount', 7 => 'e.expensedate',
+        1 => 'b.expensebillid', 2 => 'b.memo', 3 => 'b.billdate',
+        4 => $amtE, 5 => $paidE, 6 => $balE, 7 => $statusE,
     ];
-    $colIdx = 1;
-    $dir    = 'DESC';
-    if (isset($_POST['order'][0]) && is_array($_POST['order'][0])) {
-        $colIdx = (int)($_POST['order'][0]['column'] ?? 1);
-        $dir    = ((string)($_POST['order'][0]['dir'] ?? '') === 'asc') ? 'ASC' : 'DESC';
-    }
-    $orderCol = $orderMap[$colIdx] ?? 'e.expenseid';
+    $orderSql = isset($orderMap[$in['col']]) ? $orderMap[$in['col']] . ' ' . $in['dir'] . ', b.expensebillid DESC' : 'b.expensebillid DESC';
 
-    $from = 'FROM expenses e
-             JOIN accounts ea ON ea.accountid = e.expenseaccountid
-             LEFT JOIN accounts pa ON pa.accountid = e.paidfromaccountid';
+    $from = 'FROM expensebills b
+             LEFT JOIN (SELECT expensebillid,
+                               SUM(amount) AS totalamount,
+                               SUM(amountpaid) AS totalpaid,
+                               SUM(CASE WHEN status = \'PAID\' THEN 0 ELSE GREATEST(amount - amountpaid, 0) END) AS totalbalance,
+                               COUNT(*) AS linecount,
+                               SUM(CASE WHEN status <> \'PAID\' THEN 1 ELSE 0 END) AS unpaidcount
+                          FROM expensebillitems GROUP BY expensebillid) t ON t.expensebillid = b.expensebillid';
 
-    $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM expenses')->fetchColumn();
+    $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM expensebills')->fetchColumn();
 
     $where  = '';
     $params = [];
-    if ($search !== '') {
-        $like    = '%' . addcslashes($search, '\\%_') . '%';
-        $likeNum = '%' . addcslashes(str_replace(',', '', $search), '\\%_') . '%';
-        $where   = 'WHERE (CAST(e.expenseid AS CHAR) LIKE :s1
-                      OR e.payee LIKE :s2
-                      OR CONCAT(COALESCE(ea.code, \'\'), \' \', COALESCE(ea.accountname, \'\')) LIKE :s3
-                      OR CONCAT(COALESCE(pa.code, \'\'), \' \', COALESCE(pa.accountname, \'\')) LIKE :s4
-                      OR e.description LIKE :s5
-                      OR CAST(ROUND(e.amount, 2) AS CHAR) LIKE :s6
-                      OR CAST(e.expensedate AS CHAR) LIKE :s7)';
-        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $like, 's5' => $like, 's6' => $likeNum, 's7' => $like];
+    if ($in['search'] !== '') {
+        $like    = '%' . addcslashes($in['search'], '\\%_') . '%';
+        $likeNum = '%' . addcslashes(str_replace(',', '', $in['search']), '\\%_') . '%';
+        $where   = "WHERE (CAST(b.expensebillid AS CHAR) LIKE :s1
+                      OR b.memo LIKE :s2
+                      OR CAST(b.billdate AS CHAR) LIKE :s3
+                      OR CAST(ROUND({$amtE}, 2) AS CHAR) LIKE :s4
+                      OR CAST(ROUND({$paidE}, 2) AS CHAR) LIKE :s5
+                      OR CAST(ROUND({$balE}, 2) AS CHAR) LIKE :s6
+                      OR ({$statusE}) LIKE :s7
+                      OR EXISTS (SELECT 1 FROM expensebillitems si
+                                  WHERE si.expensebillid = b.expensebillid AND (si.payee LIKE :s8 OR si.description LIKE :s9)))";
+        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $likeNum, 's5' => $likeNum, 's6' => $likeNum, 's7' => $like, 's8' => $like, 's9' => $like];
     }
 
     $recordsFiltered = (int)dt_q($pdo, "SELECT COUNT(*) {$from} {$where}", $params)->fetchColumn();
 
-    $limit = $length > 0 ? ' LIMIT ' . $length . ' OFFSET ' . $start : '';
-    $rows  = dt_q(
+    $rows = dt_q(
         $pdo,
-        "SELECT e.expenseid, e.payee, e.expenseaccountid, ea.code AS expensecode, ea.accountname AS expensename,
-                e.paidfromaccountid, pa.code AS paidcode, pa.accountname AS paidname,
-                e.description, e.amount, e.expensedate
+        "SELECT b.expensebillid, b.memo, b.billdate,
+                {$amtE} AS totalamount, {$paidE} AS totalpaid, {$balE} AS totalbalance, {$statusE} AS billstatus,
+                COALESCE(t.linecount, 0) AS linecount,
+                (SELECT COUNT(*) FROM expensepayments pp JOIN expensebillitems ii ON ii.expensebillitemid = pp.expensebillitemid
+                  WHERE ii.expensebillid = b.expensebillid) AS paymentcount
            {$from} {$where}
-       ORDER BY {$orderCol} {$dir}, e.expenseid DESC" . $limit,
+       ORDER BY {$orderSql}" . $in['limit'],
         $params
     )->fetchAll();
 
     $data = [];
     foreach ($rows as $r) {
-        $data[] = [
-            'expenseid'           => (int)$r['expenseid'],
-            'payee'               => (string)($r['payee'] ?? ''),
-            'expenseaccountid'    => (int)$r['expenseaccountid'],
-            'expenseaccountname'  => trim((string)($r['expensecode'] ?? '') . ' ' . (string)($r['expensename'] ?? '')),
-            'paidfromaccountid'   => $r['paidfromaccountid'] !== null ? (int)$r['paidfromaccountid'] : null,
-            'paidfromaccountname' => trim((string)($r['paidcode'] ?? '') . ' ' . (string)($r['paidname'] ?? '')),
-            'description'         => (string)($r['description'] ?? ''),
-            'amount'              => dt_minor_to_decimal(dt_sum_to_minor((string)$r['amount'])),
-            'expensedate'         => substr((string)$r['expensedate'], 0, 10),
+        $balance = dt_cents($r['totalbalance']);
+        $data[]  = [
+            'expensebillid' => (int)$r['expensebillid'],
+            'memo'          => (string)($r['memo'] ?? ''),
+            'billdate'      => (string)$r['billdate'],
+            'amount'        => dt_cents($r['totalamount']) / 100,
+            'amountpaid'    => dt_cents($r['totalpaid']) / 100,
+            'balance'       => $balance / 100,
+            'status'        => (string)$r['billstatus'],
+            'lines'         => (int)$r['linecount'],
+            'editable'      => (int)$r['paymentcount'] === 0,
+            'payable'       => $balance > 0,
         ];
     }
 
     return [
-        'success' => true, 'draw' => $draw, 'recordsTotal' => $recordsTotal,
+        'success' => true, 'draw' => $in['draw'], 'recordsTotal' => $recordsTotal,
         'recordsFiltered' => $recordsFiltered, 'data' => $data,
     ];
 }
 
 /**
- * Add (id = 0) or edit an expense with its double entry (one transaction).
- * Lock order: the expense being edited first, then the accounts (ascending id).
+ * One bill with its lines and payments (read-only). Also returns the two accounts of its journal entry (0 = none).
  *
- * @param PDO $pdo Connection.
+ * @throws DtFail When the bill does not exist.
+ */
+function dt_act_bill(PDO $pdo): array
+{
+    $id   = max(0, (int)($_POST['expensebillid'] ?? 0));
+    $bill = dt_q($pdo, 'SELECT expensebillid, memo, billdate FROM expensebills WHERE expensebillid = :id', ['id' => $id])->fetch();
+    if (!is_array($bill)) {
+        throw new DtFail('Bill not found.');
+    }
+
+    $lineRows = dt_q(
+        $pdo,
+        'SELECT expensebillitemid, payee, description, amount, amountpaid, status
+           FROM expensebillitems WHERE expensebillid = :b ORDER BY expensebillitemid',
+        ['b' => $id]
+    )->fetchAll();
+
+    $items = [];
+    foreach ($lineRows as $r) {
+        $amount  = dt_cents($r['amount']);
+        $paid    = dt_cents($r['amountpaid']);
+        $status  = (string)$r['status'];
+        $items[] = [
+            'itemid'      => (int)$r['expensebillitemid'],
+            'payee'       => (string)$r['payee'],
+            'description' => (string)$r['description'],
+            'amount'      => $amount / 100,
+            'amountpaid'  => $paid / 100,
+            'balance'     => dt_line_balance($amount, $paid, $status) / 100,
+            'status'      => dt_line_label($status, $paid),
+        ];
+    }
+
+    $payRows = dt_q(
+        $pdo,
+        'SELECT p.expensepaymentid, p.paymentdate, i.payee, p.description, a.code, a.accountname, p.amount
+           FROM expensepayments p
+           JOIN expensebillitems i ON i.expensebillitemid = p.expensebillitemid
+           JOIN accounts a ON a.accountid = p.accountid
+          WHERE i.expensebillid = :b
+       ORDER BY p.paymentdate DESC, p.expensepaymentid DESC',
+        ['b' => $id]
+    )->fetchAll();
+
+    $payments = [];
+    foreach ($payRows as $r) {
+        $payments[] = [
+            'expensepaymentid' => (int)$r['expensepaymentid'],
+            'paymentdate'      => (string)$r['paymentdate'],
+            'payee'            => (string)$r['payee'],
+            'description'      => (string)($r['description'] ?? ''),
+            'account'          => (string)$r['code'] . ' - ' . (string)$r['accountname'],
+            'amount'           => dt_cents($r['amount']) / 100,
+        ];
+    }
+
+    $accounts = dt_bill_accounts($pdo, $id);
+
+    return [
+        'success'          => true,
+        'expensebillid'    => (int)$bill['expensebillid'],
+        'memo'             => (string)$bill['memo'],
+        'billdate'         => (string)$bill['billdate'],
+        'editable'         => $payments === [],
+        'expenseaccountid' => $accounts['expense'],
+        'payableaccountid' => $accounts['payable'],
+        'items'            => $items,
+        'payments'         => $payments,
+    ];
+}
+
+/**
+ * The lines of one bill with their balances, to fill the Pay modal (read-only).
  *
- * @return array<string,mixed> Payload.
+ * @throws DtFail When the bill does not exist.
+ */
+function dt_act_bill_pay(PDO $pdo): array
+{
+    $id   = max(0, (int)($_POST['expensebillid'] ?? 0));
+    $bill = dt_q($pdo, 'SELECT expensebillid, memo, billdate FROM expensebills WHERE expensebillid = :id', ['id' => $id])->fetch();
+    if (!is_array($bill)) {
+        throw new DtFail('Bill not found.');
+    }
+
+    $rows = dt_q(
+        $pdo,
+        'SELECT expensebillitemid, payee, description, amount, amountpaid, status
+           FROM expensebillitems WHERE expensebillid = :b ORDER BY expensebillitemid',
+        ['b' => $id]
+    )->fetchAll();
+
+    $items = [];
+    foreach ($rows as $r) {
+        $amount  = dt_cents($r['amount']);
+        $paid    = dt_cents($r['amountpaid']);
+        $items[] = [
+            'itemid'      => (int)$r['expensebillitemid'],
+            'payee'       => (string)$r['payee'],
+            'description' => (string)$r['description'],
+            'amount'      => $amount / 100,
+            'amountpaid'  => $paid / 100,
+            'balance'     => dt_line_balance($amount, $paid, (string)$r['status']) / 100,
+        ];
+    }
+
+    $accounts = dt_bill_accounts($pdo, $id);
+
+    return [
+        'success' => true, 'expensebillid' => (int)$bill['expensebillid'],
+        'memo' => (string)$bill['memo'], 'billdate' => (string)$bill['billdate'],
+        'payableaccountid' => $accounts['payable'], 'items' => $items,
+    ];
+}
+
+/** Balance of the chosen Paid From account (read-only), to show it in the Pay modal. */
+function dt_act_account_balance(PDO $pdo): array
+{
+    $accountId = max(0, (int)($_POST['accountid'] ?? 0));
+    $cents     = $accountId > 0 ? dt_account_balance_cents($pdo, $accountId) : 0;
+
+    return ['success' => true, 'balance' => $cents / 100];
+}
+
+/**
+ * Add (expensebillid = 0) or edit a bill with its double entry (one transaction). Edit only while no line has a payment.
  *
  * @throws DtFail On invalid input or a broken rule.
  */
 function dt_act_save(PDO $pdo): array
 {
-    $d = dt_read_expense_input();
+    $d     = dt_read_bill_input();
+    $lines = dt_read_lines();
 
-    return dt_transaction(static function (PDO $pdo) use ($d): array {
-        $old        = null;
-        $curExpense = 0;
-        $curPaid    = 0;
-        $oldMinor   = 0;
-        if ($d['id'] > 0) {
-            $old        = dt_lock_expense($pdo, $d['id']);
-            $curExpense = (int)$old['expenseaccountid'];
-            $curPaid    = (int)($old['paidfromaccountid'] ?? 0);
-            $oldMinor   = dt_sum_to_minor((string)$old['amount']);
-        }
-
-        $purpose = dt_check_account($pdo, $d['expaccount'], 'Expense', $curExpense, 'Select a valid expense account.', 'expenseaccountid');
-        dt_check_account($pdo, $d['paidfrom'], 'Assets', $curPaid, 'Select a valid account.', 'paidfromaccountid');
-
-        dt_lock_accounts($pdo, [$curExpense, $curPaid, $d['expaccount'], $d['paidfrom']]);
-
-        $values = [
-            'p'  => $d['payee'],
-            'e'  => $d['expaccount'],
-            'f'  => $d['paidfrom'],
-            'd'  => $d['desc'],
-            'm'  => dt_minor_to_decimal($d['minor']),
-            'dt' => $d['date'],
-        ];
+    return dt_transaction(static function (PDO $pdo) use ($d, $lines): array {
+        $total = dt_lines_cents($lines);
+        $count = count($lines);
 
         if ($d['id'] > 0) {
+            if (dt_lock_bill($pdo, $d['id']) === null) {
+                throw new DtFail('Bill not found.');
+            }
+            $old = dt_lock_lines($pdo, $d['id']);
+            dt_assert_unpaid($pdo, $d['id'], $old, 'A bill with payments cannot be edited.');
+            dt_check_leaf_account($pdo, $d['expense'], 'Expense', 'expenseaccountid', 'Expense');
+            dt_check_leaf_account($pdo, $d['payable'], 'Liability', 'payableaccountid', 'Expenses Payable');
+
             dt_q(
                 $pdo,
-                'UPDATE expenses
-                    SET payee = :p, expenseaccountid = :e, paidfromaccountid = :f,
-                        description = :d, amount = :m, expensedate = :dt
-                  WHERE expenseid = :id',
-                $values + ['id' => $d['id']]
+                'UPDATE expensebills SET memo = :m, billdate = :d WHERE expensebillid = :id',
+                ['m' => $d['memo'], 'd' => $d['date'], 'id' => $d['id']]
             );
-            $expenseId = $d['id'];
-            dt_journal_delete($pdo, $expenseId);
+            dt_q($pdo, 'DELETE FROM expensebillitems WHERE expensebillid = :id', ['id' => $d['id']]);
+            dt_journal_delete($pdo, DT_SRC_BILL, $d['id']);
+            $billId = $d['id'];
         } else {
-            dt_q(
-                $pdo,
-                'INSERT INTO expenses (payee, expenseaccountid, paidfromaccountid, description, amount, expensedate)
-                 VALUES (:p, :e, :f, :d, :m, :dt)',
-                $values
-            );
-            $expenseId = (int)$pdo->lastInsertId();
+            dt_check_leaf_account($pdo, $d['expense'], 'Expense', 'expenseaccountid', 'Expense');
+            dt_check_leaf_account($pdo, $d['payable'], 'Liability', 'payableaccountid', 'Expenses Payable');
+            dt_q($pdo, 'INSERT INTO expensebills (memo, billdate) VALUES (:m, :d)', ['m' => $d['memo'], 'd' => $d['date']]);
+            $billId = (int)$pdo->lastInsertId();
         }
 
-        // Double entry: Debit the expense account, Credit the Paid From account.
+        foreach ($lines as $l) {
+            dt_q(
+                $pdo,
+                'INSERT INTO expensebillitems (expensebillid, payee, description, amount) VALUES (:b, :p, :ds, :a)',
+                ['b' => $billId, 'p' => $l['payee'], 'ds' => $l['desc'], 'a' => dt_cents_text($l['cents'])]
+            );
+        }
+
+        // Double entry. Debit Expense, Credit Expenses Payable (the whole bill).
         dt_journal_post(
             $pdo,
-            $expenseId,
+            DT_SRC_BILL,
+            $billId,
             $d['date'],
-            'Expense #' . $expenseId . ' to ' . $d['payee'] . ' (' . $purpose . ')',
-            $d['expaccount'],
-            $d['paidfrom'],
-            $d['minor']
+            'Expense bill #' . $billId . ' - ' . $d['memo'],
+            $d['expense'],
+            $d['payable'],
+            $total
         );
 
-        // Cash rule: money taken out of the Paid From account must not make it negative.
-        if ($old === null || $curPaid !== $d['paidfrom'] || $d['minor'] > $oldMinor) {
-            dt_assert_balance_ok($pdo, $d['paidfrom']);
-        }
-
+        $suffix = ': ' . dt_cents_money($total) . ' (' . dt_payees_text($count) . ') - ' . $d['memo'];
         if ($d['id'] > 0) {
-            dt_log_expense($pdo, 'Update', 'updated', $d['minor'], $d['payee'], $purpose);
+            dt_log_expense($pdo, 'Update', 'Expense bill updated' . $suffix);
 
-            return ['success' => true, 'message' => 'Expense updated successfully.'];
+            return ['success' => true, 'message' => 'Expense bill updated successfully.'];
         }
-        dt_log_expense($pdo, 'Add', 'added', $d['minor'], $d['payee'], $purpose);
+        dt_log_expense($pdo, 'Add', 'Expense bill added' . $suffix);
 
-        return ['success' => true, 'message' => 'Expense added successfully.'];
+        return ['success' => true, 'message' => 'Expense bill added successfully.'];
     });
 }
 
 /**
- * Delete an expense and its journal entry (one transaction). Always allowed: the money goes back to the account.
+ * Delete a bill unless a line has a payment (one transaction); lines and journal entry go with it.
  *
- * @param PDO $pdo Connection.
- *
- * @return array<string,mixed> Payload.
- *
- * @throws DtFail When not found.
+ * @throws DtFail When not found or the bill has payments.
  */
 function dt_act_delete(PDO $pdo): array
 {
-    $expenseId = max(0, (int)($_POST['expenseid'] ?? 0));
+    $id = max(0, (int)($_POST['expensebillid'] ?? 0));
 
-    return dt_transaction(static function (PDO $pdo) use ($expenseId): array {
-        $e       = dt_lock_expense($pdo, $expenseId);
-        $purpose = dt_account_name($pdo, (int)$e['expenseaccountid']) ?? '';
-        dt_lock_accounts($pdo, [(int)$e['expenseaccountid'], (int)($e['paidfromaccountid'] ?? 0)]);
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $bill = dt_lock_bill($pdo, $id);
+        if ($bill === null) {
+            throw new DtFail('Bill not found.');
+        }
+        $lines = dt_lock_lines($pdo, $id);
+        dt_assert_unpaid($pdo, $id, $lines, 'A bill with payments cannot be deleted.');
 
-        dt_journal_delete($pdo, $expenseId);
-        dt_q($pdo, 'DELETE FROM expenses WHERE expenseid = :id', ['id' => $expenseId]);
-        dt_log_expense($pdo, 'Delete', 'deleted', dt_sum_to_minor((string)$e['amount']), (string)$e['payee'], $purpose);
+        $total = 0;
+        foreach ($lines as $l) {
+            $total += dt_cents($l['amount']);
+        }
 
-        return ['success' => true, 'message' => 'Expense deleted successfully.'];
+        dt_journal_delete($pdo, DT_SRC_BILL, $id);
+        dt_q($pdo, 'DELETE FROM expensebillitems WHERE expensebillid = :id', ['id' => $id]);
+        dt_q($pdo, 'DELETE FROM expensebills WHERE expensebillid = :id', ['id' => $id]);
+        dt_log_expense(
+            $pdo,
+            'Delete',
+            'Expense bill deleted: ' . dt_cents_money($total) . ' (' . dt_payees_text(count($lines)) . ') - ' . (string)$bill['memo']
+        );
+
+        return ['success' => true, 'message' => 'Expense bill deleted successfully.'];
     });
 }
 
 /**
- * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping.
+ * Pay one, several or all lines of a bill, partially or fully (one transaction).
+ * Each payment gets its own entry: Debit Expenses Payable (account of the bill), Credit the cash / bank account.
  *
- * @return never
+ * @throws DtFail On invalid input or a broken rule.
  */
+function dt_act_pay(PDO $pdo): array
+{
+    $d     = dt_read_pay_input();
+    $lines = dt_read_pay_lines();
+
+    return dt_transaction(static function (PDO $pdo) use ($d, $lines): array {
+        $bill = dt_lock_bill($pdo, $d['bill']);
+        if ($bill === null) {
+            throw new DtFail('Bill not found.');
+        }
+        $locked = dt_lock_lines($pdo, $d['bill']);
+        if ($locked === []) {
+            throw new DtFail('Bill not found.');
+        }
+        if ($d['date'] < (string)$bill['billdate']) {
+            throw new DtFail('The payment date cannot be before the bill date.', false, 'paymentdate');
+        }
+
+        $byId = [];
+        foreach ($locked as $l) {
+            $byId[(int)$l['expensebillitemid']] = $l;
+        }
+        foreach ($lines as $l) {
+            if (!isset($byId[$l['itemid']])) {
+                throw new DtFail('Select a valid line.');
+            }
+            dt_assert_reconciled($pdo, $l['itemid'], dt_cents($byId[$l['itemid']]['amountpaid']));
+        }
+
+        foreach ($lines as $l) {
+            $line    = $byId[$l['itemid']];
+            $balance = dt_line_balance(dt_cents($line['amount']), dt_cents($line['amountpaid']), (string)$line['status']);
+            if ($l['cents'] > $balance) {
+                throw new DtFail('Amount for ' . (string)$line['payee'] . ' cannot exceed the balance (' . dt_cents_money($balance) . ').');
+            }
+        }
+
+        // The account row is locked FOR UPDATE: two payments from the same account run one after the other.
+        $account = dt_q(
+            $pdo,
+            "SELECT accountid, code, accountname FROM accounts
+              WHERE accountid = :id AND accounttype = 'Assets' AND status = 'ON' FOR UPDATE",
+            ['id' => $d['account']]
+        )->fetch();
+        if (!is_array($account)) {
+            throw new DtFail('Select a valid active account.', false, 'accountid');
+        }
+
+        // Cash rule: the total of the payment cannot be more than the balance of the account.
+        $payTotal  = dt_lines_cents($lines);
+        $cashCents = dt_account_balance_cents($pdo, $d['account']);
+        if ($payTotal > $cashCents) {
+            throw new DtFail(
+                'The total payment (' . dt_cents_money($payTotal) . ') is more than the balance of '
+                . (string)$account['code'] . ' ' . (string)$account['accountname'] . ' (' . dt_cents_money($cashCents) . ').',
+                false,
+                'accountid'
+            );
+        }
+
+        // Expenses Payable account: the one of the bill entry; a bill without an entry uses the posted one.
+        $payable = dt_bill_accounts($pdo, $d['bill'])['payable'];
+        if ($payable <= 0) {
+            if ($d['payable'] <= 0) {
+                throw new DtFail('Expenses Payable account is required.', false, 'payableaccountid');
+            }
+            dt_check_leaf_account($pdo, $d['payable'], 'Liability', 'payableaccountid', 'Expenses Payable');
+            $payable = $d['payable'];
+        }
+
+        foreach ($lines as $l) {
+            $line = $byId[$l['itemid']];
+            dt_q(
+                $pdo,
+                'INSERT INTO expensepayments (expensebillitemid, accountid, amount, paymentdate, description)
+                 VALUES (:i, :a, :m, :d, :ds)',
+                ['i' => $l['itemid'], 'a' => $d['account'], 'm' => dt_cents_text($l['cents']), 'd' => $d['date'], 'ds' => $d['memo']]
+            );
+            $paymentId = (int)$pdo->lastInsertId();
+
+            // Double entry. Debit Expenses Payable, Credit cash / bank.
+            dt_journal_post(
+                $pdo,
+                DT_SRC_PAYMENT,
+                $paymentId,
+                $d['date'],
+                'Expense payment #' . $paymentId . ' to ' . (string)$line['payee'] . ' - ' . $d['memo'],
+                $payable,
+                $d['account'],
+                $l['cents']
+            );
+        }
+        foreach ($lines as $l) {
+            dt_recompute_line($pdo, $l['itemid'], dt_cents($byId[$l['itemid']]['amount']));
+        }
+
+        dt_log_expense(
+            $pdo,
+            'Payment',
+            'Expense payment added: ' . dt_cents_money($payTotal) . ' (' . dt_payees_text(count($lines)) . ') - ' . $d['memo']
+        );
+
+        return ['success' => true, 'message' => 'Expense payment added successfully.'];
+    });
+}
+
+/**
+ * Delete one payment (always allowed) with its journal entry. Lock order: line first, then payment.
+ *
+ * @throws DtFail When the payment does not exist.
+ */
+function dt_act_pay_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['expensepaymentid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $peek = dt_q(
+            $pdo,
+            'SELECT expensepaymentid, expensebillitemid FROM expensepayments WHERE expensepaymentid = :id',
+            ['id' => $id]
+        )->fetch();
+        if (!is_array($peek)) {
+            throw new DtFail('Payment not found.');
+        }
+        $lineId = (int)$peek['expensebillitemid'];
+
+        $line = dt_q(
+            $pdo,
+            'SELECT expensebillitemid, payee, amount, amountpaid, status FROM expensebillitems WHERE expensebillitemid = :i FOR UPDATE',
+            ['i' => $lineId]
+        )->fetch();
+        if (!is_array($line)) {
+            throw new DtFail('Payment not found.');
+        }
+
+        $pay = dt_q(
+            $pdo,
+            'SELECT expensepaymentid, amount FROM expensepayments WHERE expensepaymentid = :id AND expensebillitemid = :i FOR UPDATE',
+            ['id' => $id, 'i' => $lineId]
+        )->fetch();
+        if (!is_array($pay)) {
+            throw new DtFail('Payment not found.');
+        }
+
+        dt_assert_reconciled($pdo, $lineId, dt_cents($line['amountpaid']));
+
+        dt_journal_delete($pdo, DT_SRC_PAYMENT, $id);
+        dt_q($pdo, 'DELETE FROM expensepayments WHERE expensepaymentid = :id', ['id' => $id]);
+        dt_recompute_line($pdo, $lineId, dt_cents($line['amount']));
+
+        dt_log_expense(
+            $pdo,
+            'Delete',
+            'Expense payment deleted: #' . $id . ', ' . dt_cents_money(dt_cents($pay['amount'])) . ' - ' . (string)$line['payee']
+        );
+
+        return ['success' => true, 'message' => 'Expense payment deleted successfully.'];
+    });
+}
+
+/** Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping. */
 function dt_handle_post(): never
 {
     if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
         dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
     }
 
-    $handlers = ['list' => 'dt_act_list', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete'];
-    $action   = (string)($_POST['action'] ?? '');
+    $handlers = [
+        'list' => 'dt_act_list', 'bill' => 'dt_act_bill', 'bill_pay' => 'dt_act_bill_pay',
+        'account_balance' => 'dt_act_account_balance',
+        'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
+        'pay' => 'dt_act_pay', 'pay_delete' => 'dt_act_pay_delete',
+    ];
+    $action = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
         dt_json(dt_fail('Unknown action.'), 400);
     }
@@ -1101,8 +1354,16 @@ function dt_handle_post(): never
         dt_json($out);
     } catch (PDOException $e) {
         dt_log_error('[expenses ' . $action . '] ' . dt_describe_throwable($e));
-        if ($action === 'save' && $e->getCode() === '23000') {
-            dt_json(dt_fail('The selected account no longer exists.'));
+        if ($e->getCode() === '23000') {
+            if ($action === 'pay') {
+                dt_json(dt_fail('The bill or account no longer exists.'));
+            }
+            if ($action === 'save') {
+                dt_json(dt_fail('The selected account no longer exists.'));
+            }
+        }
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_json(dt_fail('The expense tables are missing. Run expenses_tables.sql in phpMyAdmin first.'), 500);
         }
         dt_json(dt_fail('Server error. Please try again.'), 500);
     } catch (Throwable $e) {
@@ -1112,60 +1373,73 @@ function dt_handle_post(): never
 }
 
 /* ================================================================
- * 5. PAGE DATA (expense accounts, paid-from accounts, payees)
+ * 5. PAGE DATA
  * ============================================================== */
 
 /**
- * Posting (leaf) sub-accounts of a type: active ones plus inactive or group ones still used by an expense, sorted naturally by code.
+ * Active posting (leaf) accounts of one type, sorted naturally by code, and the preselected one
+ * (the first whose name contains one of $hints; 0 = none).
  *
- * @param PDO    $pdo  Connection.
- * @param string $type Expense (used as expenses.expenseaccountid) | Assets (used as expenses.paidfromaccountid).
+ * @param list<string> $hints Lower-case name parts.
  *
- * @return array<int,array<string,mixed>> Rows (accountid, code, accountname, status).
+ * @return array{accounts:list<array{id:int,text:string}>,default:int}
  */
-function dt_load_accounts(PDO $pdo, string $type): array
+function dt_load_ledger_accounts(PDO $pdo, string $type, array $hints): array
 {
-    $used = $type === 'Expense'
-        ? 'SELECT expenseaccountid FROM expenses'
-        : 'SELECT paidfromaccountid FROM expenses WHERE paidfromaccountid IS NOT NULL';
-
     $rows = dt_q(
         $pdo,
-        "SELECT a.accountid, a.code, a.accountname, a.status FROM accounts a
-          WHERE a.accounttype = :t AND a.parentaccountid IS NOT NULL
-            AND ((a.status = 'ON' AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid))
-                 OR a.accountid IN ({$used}))",
+        "SELECT a.accountid, a.code, a.accountname FROM accounts a
+          WHERE a.status = 'ON' AND a.accounttype = :t
+            AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)",
         ['t' => $type]
     )->fetchAll();
     usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
 
-    return $rows;
+    $accounts = [];
+    $default  = 0;
+    foreach ($rows as $r) {
+        $accounts[] = ['id' => (int)$r['accountid'], 'text' => (string)$r['code'] . ' ' . (string)$r['accountname']];
+        if ($default === 0) {
+            $name = strtolower((string)$r['accountname']);
+            foreach ($hints as $hint) {
+                if (str_contains($name, $hint)) {
+                    $default = (int)$r['accountid'];
+                    break;
+                }
+            }
+        }
+    }
+
+    return ['accounts' => $accounts, 'default' => $default];
 }
 
 /**
- * Existing payees for the suggestion list.
+ * Existing payees for the suggestion list (bill lines and old expenses; a missing table is skipped).
  *
- * @param PDO $pdo Connection.
- *
- * @return array<int,string> Payee names.
+ * @return list<string>
  */
 function dt_load_payees(PDO $pdo): array
 {
-    return array_map(
-        'strval',
-        dt_q($pdo, 'SELECT DISTINCT payee FROM expenses ORDER BY payee LIMIT 200')->fetchAll(PDO::FETCH_COLUMN)
-    );
+    $all = [];
+    foreach (['SELECT DISTINCT payee FROM expensebillitems ORDER BY payee LIMIT 200', 'SELECT DISTINCT payee FROM expenses ORDER BY payee LIMIT 200'] as $sql) {
+        try {
+            foreach (dt_q($pdo, $sql)->fetchAll(PDO::FETCH_COLUMN) as $p) {
+                $all[(string)$p] = true;
+            }
+        } catch (PDOException $e) {
+            dt_log_error('[expenses payees] skipped: ' . dt_describe_throwable($e));
+        }
+    }
+    $names = array_keys($all);
+    sort($names, SORT_NATURAL | SORT_FLAG_CASE);
+
+    return array_map('strval', array_slice($names, 0, 200));
 }
 
 /* ================================================================
- * 6. HTML SHELL (same look as receipts.php and payments.php): CSS, head, topbar, sidebar, footer
+ * 6. HTML SHELL (same look as payrolls.php)
  * ============================================================== */
 
-/**
- * Application stylesheet (dashboard tokens and components, loaded after the CDN styles so the brand wins).
- *
- * @return string CSS rules.
- */
 function dt_app_css(): string
 {
     return <<<'CSS'
@@ -1174,14 +1448,14 @@ function dt_app_css(): string
     --brand-primary: #9d1d22;
     --brand-primary-dark: #7a1519;
     --brand-accent: #16a04a;
-    --brand-accent-dark: #0f7a37;   /* text on white: AA contrast */
+    --brand-accent-dark: #0f7a37;
     --text: #4a4f57;
     --heading: #2a1213;
     --muted: #6b727b;
     --line: #e9ecef;
     --surface: #f6f4f4;
     --warning: #9a5b00;
-    --info: #1f5f99;
+    --info: #545b64;
     --danger: #9d1d22;
     --topbar-h: 70px;
 }
@@ -1204,6 +1478,8 @@ button, select, input, textarea { font-family: inherit; }
 [hidden] { display: none !important; }
 .ico { width: 18px; height: 18px; flex: none; display: inline-block; vertical-align: middle; }
 :focus-visible { outline: 3px solid var(--brand-accent); outline-offset: 2px; }
+input[type="checkbox"] { accent-color: var(--brand-primary); width: 16px; height: 16px; cursor: pointer; vertical-align: middle; }
+input[type="checkbox"]:disabled { cursor: default; }
 .skip-link {
     position: fixed; top: 8px; left: 8px; z-index: 2000; padding: 10px 16px;
     background: var(--brand-accent-dark); color: #ffffff; font-weight: 500; transform: translateY(-200%);
@@ -1317,6 +1593,7 @@ body.enlarged .brand-text { display: none; }
 /* ===== Buttons ===== */
 .btn { border-radius: 0; font-size: 14px; font-weight: 500; }
 .btn-sm { font-size: 13px; }
+.btn:focus, .btn.focus { box-shadow: none; }
 .btn-primary { background: var(--brand-primary); border-color: var(--brand-primary); color: #ffffff; }
 .btn-primary:hover, .btn-primary:focus { background: var(--brand-primary-dark); border-color: var(--brand-primary-dark); color: #ffffff; box-shadow: none; }
 .btn-primary:disabled { background: var(--brand-primary); border-color: var(--brand-primary); color: #ffffff; opacity: .6; }
@@ -1337,33 +1614,24 @@ body.enlarged .brand-text { display: none; }
     height: 38px; padding: 6px 10px; font-size: 15px; color: var(--text); background: #ffffff;
     border: 1px solid var(--line); border-radius: 0;
 }
-textarea.form-control { height: auto; }
 .form-control:focus { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); outline: 0; color: var(--text); }
+.form-control:disabled, .form-control[readonly] { background: var(--surface); }
 .form-control.is-invalid { border-color: var(--danger); background-image: none; padding-right: 10px; }
 .form-control.is-invalid:focus { box-shadow: 0 0 0 2px rgba(157, 29, 34, 0.3); }
 .invalid-feedback { color: var(--danger); font-size: 13px; font-weight: 500; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
-.helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); }
-.journal-hint { border-left: 3px solid var(--brand-accent); background: var(--surface); padding: 8px 12px; font-size: 13px; color: var(--text); }
-.journal-hint strong { color: var(--brand-primary); }
+.help-line { margin-top: 4px; font-size: 13px; color: var(--muted); min-height: 19px; }
+.amt-input { width: 150px; margin-left: auto; text-align: right; height: 34px; }
+.line-input { height: 34px; }
 
-/* ===== Select2 ===== */
-.select2-container { width: 100% !important; }
-.select2-container--bootstrap4 .select2-selection { border-radius: 0; border: 1px solid var(--line); min-height: 38px; background: #ffffff; }
-.select2-container--bootstrap4 .select2-selection--single { height: 38px !important; }
-.select2-container--bootstrap4 .select2-selection--single .select2-selection__rendered { line-height: 36px; color: var(--text); font-size: 15px; }
-.select2-container--bootstrap4 .select2-selection--single .select2-selection__arrow { height: 36px; }
-.select2-container--bootstrap4.select2-container--focus .select2-selection,
-.select2-container--bootstrap4.select2-container--open .select2-selection { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); }
-.select2-container--bootstrap4 .select2-dropdown { border-radius: 0; border-color: var(--brand-accent); font-size: 14px; }
-.select2-container--bootstrap4 .select2-results__option--highlighted[aria-selected] { background: var(--brand-primary); color: #ffffff; }
-.select2-container--bootstrap4 .select2-results__option[aria-selected=true] { background: var(--surface); color: var(--heading); }
-.select2-container--bootstrap4 .select2-search--dropdown .select2-search__field { border-radius: 0; border-color: var(--line); }
-.select2-container--bootstrap4 .select2-search--dropdown .select2-search__field:focus { border-color: var(--brand-accent); outline: 0; box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); }
-select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-color: var(--danger); }
-.modal .select2-container { z-index: 2000; }
+/* ===== Badges ===== */
+.badge { display: inline-block; padding: 2px 8px; font-size: 12px; font-weight: 600; line-height: 1.5; color: #ffffff; background: var(--muted); border-radius: 0; }
+.badge-st { color: #ffffff; }
+.badge-st-paid { background: #3aaa55; }
+.badge-st-partial { background: #ffa426; }
+.badge-st-unpaid { background: #CC0000; }
 
 /* ===== Modals ===== */
 .modal-content { border: 0; border-radius: 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25); }
@@ -1372,11 +1640,38 @@ select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-c
 .modal-header .close { color: #ffffff; opacity: .9; text-shadow: none; }
 .modal-header .close:hover { opacity: 1; color: #ffffff; }
 .modal-footer { border-top: 1px solid var(--line); padding: 10px 20px; }
+.modal-footer .total-box { margin-right: auto; font-weight: 600; color: var(--heading); }
+
+/* ===== Line tables inside modals ===== */
+.lines-wrap { max-height: 340px; overflow: auto; border: 1px solid var(--line); }
+.lines-wrap table { margin: 0; font-size: 14px; }
+.lines-wrap thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); color: var(--heading); border-top: 0; border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
+.lines-wrap td { vertical-align: middle; }
+table.info-lines, table.pay-lines { font-size: 14px; }
+table.info-lines thead th, table.pay-lines thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
+table.info-lines tfoot td { font-weight: 600; border-top: 2px solid var(--line); }
+.info-grid { display: flex; flex-wrap: wrap; gap: 8px 32px; margin-bottom: 14px; }
+.info-grid .lbl { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; }
+.info-grid .val { font-size: 15px; font-weight: 500; color: var(--heading); }
+.px40 { width: 40px; } .px60 { width: 60px; } .px120 { width: 120px; } .px130 { width: 130px; } .px160 { width: 160px; }
+
+/* ===== Tabs ===== */
+.nav-tabs { border-bottom: 1px solid var(--line); margin-bottom: 14px; }
+.nav-tabs .nav-link {
+    padding: 6px 16px; font-size: 14px; font-weight: 600; border-radius: 0; border: 1px solid transparent;
+    background: var(--surface); color: var(--brand-primary); margin-right: 2px;
+}
+.nav-tabs .nav-link:hover { color: var(--brand-accent-dark); border-color: transparent; }
+.nav-tabs .nav-link.active { background: var(--brand-primary); color: #ffffff; border-color: var(--brand-primary); }
+.nav-tabs .badge { background: var(--line); color: var(--heading); margin-left: 4px; }
+.nav-tabs .nav-link.active .badge { background: #ffffff; color: var(--brand-primary); }
 
 /* ===== DataTable ===== */
 #expensesTable { width: 100% !important; font-size: 14px; }
 #expensesTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
 #expensesTable td { vertical-align: middle; }
+#expensesTable a.bill-link { color: var(--brand-primary); font-weight: 600; }
+#expensesTable a.bill-link:hover { color: var(--brand-accent-dark); text-decoration: underline; }
 .table-bordered, .table-bordered td, .table-bordered th { border-color: var(--line); }
 .table-hover tbody tr:hover { background: rgba(22, 160, 74, 0.06); }
 .dataTables_wrapper { font-size: 14px; }
@@ -1391,10 +1686,27 @@ select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-c
 .dt-top .dt-buttons.btn-group { flex-wrap: nowrap !important; }
 .dt-buttons .btn { font-size: 13px; padding: 3px 10px; white-space: nowrap; }
 .page-item .page-link { color: var(--brand-primary); border-radius: 0; border-color: var(--line); font-size: 14px; }
+.page-item .page-link:focus { box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); }
 .page-item.active .page-link { background: var(--brand-primary); border-color: var(--brand-primary); color: #ffffff; }
 .page-item.disabled .page-link { color: var(--muted); }
 .page-link:hover { color: var(--brand-accent-dark); background: var(--surface); }
 table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { opacity: .3; }
+
+/* ===== Select2 ===== */
+.select2-container { width: 100% !important; }
+.select2-container--bootstrap4 .select2-selection { border-radius: 0; border: 1px solid var(--line); min-height: 38px; background: #ffffff; }
+.select2-container--bootstrap4 .select2-selection--single { height: 38px !important; }
+.select2-container--bootstrap4 .select2-selection--single .select2-selection__rendered { line-height: 36px; color: var(--text); font-size: 15px; }
+.select2-container--bootstrap4 .select2-selection--single .select2-selection__arrow { height: 36px; }
+.select2-container--bootstrap4.select2-container--focus .select2-selection,
+.select2-container--bootstrap4.select2-container--open .select2-selection { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); }
+.select2-container--bootstrap4 .select2-dropdown { border-radius: 0; border-color: var(--brand-accent); font-size: 14px; }
+.select2-container--bootstrap4 .select2-results__option--highlighted[aria-selected] { background: var(--brand-primary); color: #ffffff; }
+.select2-container--bootstrap4 .select2-results__option[aria-selected=true] { background: var(--surface); color: var(--heading); }
+.select2-container--bootstrap4 .select2-search--dropdown .select2-search__field { border-radius: 0; border-color: var(--line); }
+.select2-container--bootstrap4 .select2-search--dropdown .select2-search__field:focus { border-color: var(--brand-accent); outline: 0; }
+select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-color: var(--danger); }
+.modal .select2-container { z-index: 2000; }
 
 /* ===== Toastr ===== */
 #toast-container > div { border-radius: 0; opacity: .97; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); font-family: inherit; font-size: 14px; }
@@ -1405,9 +1717,6 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .toast-info { background-color: var(--info); }
 .toast-progress { background-color: rgba(255, 255, 255, 0.55); opacity: 1; }
 .toast-close-button { color: #ffffff; text-shadow: none; }
-
-/* ===== Widths ===== */
-.px60 { width: 60px; } .px120 { width: 120px; }
 
 /* ===== Footer and scroll-to-top ===== */
 .footer { border-top: 1px solid rgba(112, 112, 112, 0.2); text-align: center; padding: 19px 30px 20px; color: var(--muted); }
@@ -1442,13 +1751,7 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 CSS;
 }
 
-/**
- * Print the open part of the page: head, CSS, topbar, sidebar, content start.
- *
- * @param array<string,mixed> $p Page context.
- *
- * @return void
- */
+/** Print the open part of the page: head, CSS, topbar, sidebar, content start. */
 function dt_render_open(array $p): void
 {
     $n = dt_n();
@@ -1462,7 +1765,6 @@ function dt_render_open(array $p): void
   <title><?= dt_e($p['docTitle']) ?> | Bushra Farming and Livestock</title>
   <?php if ($p['logoUrl'] !== ''): ?><link rel="shortcut icon" href="<?= dt_e($p['logoUrl']) ?>"><?php endif; ?>
 
-  <!-- CDN: Poppins, Bootstrap 4.6, Font Awesome 5 (content icons), DataTables, Toastr, Select2 -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&amp;display=swap" rel="stylesheet">
@@ -1474,7 +1776,6 @@ function dt_render_open(array $p): void
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/select2/4.0.13/css/select2.min.css">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ttskch/select2-bootstrap4-theme@1.5.2/dist/select2-bootstrap4.min.css">
 
-  <!-- Application CSS: loaded after every library stylesheet so the brand tokens win -->
   <style nonce="<?= $n ?>">
 <?= dt_app_css() ?>
   </style>
@@ -1561,11 +1862,7 @@ function dt_render_open(array $p): void
 <?php
 }
 
-/**
- * Print the close of the page content and the footer (dashboard footer).
- *
- * @return void
- */
+/** Print the close of the page content and the footer. */
 function dt_render_close(): void
 {
     ?>
@@ -1582,11 +1879,7 @@ function dt_render_close(): void
  * 7. PAGE MARKUP
  * ============================================================== */
 
-/**
- * Expense list card.
- *
- * @return void
- */
+/** Expense bills list card. */
 function dt_view_list(): void
 {
     ?>
@@ -1595,22 +1888,22 @@ function dt_view_list(): void
             <div class="card">
               <div class="card-body">
                 <div class="card-head">
-                  <h2 class="header-title">Expense List</h2>
-                  <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Expense</button>
+                  <h2 class="header-title">Expense Bills</h2>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Bill</button>
                 </div>
 
                 <table id="expensesTable" class="table table-hover table-bordered">
                   <thead>
                     <tr>
                       <th class="px60">#</th>
-                      <th>Expense</th>
-                      <th>Payee</th>
-                      <th>Purpose (Debit)</th>
-                      <th>Paid From (Credit)</th>
-                      <th>Description</th>
+                      <th>Bill</th>
+                      <th>Memo</th>
+                      <th>Bill Date</th>
                       <th class="text-right">Amount</th>
-                      <th>Date</th>
-                      <th class="px120 text-center">Action</th>
+                      <th class="text-right">Amount Paid</th>
+                      <th class="text-right">Balance</th>
+                      <th>Status</th>
+                      <th class="px130 text-center">Action</th>
                     </tr>
                   </thead>
                   <tbody></tbody>
@@ -1623,90 +1916,78 @@ function dt_view_list(): void
 }
 
 /**
- * Add / edit expense modal.
+ * Add / edit bill modal (with the two accounts of the double entry).
  *
- * @param array<int,array<string,mixed>> $expenseAccounts Expense accounts (inactive ones disabled).
- * @param array<int,array<string,mixed>> $paidAccounts    Paid-from accounts (inactive ones disabled).
- * @param array<int,string>              $payees           Existing payees.
- * @param string                         $today            Today (Y-m-d).
- *
- * @return void
+ * @param list<string> $payees Existing payees.
  */
-function dt_modal_expense(array $expenseAccounts, array $paidAccounts, array $payees, string $today): void
+function dt_modal_bill(string $today, array $payees): void
 {
     ?>
-  <div class="modal fade" id="expenseModal" tabindex="-1" role="dialog" aria-labelledby="expenseModalTitle" aria-hidden="true">
-    <div class="modal-dialog modal-lg modal-dialog-centered" role="document">
-      <form class="modal-content" id="expenseForm" novalidate autocomplete="off">
+  <div class="modal fade" id="billModal" tabindex="-1" role="dialog" aria-labelledby="billModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered" role="document">
+      <form class="modal-content" id="billForm" novalidate autocomplete="off">
         <div class="modal-header">
-          <h5 class="modal-title" id="expenseModalTitle">Add Expense</h5>
+          <h5 class="modal-title" id="billModalTitle">New Expense Bill</h5>
           <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
         </div>
         <div class="modal-body">
-          <input type="hidden" id="eId" value="0">
+          <input type="hidden" id="bId" value="0">
           <div class="form-row">
-            <div class="col-md-6">
-              <div class="form-group">
-                <label for="ePayee">Payee <span class="req">*</span></label>
-                <input type="text" class="form-control" id="ePayee" maxlength="<?= DT_MAX_PAYEE ?>" list="payeeList" required>
-                <datalist id="payeeList">
-                  <?php foreach ($payees as $payee): ?>
-                    <option value="<?= dt_e($payee) ?>"></option>
-                  <?php endforeach; ?>
-                </datalist>
-                <div class="invalid-feedback" id="ePayeeFb">Payee is required.</div>
-              </div>
-              <div class="form-group">
-                <label for="eAmount">Amount <span class="req">*</span></label>
-                <input type="number" class="form-control" id="eAmount" step="0.01" min="0.01" max="999999999.99" inputmode="decimal" required>
-                <div class="invalid-feedback" id="eAmountFb">Enter an amount greater than 0, with up to 2 decimals.</div>
-              </div>
-              <div class="form-group">
-                <label for="eAccount">Expense Account (Debit) <span class="req">*</span></label>
-                <select class="form-control" id="eAccount" required>
-                  <option value="">Select expense account</option>
-                  <?php dt_render_options(
-                      $expenseAccounts,
-                      'accountid',
-                      static fn (array $r): string => dt_account_label($r),
-                      static fn (array $r): string => dt_account_attrs($r)
-                  ); ?>
-                </select>
-                <div class="helper-line">Expense account: increases when the expense is saved.</div>
-                <div class="invalid-feedback" id="eAccountFb">Expense account is required.</div>
-              </div>
+            <div class="form-group col-md-8">
+              <label for="bMemo">Memo <span class="req">*</span></label>
+              <input type="text" class="form-control" id="bMemo" maxlength="<?= DT_MAX_MEMO ?>" placeholder="December 2026 running costs" required aria-describedby="bMemoFb">
+              <div class="invalid-feedback" id="bMemoFb">Memo is required.</div>
             </div>
-            <div class="col-md-6">
-              <div class="form-group">
-                <label for="ePaidFrom">Paid From Account (Credit) <span class="req">*</span></label>
-                <select class="form-control" id="ePaidFrom" required>
-                  <option value="">Select account</option>
-                  <?php dt_render_options(
-                      $paidAccounts,
-                      'accountid',
-                      static fn (array $r): string => dt_account_label($r),
-                      static fn (array $r): string => dt_account_attrs($r)
-                  ); ?>
-                </select>
-                <div class="helper-line">Cash / bank account the money leaves from.</div>
-                <div class="invalid-feedback" id="ePaidFromFb">Account is required.</div>
-              </div>
-              <div class="form-group">
-                <label for="eDesc">Description <span class="req">*</span></label>
-                <textarea class="form-control" id="eDesc" rows="3" maxlength="<?= DT_MAX_DESC ?>" required></textarea>
-                <div class="invalid-feedback" id="eDescFb">Description is required.</div>
-              </div>
-              <div class="form-group mb-0">
-                <label for="eDate">Date <span class="req">*</span></label>
-                <input type="date" class="form-control" id="eDate" value="<?= dt_e($today) ?>" required>
-                <div class="invalid-feedback" id="eDateFb">Date is required.</div>
-              </div>
+            <div class="form-group col-md-4">
+              <label for="bDate">Bill Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="bDate" value="<?= dt_e($today) ?>" required aria-describedby="bDateFb">
+              <div class="invalid-feedback" id="bDateFb">A valid bill date is required.</div>
             </div>
           </div>
-          <div class="journal-hint mt-3" id="eJournal" hidden></div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="bExpense">Expense Account (Debit) <span class="req">*</span></label>
+              <select class="form-control" id="bExpense" required aria-describedby="bExpenseFb">
+                <option value="">Select account</option>
+              </select>
+              <div class="help-line">Expense account: what the money is spent on.</div>
+              <div class="invalid-feedback" id="bExpenseFb">Expense account is required.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="bPayable">Expenses Payable Account (Credit) <span class="req">*</span></label>
+              <select class="form-control" id="bPayable" required aria-describedby="bPayableFb">
+                <option value="">Select account</option>
+              </select>
+              <div class="help-line">Liability account: the money we still owe.</div>
+              <div class="invalid-feedback" id="bPayableFb">Expenses Payable account is required.</div>
+            </div>
+          </div>
+
+          <datalist id="payeeList">
+            <?php foreach ($payees as $payee): ?>
+              <option value="<?= dt_e($payee) ?>"></option>
+            <?php endforeach; ?>
+          </datalist>
+
+          <div class="lines-wrap">
+            <table class="table table-sm table-hover mb-0">
+              <thead>
+                <tr>
+                  <th class="px60">No</th>
+                  <th class="px160">Payee</th>
+                  <th>Description</th>
+                  <th class="text-right px160">Amount</th>
+                  <th class="px60 text-center">Action</th>
+                </tr>
+              </thead>
+              <tbody id="billLinesBody"></tbody>
+            </table>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm mt-2" id="btnAddLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Line</button>
         </div>
         <div class="modal-footer">
-          <button type="submit" class="btn btn-success btn-sm" id="btnSaveExpense"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <div class="total-box">Total: <span id="bTotal">0.00</span></div>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveBill"><i class="fas fa-check mr-1" aria-hidden="true"></i> Charge</button>
           <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
         </div>
       </form>
@@ -1715,11 +1996,151 @@ function dt_modal_expense(array $expenseAccounts, array $paidAccounts, array $pa
 <?php
 }
 
-/**
- * Delete expense modal.
- *
- * @return void
- */
+/** Pay modal (with the Expenses Payable account of the double entry). */
+function dt_modal_pay(string $today): void
+{
+    ?>
+  <div class="modal fade" id="payModal" tabindex="-1" role="dialog" aria-labelledby="payModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered" role="document">
+      <form class="modal-content" id="payForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="payModalTitle">Pay Expense Bill</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <input type="hidden" id="pBill" value="0">
+          <div class="form-row">
+            <div class="form-group col-md-4">
+              <label for="pAccount">Paid From Account (Credit) <span class="req">*</span></label>
+              <select class="form-control" id="pAccount" required aria-describedby="pAccountFb">
+                <option value="">Select account</option>
+              </select>
+              <div class="help-line" id="pAccountBal" aria-live="polite"></div>
+              <div class="invalid-feedback" id="pAccountFb">Select a valid active account.</div>
+            </div>
+            <div class="form-group col-md-5">
+              <label for="pMemo">Memo <span class="req">*</span></label>
+              <input type="text" class="form-control" id="pMemo" maxlength="<?= DT_MAX_MEMO ?>" required aria-describedby="pMemoFb">
+              <div class="invalid-feedback" id="pMemoFb">Memo is required.</div>
+            </div>
+            <div class="form-group col-md-3">
+              <label for="pDate">Payment Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="pDate" value="<?= dt_e($today) ?>" max="<?= dt_e($today) ?>" required aria-describedby="pDateFb">
+              <div class="invalid-feedback" id="pDateFb">A valid payment date is required.</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="pPayable">Expenses Payable Account (Debit) <span class="req">*</span></label>
+              <select class="form-control" id="pPayable" required aria-describedby="pPayableFb">
+                <option value="">Select account</option>
+              </select>
+              <div class="help-line" id="pPayableHelp"></div>
+              <div class="invalid-feedback" id="pPayableFb">Expenses Payable account is required.</div>
+            </div>
+          </div>
+
+          <div class="lines-wrap">
+            <table class="table table-sm table-hover mb-0">
+              <thead>
+                <tr>
+                  <th class="px40"><input type="checkbox" id="pChkAll" aria-label="Select all lines"></th>
+                  <th class="px60">No</th>
+                  <th>Payee</th>
+                  <th>Description</th>
+                  <th class="text-right px130">Balance</th>
+                  <th class="text-right px160">Amount to pay</th>
+                </tr>
+              </thead>
+              <tbody id="payLinesBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <div class="total-box">Total: <span id="pTotal">0.00</span></div>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSavePay" disabled><i class="fas fa-check mr-1" aria-hidden="true"></i> Create Payment</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+/** View modal (tabs INFO and PAYMENTS). */
+function dt_modal_view(): void
+{
+    ?>
+  <div class="modal fade" id="viewModal" tabindex="-1" role="dialog" aria-labelledby="viewModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="viewModalTitle">Expense Bill</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <ul class="nav nav-tabs" id="viewTabs" role="tablist">
+            <li class="nav-item">
+              <a class="nav-link active" id="vTabInfo" data-toggle="tab" href="#vPaneInfo" role="tab" aria-controls="vPaneInfo" aria-selected="true">INFO</a>
+            </li>
+            <li class="nav-item">
+              <a class="nav-link" id="vTabPay" data-toggle="tab" href="#vPanePay" role="tab" aria-controls="vPanePay" aria-selected="false">PAYMENTS <span class="badge" id="vPayCount">0</span></a>
+            </li>
+          </ul>
+          <div class="tab-content">
+            <div class="tab-pane fade show active" id="vPaneInfo" role="tabpanel" aria-labelledby="vTabInfo">
+              <div class="info-grid">
+                <div><div class="lbl">Bill</div><div class="val" id="vNumber"></div></div>
+                <div><div class="lbl">Memo</div><div class="val" id="vMemo"></div></div>
+                <div><div class="lbl">Date</div><div class="val" id="vDate"></div></div>
+              </div>
+              <div class="table-scroll">
+                <table class="table table-sm table-bordered info-lines mb-0">
+                  <thead>
+                    <tr>
+                      <th>Payee</th>
+                      <th>Description</th>
+                      <th class="text-right">Amount</th>
+                      <th class="text-right">Paid</th>
+                      <th class="text-right">Due</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="vLines"></tbody>
+                  <tfoot id="vLinesFoot"></tfoot>
+                </table>
+              </div>
+            </div>
+            <div class="tab-pane fade" id="vPanePay" role="tabpanel" aria-labelledby="vTabPay">
+              <div class="table-scroll">
+                <table class="table table-sm table-bordered pay-lines mb-0">
+                  <thead>
+                    <tr>
+                      <th>Payment</th>
+                      <th>Date</th>
+                      <th>Payee</th>
+                      <th>Memo</th>
+                      <th>Account</th>
+                      <th class="text-right">Amount</th>
+                      <th class="px60 text-center">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="vPays"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
+/** Delete bill modal. */
 function dt_modal_delete(): void
 {
     ?>
@@ -1727,7 +2148,7 @@ function dt_modal_delete(): void
     <div class="modal-dialog modal-dialog-centered modal-sm" role="document">
       <div class="modal-content">
         <div class="modal-header">
-          <h5 class="modal-title" id="deleteModalTitle">Delete Expense</h5>
+          <h5 class="modal-title" id="deleteModalTitle">Delete Expense Bill</h5>
           <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
         </div>
         <div class="modal-body" id="delText"></div>
@@ -1741,14 +2162,34 @@ function dt_modal_delete(): void
 <?php
 }
 
+/** Delete payment confirm modal (opened over the view modal). */
+function dt_modal_delete_payment(): void
+{
+    ?>
+  <div class="modal fade" id="payDelModal" tabindex="-1" role="dialog" aria-labelledby="payDelModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-sm" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="payDelModalTitle">Delete Payment</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body" id="payDelText"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger btn-sm" id="btnConfirmPayDel"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
 /* ================================================================
  * 8. REQUEST FLOW
  * ============================================================== */
 
-/* ================================================================
- * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
- * no permission (Accounting > Expenses = menu 7, submenu 4) = 403 page (POST = JSON 403).
- * ============================================================== */
+/* LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (Accounting > Expenses = menu 7, submenu 4) = 403 page (POST = JSON 403). */
 
 dt_security_headers();
 
@@ -1778,14 +2219,28 @@ $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $today      = date('Y-m-d');
 
-$expenseAccounts = [];
-$paidAccounts    = [];
-$payees          = [];
+/** @var list<array{id:int,text:string}> $accounts Active Assets sub-accounts (Paid From), natural sort by code. */
+$accounts = [];
+$expenseLedger = ['accounts' => [], 'default' => 0];
+$payableLedger = ['accounts' => [], 'default' => 0];
+$payees        = [];
 try {
-    $pdo             = dt_pdo();
-    $expenseAccounts = dt_load_accounts($pdo, 'Expense');
-    $paidAccounts    = dt_load_accounts($pdo, 'Assets');
-    $payees          = dt_load_payees($pdo);
+    $pdoGet = dt_pdo();
+
+    $accRows = dt_q(
+        $pdoGet,
+        "SELECT accountid, code, accountname FROM accounts
+          WHERE accounttype = 'Assets' AND status = 'ON'
+            AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = accounts.accountid)"
+    )->fetchAll();
+    usort($accRows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    foreach ($accRows as $r) {
+        $accounts[] = ['id' => (int)$r['accountid'], 'text' => (string)$r['code'] . ' ' . (string)$r['accountname']];
+    }
+
+    $expenseLedger = dt_load_ledger_accounts($pdoGet, 'Expense', []);
+    $payableLedger = dt_load_ledger_accounts($pdoGet, 'Liability', DT_PAYABLE_HINTS);
+    $payees        = dt_load_payees($pdoGet);
 } catch (Throwable $e) {
     dt_log_error('[expenses view] ' . dt_describe_throwable($e));
     if (session_status() === PHP_SESSION_ACTIVE) {
@@ -1800,8 +2255,6 @@ try {
 /**
  * Sidebar (same definition and permission ids as pages/dashboard.php).
  * ALL pages live flat in pages/, so every link is just a file name.
- *
- * @var list<array<string,mixed>> $allNavigation
  */
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
@@ -1877,7 +2330,7 @@ $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Expenses', 'heading' => 'Expenses',
-    'sub' => 'Record money spent and the account it was paid from.',
+    'sub' => 'Charge expenses to payees and pay them, many lines in one bill.',
 ];
 
 /* ---------- Render ---------- */
@@ -1885,13 +2338,17 @@ $page = [
 dt_render_open($page);
 dt_view_list();
 dt_render_close();
-dt_modal_expense($expenseAccounts, $paidAccounts, $payees, $today);
+dt_modal_bill($today, $payees);
+dt_modal_pay($today);
+dt_modal_view();
 dt_modal_delete();
+dt_modal_delete_payment();
 
 $cfg = [
     'csrf' => $csrf, 'self' => 'expenses.php', 'today' => $today,
-    'hasExpenseAccounts' => dt_has_active($expenseAccounts),
-    'hasAssetAccounts'   => dt_has_active($paidAccounts),
+    'hasAccounts' => $accounts !== [], 'accounts' => $accounts,
+    'expenseAccounts' => $expenseLedger['accounts'], 'payableAccounts' => $payableLedger['accounts'],
+    'defaultExpense' => $expenseLedger['default'], 'defaultPayable' => $payableLedger['default'],
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
@@ -1903,10 +2360,8 @@ $n         = dt_n();
 
 <a class="scroll-to-top" href="#main" aria-label="Back to top"><i class="fas fa-angle-up" aria-hidden="true"></i></a>
 
-<!-- CDN: jQuery 3.5.1 + Bootstrap 4.6 bundle (includes Popper) -->
 <script nonce="<?= $n ?>" src="https://code.jquery.com/jquery-3.5.1.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/js/bootstrap.bundle.min.js"></script>
-<!-- CDN: DataTables + Buttons (export) -->
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/dataTables.bootstrap4.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/dataTables.buttons.min.js"></script>
@@ -1949,7 +2404,6 @@ $n         = dt_n();
     if (mq.addEventListener) { mq.addEventListener('change', onMq); } else if (mq.addListener) { mq.addListener(onMq); }
     syncAria();
 
-    // Sidebar sub-menus (accordion: one open at a time)
     var subBtns = document.querySelectorAll('[data-sub]');
     function setSub(btn, open) {
         var panel = document.getElementById(btn.getAttribute('aria-controls'));
@@ -1958,7 +2412,6 @@ $n         = dt_n();
     }
     Array.prototype.forEach.call(subBtns, function (btn) {
         btn.addEventListener('click', function () {
-            // In the narrow (icon only) sidebar, first widen it.
             if (!mq.matches && body.classList.contains('enlarged')) { body.classList.remove('enlarged'); syncAria(); }
             var open = btn.getAttribute('aria-expanded') !== 'true';
             Array.prototype.forEach.call(subBtns, function (other) { setSub(other, false); });
@@ -1966,7 +2419,6 @@ $n         = dt_n();
         });
     });
 
-    // Logo file that fails to load: swap it for the brand name text.
     var logo      = document.getElementById('logo');
     var brandText = document.getElementById('brandText');
     if (logo) {
@@ -1976,7 +2428,6 @@ $n         = dt_n();
         });
     }
 
-    // User dropdown (own open/close logic, not Bootstrap's)
     var userBtn  = document.getElementById('userToggle');
     var userMenu = document.getElementById('userMenu');
     function setMenu(open) {
@@ -1992,7 +2443,6 @@ $n         = dt_n();
         }
     });
 
-    // Logout: confirm, then block double submit
     var logoutForm  = document.getElementById('logoutForm');
     var logoutBtn   = document.getElementById('logoutBtn');
     var logoutLabel = document.getElementById('logoutLabel');
@@ -2014,10 +2464,14 @@ $n         = dt_n();
     var CSRF = CFG.csrf;
     var URL_SELF = CFG.self;
     var TODAY = CFG.today;
+    var ACCOUNTS = CFG.accounts;
+    var HAS_ACCOUNTS = CFG.hasAccounts;
+    var EXPENSE_ACCOUNTS = CFG.expenseAccounts;
+    var PAYABLE_ACCOUNTS = CFG.payableAccounts;
+    var MAX_AMOUNT = 1000000000;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
-    /* ---------- Scroll to top ---------- */
     $(window).on('scroll', function () {
       $('.scroll-to-top').toggle($(this).scrollTop() > 100);
     });
@@ -2026,13 +2480,38 @@ $n         = dt_n();
       $('html, body').animate({ scrollTop: 0 }, 400);
     });
 
-    /* ---------- Helpers ---------- */
     function esc(s) {
       return $('<div>').text(s == null ? '' : s).html();
     }
 
     function fmt(v) {
       return Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    // DOM node with a text node (never HTML strings with data)
+    function el(tag, cls, text) {
+      var e = document.createElement(tag);
+      if (cls) { e.className = cls; }
+      if (text != null) { e.appendChild(document.createTextNode(String(text))); }
+      return e;
+    }
+
+    function badgeClass(label) {
+      return label === 'PAID' ? 'badge-st-paid' : (label === 'PARTIALLY PAID' ? 'badge-st-partial' : 'badge-st-unpaid');
+    }
+
+    function badgeNode(label) {
+      return el('span', 'badge badge-st ' + badgeClass(label), label);
+    }
+
+    // Amount typed by the user -> cents, or null when not a valid amount (> 0 and below the limit)
+    function textToCents(text) {
+      text = $.trim(String(text == null ? '' : text));
+      if (text === '') { return null; }
+      var v = Number(text);
+      if (isNaN(v) || !isFinite(v) || v <= 0 || v >= MAX_AMOUNT) { return null; }
+      var c = Math.round(v * 100);
+      return c > 0 ? c : null;
     }
 
     // A 401 means the session ended: go back to the login page.
@@ -2050,11 +2529,29 @@ $n         = dt_n();
       data.csrf_token = CSRF;
       return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' }).fail(apiFail);
     }
+
+    // Fill a <select> with [{ id, text }] options (text nodes only)
+    function fillSelect(selector, list) {
+      var s = document.querySelector(selector);
+      $.each(list, function (i, a) {
+        var o = document.createElement('option');
+        o.value = String(a.id);
+        o.appendChild(document.createTextNode(a.text));
+        s.appendChild(o);
+      });
+    }
+
+    // Select a value in a Select2 dropdown ('' clears it)
+    function setSelect(sel, value) {
+      $(sel).val(value ? String(value) : '');
+      if ($(sel).val() === null) { $(sel).val(''); }
+      $(sel).trigger('change.select2');
+    }
 </script>
 
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
-    /* ---------- Export ALL matching rows: page length -> -1, redraw, run the standard export, restore the page ---------- */
+    /* ---------- Export ALL matching rows ---------- */
     function exportAll(name) {
       return function (e, dt, button, config) {
         var self   = this;
@@ -2074,12 +2571,7 @@ $n         = dt_n();
       };
     }
 
-    var exportBase = {
-      className: 'btn btn-secondary btn-sm',
-      title: 'Expenses',
-      filename: 'Expenses',
-      exportOptions: { columns: [1, 2, 3, 4, 5, 6, 7] }
-    };
+    var exportOpts = { columns: [1, 2, 3, 4, 5, 6, 7] };
 
     /* ---------- DataTable (server-side) ---------- */
     var table = $('#expensesTable').DataTable({
@@ -2093,27 +2585,35 @@ $n         = dt_n();
         dataSrc: 'data',
         error: function (xhr) {
           if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
-          if (window.console) { console.warn('expenses list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
-          toastr.error('Could not load expenses.');
+          var m = (xhr && xhr.responseJSON && xhr.responseJSON.message) || 'Could not load the list.';
+          toastr.error(m);
         }
       },
       columns: [
-        {
-          data: null, orderable: false, searchable: false,
-          render: function (d, type, row, meta) { return meta.row + meta.settings._iDisplayStart + 1; }
-        },
-        { data: 'expenseid',           render: function (d) { return esc(d); } },
-        { data: 'payee',               render: function (d) { return esc(d); } },
-        { data: 'expenseaccountname',  render: function (d) { return esc(d); } },
-        { data: 'paidfromaccountname', render: function (d) { return esc(d); } },
-        { data: 'description',         render: function (d) { return esc(d); } },
-        { data: 'amount',              className: 'text-right', render: function (d) { return esc(fmt(d)); } },
-        { data: 'expensedate',         render: function (d) { return esc(d); } },
+        { data: null, orderable: false, searchable: false, render: function (d, type, row, meta) { return meta.row + meta.settings._iDisplayStart + 1; } },
+        { data: 'expensebillid', render: function (d, type) {
+            return type === 'display' ? '<a href="#" class="bill-link" title="View bill">' + esc(d) + '</a>' : d;
+        } },
+        { data: 'memo',     render: function (d) { return esc(d); } },
+        { data: 'billdate', render: function (d) { return esc(d); } },
+        { data: 'amount',     className: 'text-right', render: function (d, type) { return type === 'display' ? esc(fmt(d)) : d; } },
+        { data: 'amountpaid', className: 'text-right', render: function (d, type) { return type === 'display' ? esc(fmt(d)) : d; } },
+        { data: 'balance',    className: 'text-right', render: function (d, type) { return type === 'display' ? esc(fmt(d)) : d; } },
+        { data: 'status', render: function (d, type) {
+            return type === 'display' ? '<span class="badge badge-st ' + badgeClass(d) + '">' + esc(d) + '</span>' : d;
+        } },
         {
           data: null, orderable: false, searchable: false, className: 'text-center',
-          render: function () {
-            return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit expense"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
-                   '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete expense"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+          render: function (d, type, row) {
+            var h = '<button type="button" class="btn btn-secondary act-btn btn-view" title="View" aria-label="View bill"><i class="fas fa-eye" aria-hidden="true"></i></button>';
+            if (row.payable) {
+              h += ' <button type="button" class="btn btn-success act-btn btn-pay" title="Pay" aria-label="Pay bill"><i class="fas fa-money-bill-wave" aria-hidden="true"></i></button>';
+            }
+            if (row.editable) {
+              h += ' <button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit bill"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+                   ' <button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete bill"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+            }
+            return h;
           }
         }
       ],
@@ -2124,212 +2624,624 @@ $n         = dt_n();
            "<'table-scroll'tr>" +
            "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
       buttons: [
-        $.extend({}, exportBase, { extend: 'copyHtml5',  text: '<i class="fas fa-copy"></i> Copy',        title: '', action: exportAll('copyHtml5') }),
-        $.extend({}, exportBase, { extend: 'csvHtml5',   text: '<i class="fas fa-file-csv"></i> CSV',     action: exportAll('csvHtml5') }),
-        $.extend({}, exportBase, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel', action: exportAll('excelHtml5') }),
-        $.extend({}, exportBase, {
-          extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf"></i> PDF',
-          orientation: 'landscape', pageSize: 'A4',
-          action: exportAll('pdfHtml5'),
+        { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: '', exportOptions: exportOpts, action: exportAll('copyHtml5') },
+        { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Expense Bills', exportOptions: exportOpts, action: exportAll('csvHtml5') },
+        { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Expense Bills', filename: 'Expense Bills', exportOptions: exportOpts, action: exportAll('excelHtml5') },
+        {
+          extend: 'pdfHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',
+          title: 'Expense Bills', filename: 'Expense Bills', orientation: 'landscape', pageSize: 'A4',
+          exportOptions: exportOpts, action: exportAll('pdfHtml5'),
           customize: function (doc) {
             var tbl = null;
             $.each(doc.content, function (i, c) { if (c.table) { tbl = c.table; } });
             if (!tbl) { return; }
-            tbl.widths = [42, '*', '*', '*', '*', 70, 62];
-            $.each(tbl.body, function (i, row) { if (row[5]) { row[5].alignment = 'right'; } });
+            tbl.widths = [45, '*', 75, 85, 85, 85, 90];
+            $.each(tbl.body, function (i, row) {
+              $.each([3, 4, 5], function (j, k) { if (row[k]) { row[k].alignment = 'right'; } });
+            });
           }
-        }),
-        $.extend({}, exportBase, { extend: 'print',      text: '<i class="fas fa-print"></i> Print',      action: exportAll('print') })
+        },
+        { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Expense Bills', exportOptions: exportOpts, action: exportAll('print') }
       ],
-      language: { search: 'Search:', searchPlaceholder: 'Search expense...', emptyTable: 'No expenses found', zeroRecords: 'No expenses found' }
+      language: { search: 'Search:', searchPlaceholder: 'Search expense...', emptyTable: 'No expense bills found', zeroRecords: 'No expense bills found' }
     });
 
-    function rowData(el) { return table.row($(el).closest('tr')).data(); }
+    function rowData(el0) { return table.row($(el0).closest('tr')).data(); }
 
-    /* ---------- Select2 ---------- */
-    $('#eAccount, #ePaidFrom').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#expenseModal') });
+    /* ---------- Invalid-field marking: one FIELDS map per modal (feedback element id = input id + "Fb") ---------- */
+    var BILL_FIELDS = { memo: '#bMemo', billdate: '#bDate', expenseaccountid: '#bExpense', payableaccountid: '#bPayable' };
+    var PAY_FIELDS  = { accountid: '#pAccount', memo: '#pMemo', paymentdate: '#pDate', payableaccountid: '#pPayable' };
 
-    /* ---------- Fields: server field name => input selector (feedback element is selector + "Fb") ---------- */
-    var FIELDS = {
-      payee: '#ePayee',
-      expenseaccountid: '#eAccount',
-      paidfromaccountid: '#ePaidFrom',
-      amount: '#eAmount',
-      expensedate: '#eDate',
-      description: '#eDesc'
-    };
-    var DEFAULT_FB = {};
-    $.each(FIELDS, function (key, sel) { DEFAULT_FB[key] = $(sel + 'Fb').text(); });
+    function captureDefaults(fields) {
+      var out = {};
+      $.each(fields, function (key, sel) { out[key] = $(sel + 'Fb').text(); });
+      return out;
+    }
+    var BILL_FB = captureDefaults(BILL_FIELDS);
+    var PAY_FB  = captureDefaults(PAY_FIELDS);
 
-    function clearInvalid() {
-      $.each(FIELDS, function (key, sel) {
+    function clearInvalid(fields, defaults) {
+      $.each(fields, function (key, sel) {
         $(sel).removeClass('is-invalid');
-        $(sel + 'Fb').text(DEFAULT_FB[key]);
+        $(sel + 'Fb').text(defaults[key]);
       });
     }
 
-    function markInvalid(key, message) {
-      var sel = FIELDS[key];
+    function markInvalid(fields, key, message) {
+      var sel = fields[key];
       if (message) { $(sel + 'Fb').text(message); }
       $(sel).addClass('is-invalid');
       return sel;
     }
 
     function focusField(sel) {
-      if ($(sel).is('select') && $(sel).data('select2')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
+      if ($(sel).is('select')) { $(sel).select2('open'); } else { $(sel).trigger('focus'); }
     }
 
-    $('#ePayee, #eAccount, #ePaidFrom, #eAmount, #eDate, #eDesc').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#bMemo, #bDate, #bExpense, #bPayable').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#pAccount, #pMemo, #pDate, #pPayable').on('input change', function () { $(this).removeClass('is-invalid'); });
 
-    // Inactive accounts are selectable only while editing the row that currently uses them
-    function lockOff($sel, keep) {
-      var k = keep ? String(keep) : '';
-      $sel.find('option[data-off="1"]').each(function () {
-        this.disabled = (this.value !== k);
+    /* ================================================================
+     * BILL MODAL (lines are added and removed with DOM nodes)
+     * ============================================================== */
+    var billRows = [];      // [{ tr, payee, desc, amt }]
+    var billBusy = false;
+    var billReq  = 0;       // discards late answers when editing
+
+    $('#bExpense, #bPayable').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#billModal') });
+    fillSelect('#bExpense', EXPENSE_ACCOUNTS);
+    fillSelect('#bPayable', PAYABLE_ACCOUNTS);
+
+    function renumberBill() {
+      $.each(billRows, function (i, r) { r.no.textContent = String(i + 1); });
+    }
+
+    function addBillRow(payee, desc, amount) {
+      var tb = document.getElementById('billLinesBody');
+      var tr = document.createElement('tr');
+
+      var tdNo = el('td', null, billRows.length + 1);
+
+      var tdP = document.createElement('td');
+      var pIn = document.createElement('input');
+      pIn.type = 'text'; pIn.className = 'form-control line-input'; pIn.maxLength = <?= DT_MAX_PAYEE ?>;
+      pIn.setAttribute('list', 'payeeList');
+      pIn.setAttribute('aria-label', 'Payee');
+      pIn.value = payee || '';
+      tdP.appendChild(pIn);
+
+      var tdD = document.createElement('td');
+      var dIn = document.createElement('input');
+      dIn.type = 'text'; dIn.className = 'form-control line-input'; dIn.maxLength = <?= DT_MAX_DESC ?>;
+      dIn.setAttribute('aria-label', 'Description');
+      dIn.value = desc || '';
+      tdD.appendChild(dIn);
+
+      var tdA = document.createElement('td');
+      tdA.className = 'text-right';
+      var aIn = document.createElement('input');
+      aIn.type = 'number'; aIn.step = '0.01'; aIn.min = '0.01';
+      aIn.className = 'form-control amt-input';
+      aIn.setAttribute('aria-label', 'Amount');
+      aIn.value = amount || '';
+      tdA.appendChild(aIn);
+
+      var tdX = el('td', 'text-center');
+      var xBtn = document.createElement('button');
+      xBtn.type = 'button'; xBtn.className = 'btn btn-danger act-btn'; xBtn.title = 'Remove line';
+      xBtn.setAttribute('aria-label', 'Remove line');
+      var xi = document.createElement('i');
+      xi.className = 'fas fa-times'; xi.setAttribute('aria-hidden', 'true');
+      xBtn.appendChild(xi);
+      tdX.appendChild(xBtn);
+
+      tr.appendChild(tdNo); tr.appendChild(tdP); tr.appendChild(tdD); tr.appendChild(tdA); tr.appendChild(tdX);
+      tb.appendChild(tr);
+
+      var row = { tr: tr, no: tdNo, payee: pIn, desc: dIn, amt: aIn };
+      billRows.push(row);
+
+      $.each([pIn, dIn, aIn], function (i, inp) {
+        inp.addEventListener('input', function () { inp.classList.remove('is-invalid'); updateBill(); });
       });
+      xBtn.addEventListener('click', function () {
+        var idx = billRows.indexOf(row);
+        if (idx > -1) { billRows.splice(idx, 1); }
+        tb.removeChild(tr);
+        if (!billRows.length) { addBillRow('', '', ''); }
+        renumberBill();
+        updateBill();
+      });
+      return row;
     }
 
-    function setSelect($sel, val) {
-      $sel.val(val ? String(val) : '');
-      if ($sel.val() === null) { $sel.val(''); }
-      $sel.trigger('change.select2');
+    function clearBillRows() {
+      var tb = document.getElementById('billLinesBody');
+      while (tb.firstChild) { tb.removeChild(tb.firstChild); }
+      billRows = [];
     }
 
-    /* ---------- Journal preview: Debit expense account, Credit paid-from account ---------- */
-    function selText(sel) {
-      return $(sel).val() ? $.trim($(sel + ' option:selected').text()) : '';
+    function updateBill() {
+      var total = 0;
+      $.each(billRows, function (i, r) {
+        var c = textToCents(r.amt.value);
+        if (c !== null) { total += c; }
+      });
+      $('#bTotal').text(fmt(total / 100));
+      $('#btnSaveBill').prop('disabled', billBusy);
     }
 
-    function updateJournal() {
-      var d = selText('#eAccount'), c = selText('#ePaidFrom'), $j = $('#eJournal');
-      if (!d && !c) { $j.prop('hidden', true).empty(); return; }
-      $j.empty().append(
-        document.createTextNode('Journal: '),
-        $('<strong>').text('Debit'), document.createTextNode(' ' + (d || '...') + '  \u2022  '),
-        $('<strong>').text('Credit'), document.createTextNode(' ' + (c || '...'))
-      ).prop('hidden', false);
-    }
-
-    $('#eAccount, #ePaidFrom').on('change', updateJournal);
-
-    /* ---------- Add ---------- */
-    $('#btnAdd').on('click', function () {
-      if (!CFG.hasExpenseAccounts) {
-        toastr.warning('Add an active expense account in Chart of Accounts first.');
-        return;
-      }
-      if (!CFG.hasAssetAccounts) {
-        toastr.warning('Add an active asset account in Chart of Accounts first.');
-        return;
-      }
-      $('#expenseForm')[0].reset();
-      clearInvalid();
-      $('#eId').val(0);
-      $('#eDate').val(TODAY);
-      lockOff($('#eAccount'), 0);
-      lockOff($('#ePaidFrom'), 0);
-      setSelect($('#eAccount'), '');
-      setSelect($('#ePaidFrom'), '');
-      updateJournal();
-      $('#expenseModalTitle').text('Add Expense');
-      $('#expenseModal').modal('show');
+    $('#btnAddLine').on('click', function () {
+      var r = addBillRow('', '', '');
+      updateBill();
+      r.payee.focus();
     });
 
-    /* ---------- Edit ---------- */
+    function resetBillForm() {
+      clearInvalid(BILL_FIELDS, BILL_FB);
+      $('#bId').val(0);
+      $('#bMemo').val('');
+      $('#bDate').val(TODAY);
+      setSelect('#bExpense', CFG.defaultExpense);
+      setSelect('#bPayable', CFG.defaultPayable);
+      clearBillRows();
+      addBillRow('', '', '');
+      updateBill();
+    }
+
+    function showBillModal(title) {
+      $('#billModalTitle').text(title);
+      updateBill();
+      $('#billModal').modal('show');
+    }
+
+    $('#btnAdd').on('click', function () {
+      if (!EXPENSE_ACCOUNTS.length) { toastr.warning('Add an active Expense account in Chart of Accounts first.'); return; }
+      if (!PAYABLE_ACCOUNTS.length) { toastr.warning('Add an active Liability account (for example Expenses Payable) in Chart of Accounts first.'); return; }
+      resetBillForm();
+      showBillModal('New Expense Bill');
+    });
+
     $('#expensesTable tbody').on('click', '.btn-edit', function () {
       var d = rowData(this);
-      if (!d) { return; }
-
-      $('#expenseForm')[0].reset();
-      clearInvalid();
-      $('#eId').val(d.expenseid);
-      $('#ePayee').val(d.payee);
-      $('#eAmount').val(Number(d.amount).toFixed(2));
-      $('#eDate').val(d.expensedate);
-      $('#eDesc').val(d.description || '');
-      lockOff($('#eAccount'), d.expenseaccountid);
-      lockOff($('#ePaidFrom'), d.paidfromaccountid);
-      setSelect($('#eAccount'), d.expenseaccountid);
-      setSelect($('#ePaidFrom'), d.paidfromaccountid);
-      updateJournal();
-
-      $('#expenseModalTitle').text('Edit Expense');
-      $('#expenseModal').modal('show');
-    });
-
-    /* ---------- Save (add / edit) ---------- */
-    $('#expenseForm').on('submit', function (e) {
-      e.preventDefault();
-      clearInvalid();
-
-      var payee   = $.trim($('#ePayee').val());
-      var amount  = $.trim($('#eAmount').val());
-      var account = $('#eAccount').val();
-      var paid    = $('#ePaidFrom').val();
-      var desc    = $.trim($('#eDesc').val());
-      var date    = $('#eDate').val();
-
-      if (!payee)   { focusField(markInvalid('payee')); return; }
-      if (!/^\d{1,9}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) { focusField(markInvalid('amount')); return; }
-      if (!account) { focusField(markInvalid('expenseaccountid')); return; }
-      if (!paid)    { focusField(markInvalid('paidfromaccountid')); return; }
-      if (!desc)    { focusField(markInvalid('description')); return; }
-      if (!date)    { focusField(markInvalid('expensedate')); return; }
-
-      var $btn = $('#btnSaveExpense').prop('disabled', true);
-      api({
-        action: 'save',
-        expenseid: $('#eId').val(),
-        payee: payee,
-        expenseaccountid: account,
-        paidfromaccountid: paid,
-        amount: amount,
-        expensedate: date,
-        description: desc
-      }).done(function (res) {
-        if (res.success) {
-          toastr.success(res.message);
-          $('#expenseModal').modal('hide');
+      var req = ++billReq;
+      api({ action: 'bill', expensebillid: d.expensebillid }).done(function (res) {
+        if (req !== billReq) { return; }
+        if (!res.success) { toastr.error(res.message); return; }
+        if (!res.editable) {
+          toastr.warning('A bill with payments cannot be edited.');
           table.ajax.reload(null, false);
           return;
         }
-        if (res.field && FIELDS[res.field]) {
-          focusField(markInvalid(res.field, res.message));
+        resetBillForm();
+        clearBillRows();
+        $('#bId').val(res.expensebillid);
+        $('#bMemo').val(res.memo);
+        $('#bDate').val(res.billdate);
+        setSelect('#bExpense', res.expenseaccountid > 0 ? res.expenseaccountid : CFG.defaultExpense);
+        setSelect('#bPayable', res.payableaccountid > 0 ? res.payableaccountid : CFG.defaultPayable);
+        $.each(res.items, function (i, it) { addBillRow(it.payee, it.description, Number(it.amount).toFixed(2)); });
+        if (!billRows.length) { addBillRow('', '', ''); }
+        showBillModal('Edit Expense Bill');
+      });
+    });
+
+    $('#billModal').on('shown.bs.modal', function () { $('#bMemo').trigger('focus'); });
+
+    $('#billForm').on('submit', function (e) {
+      e.preventDefault();
+      clearInvalid(BILL_FIELDS, BILL_FB);
+
+      var memo    = $.trim($('#bMemo').val());
+      var date    = $('#bDate').val();
+      var expense = $('#bExpense').val();
+      var payable = $('#bPayable').val();
+      if (memo === '') { focusField(markInvalid(BILL_FIELDS, 'memo')); return; }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { focusField(markInvalid(BILL_FIELDS, 'billdate')); return; }
+      if (!expense) { focusField(markInvalid(BILL_FIELDS, 'expenseaccountid')); return; }
+      if (!payable) { focusField(markInvalid(BILL_FIELDS, 'payableaccountid')); return; }
+      if (expense === payable) { focusField(markInvalid(BILL_FIELDS, 'payableaccountid', 'The Expenses Payable account must be different from the Expense account.')); return; }
+
+      var items = [];
+      var bad = null, badMsg = '';
+      $.each(billRows, function (i, r) {
+        var p = $.trim(r.payee.value), ds = $.trim(r.desc.value), raw = $.trim(r.amt.value);
+        if (p === '' && ds === '' && raw === '') { return; }        // fully empty line: ignored
+        if (p === '')  { if (!bad) { bad = r.payee; badMsg = 'Payee is required on every line.'; } return; }
+        if (ds === '') { if (!bad) { bad = r.desc;  badMsg = 'Description is required on every line.'; } return; }
+        var c = textToCents(raw);
+        if (c === null) { if (!bad) { bad = r.amt; badMsg = 'Enter a valid amount for every line.'; } return; }
+        items.push({ payee: p, description: ds, amount: (c / 100).toFixed(2) });
+      });
+      if (bad) { $(bad).addClass('is-invalid').trigger('focus'); toastr.error(badMsg); return; }
+      if (!items.length) { toastr.error('Add at least one line.'); return; }
+
+      billBusy = true;
+      updateBill();
+      api({
+        action: 'save', expensebillid: $('#bId').val(), memo: memo, billdate: date,
+        expenseaccountid: expense, payableaccountid: payable, items: JSON.stringify(items)
+      }).done(function (res) {
+        if (res.success) {
+          toastr.success(res.message);
+          $('#billModal').modal('hide');
+          table.ajax.reload(null, false);
+          return;
+        }
+        if (res.field && BILL_FIELDS[res.field]) {
+          focusField(markInvalid(BILL_FIELDS, res.field, res.message));
         }
         toastr.error(res.message);
+      }).always(function () { billBusy = false; updateBill(); });
+    });
+
+    /* ================================================================
+     * PAY MODAL
+     * ============================================================== */
+    var payRows = [];       // [{ id, payee, balanceCents, chk, amt }]
+    var payBusy = false;
+    var payReq  = 0;
+    var payBillDate = '';
+    var payBalance  = null;  // balance of the chosen account in cents (null = not loaded)
+    var payBalReq   = 0;     // discards late balance answers
+    var payTotalNow = 0;
+
+    $('#pAccount, #pPayable').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#payModal') });
+    fillSelect('#pAccount', ACCOUNTS);
+    fillSelect('#pPayable', PAYABLE_ACCOUNTS);
+
+    function updatePay() {
+      var count = 0, total = 0;
+      $.each(payRows, function (i, r) {
+        if (r.chk.checked) {
+          count++;
+          var c = textToCents(r.amt.value);
+          if (c !== null) { total += c; }
+        }
+      });
+      var chkAll = document.getElementById('pChkAll');
+      chkAll.checked = (payRows.length > 0 && count === payRows.length);
+      chkAll.indeterminate = (count > 0 && count < payRows.length);
+      $('#pTotal').text(fmt(total / 100));
+      payTotalNow = total;
+      var over = (payBalance !== null && total > payBalance);
+      $('#btnSavePay').prop('disabled', payBusy || count === 0 || over);
+      renderPayBalance();
+    }
+
+    // Shows the balance of the chosen account; red when the selected total is more than that balance
+    function renderPayBalance() {
+      var $h = $('#pAccountBal');
+      if (payBalance === null) { $h.text('').removeClass('text-danger'); return; }
+      var over = payTotalNow > payBalance;
+      $h.text('Available balance: ' + fmt(payBalance / 100) + (over ? ' - the total is more than the balance.' : ''));
+      $h.toggleClass('text-danger', over);
+    }
+
+    function loadPayBalance() {
+      var account = $('#pAccount').val();
+      var req = ++payBalReq;
+      payBalance = null;
+      renderPayBalance();
+      if (!account) { updatePay(); return; }
+      api({ action: 'account_balance', accountid: account }).done(function (res) {
+        if (req !== payBalReq || !res.success) { return; }
+        payBalance = Math.round(Number(res.balance) * 100);
+        updatePay();
+      });
+    }
+
+    $('#pAccount').on('change', loadPayBalance);
+
+    function setPayRow(r, checked) {
+      r.chk.checked = checked;
+      r.amt.disabled = !checked;
+      r.amt.value = (r.balanceCents / 100).toFixed(2);   // unchecking restores the full balance
+      r.amt.classList.remove('is-invalid');
+    }
+
+    function buildPayRows(items) {
+      var tb = document.getElementById('payLinesBody');
+      while (tb.firstChild) { tb.removeChild(tb.firstChild); }
+      payRows = [];
+      var no = 0;
+      $.each(items, function (i, it) {
+        var bal = Math.round(Number(it.balance) * 100);
+        if (bal <= 0) { return; }
+        no++;
+        var tr  = document.createElement('tr');
+        var tdC = document.createElement('td');
+        var chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.setAttribute('aria-label', 'Select ' + it.payee);
+        tdC.appendChild(chk);
+        var tdA = document.createElement('td');
+        tdA.className = 'text-right';
+        var amt = document.createElement('input');
+        amt.type = 'number'; amt.step = '0.01'; amt.min = '0.01'; amt.max = (bal / 100).toFixed(2);
+        amt.className = 'form-control amt-input';
+        amt.setAttribute('aria-label', 'Amount to pay to ' + it.payee);
+        tdA.appendChild(amt);
+        tr.appendChild(tdC);
+        tr.appendChild(el('td', null, no));
+        tr.appendChild(el('td', null, it.payee));
+        tr.appendChild(el('td', null, it.description));
+        tr.appendChild(el('td', 'text-right', fmt(bal / 100)));
+        tr.appendChild(tdA);
+        tb.appendChild(tr);
+
+        var row = { id: it.itemid, payee: it.payee, balanceCents: bal, chk: chk, amt: amt };
+        setPayRow(row, false);
+        chk.addEventListener('change', function () { setPayRow(row, chk.checked); updatePay(); });
+        amt.addEventListener('input', function () { amt.classList.remove('is-invalid'); updatePay(); });
+        payRows.push(row);
+      });
+    }
+
+    $('#pChkAll').on('change', function () {
+      var on = this.checked;
+      $.each(payRows, function (i, r) { setPayRow(r, on); });
+      updatePay();
+    });
+
+    $('#expensesTable tbody').on('click', '.btn-pay', function () {
+      if (!HAS_ACCOUNTS) { toastr.warning('Add an active asset account in Chart of Accounts first.'); return; }
+      var d = rowData(this);
+      var req = ++payReq;
+      api({ action: 'bill_pay', expensebillid: d.expensebillid }).done(function (res) {
+        if (req !== payReq) { return; }
+        if (!res.success) { toastr.error(res.message); return; }
+
+        // The Expenses Payable account comes from the bill entry and is locked; a bill without an entry asks for it.
+        var locked = res.payableaccountid > 0;
+        if (!locked && !PAYABLE_ACCOUNTS.length) {
+          toastr.warning('Add an active Liability account (for example Expenses Payable) in Chart of Accounts first.');
+          return;
+        }
+
+        clearInvalid(PAY_FIELDS, PAY_FB);
+        payBillDate = res.billdate;
+        $('#pBill').val(res.expensebillid);
+        payBalReq++;
+        payBalance = null;
+        payTotalNow = 0;
+        $('#pAccountBal').text('').removeClass('text-danger');
+        $('#pAccount').val('').trigger('change.select2');
+        setSelect('#pPayable', locked ? res.payableaccountid : CFG.defaultPayable);
+        $('#pPayable').prop('disabled', locked);
+        $('#pPayableHelp').text(locked
+          ? 'Taken from the bill. The money we owe goes down.'
+          : 'This bill has no journal entry yet. Select the liability account to debit.');
+        $('#pMemo').val(res.memo);
+        $('#pDate').val(TODAY);
+        buildPayRows(res.items);
+        if (!payRows.length) {
+          toastr.warning('This bill has no balance to pay.');
+          table.ajax.reload(null, false);
+          return;
+        }
+        $('#payModalTitle').text('Pay Expense Bill #' + res.expensebillid);
+        updatePay();
+        $('#payModal').modal('show');
+      });
+    });
+
+    $('#payForm').on('submit', function (e) {
+      e.preventDefault();
+      clearInvalid(PAY_FIELDS, PAY_FB);
+
+      var account = $('#pAccount').val();
+      var payable = $('#pPayable').val();
+      var memo    = $.trim($('#pMemo').val());
+      var date    = $('#pDate').val();
+
+      if (!account) { focusField(markInvalid(PAY_FIELDS, 'accountid')); return; }
+      if (!payable) { focusField(markInvalid(PAY_FIELDS, 'payableaccountid')); return; }
+      if (memo === '') { focusField(markInvalid(PAY_FIELDS, 'memo')); return; }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { focusField(markInvalid(PAY_FIELDS, 'paymentdate')); return; }
+      if (date > TODAY) { focusField(markInvalid(PAY_FIELDS, 'paymentdate', 'Payment date cannot be in the future.')); return; }
+      if (payBillDate && date < payBillDate) { focusField(markInvalid(PAY_FIELDS, 'paymentdate', 'The payment date cannot be before the bill date.')); return; }
+
+      var items = [];
+      var bad = null, badMsg = '';
+      $.each(payRows, function (i, r) {
+        if (!r.chk.checked) { return; }
+        var c = textToCents(r.amt.value);
+        if (c === null) { if (!bad) { bad = r.amt; badMsg = 'Enter a valid amount for every line.'; } return; }
+        if (c > r.balanceCents) {
+          if (!bad) { bad = r.amt; badMsg = 'Amount for ' + r.payee + ' cannot exceed the balance (' + fmt(r.balanceCents / 100) + ').'; }
+          return;
+        }
+        items.push({ itemid: r.id, amount: (c / 100).toFixed(2) });
+      });
+      if (bad) { $(bad).addClass('is-invalid').trigger('focus'); toastr.error(badMsg); return; }
+      if (!items.length) { toastr.error('Select at least one line.'); return; }
+
+      var payTotal = 0;
+      $.each(items, function (i, it) { payTotal += textToCents(it.amount); });
+      if (payBalance !== null && payTotal > payBalance) {
+        focusField(markInvalid(PAY_FIELDS, 'accountid', 'The total payment (' + fmt(payTotal / 100) + ') is more than the balance of the account (' + fmt(payBalance / 100) + ').'));
+        toastr.error('The total payment is more than the account balance.');
+        return;
+      }
+
+      payBusy = true;
+      updatePay();
+      api({
+        action: 'pay', expensebillid: $('#pBill').val(), accountid: account, payableaccountid: payable, memo: memo,
+        paymentdate: date, items: JSON.stringify(items)
+      }).done(function (res) {
+        if (res.success) {
+          toastr.success(res.message);
+          $('#payModal').modal('hide');
+          table.ajax.reload(null, false);
+          return;
+        }
+        if (res.field && PAY_FIELDS[res.field]) {
+          focusField(markInvalid(PAY_FIELDS, res.field, res.message));
+        }
+        toastr.error(res.message);
+      }).always(function () { payBusy = false; updatePay(); });
+    });
+
+    /* ================================================================
+     * VIEW MODAL (INFO and PAYMENTS tabs)
+     * ============================================================== */
+    var viewReq = 0;
+    var viewId  = 0;
+    var payDelId = 0;
+
+    function clearNode(n) { while (n.firstChild) { n.removeChild(n.firstChild); } }
+
+    function fillView(res) {
+      viewId = res.expensebillid;
+      $('#viewModalTitle').text('Expense Bill #' + res.expensebillid);
+      $('#vNumber').text('#' + res.expensebillid);
+      $('#vMemo').text(res.memo);
+      $('#vDate').text(res.billdate);
+
+      var tb = document.getElementById('vLines');
+      clearNode(tb);
+      var tAmount = 0, tPaid = 0, tDue = 0;
+      $.each(res.items, function (i, it) {
+        var tr = document.createElement('tr');
+        tr.appendChild(el('td', null, it.payee));
+        tr.appendChild(el('td', null, it.description));
+        tr.appendChild(el('td', 'text-right', fmt(it.amount)));
+        tr.appendChild(el('td', 'text-right', fmt(it.amountpaid)));
+        tr.appendChild(el('td', 'text-right', fmt(it.balance)));
+        var td = document.createElement('td');
+        td.appendChild(badgeNode(it.status));
+        tr.appendChild(td);
+        tb.appendChild(tr);
+        tAmount += Math.round(it.amount * 100);
+        tPaid   += Math.round(it.amountpaid * 100);
+        tDue    += Math.round(it.balance * 100);
+      });
+      var tf = document.getElementById('vLinesFoot');
+      clearNode(tf);
+      var ft = document.createElement('tr');
+      ft.appendChild(el('td', null, 'Total'));
+      ft.appendChild(el('td', null, ''));
+      ft.appendChild(el('td', 'text-right', fmt(tAmount / 100)));
+      ft.appendChild(el('td', 'text-right', fmt(tPaid / 100)));
+      ft.appendChild(el('td', 'text-right', fmt(tDue / 100)));
+      ft.appendChild(el('td', null, ''));
+      tf.appendChild(ft);
+
+      $('#vPayCount').text(res.payments.length);
+      var pb = document.getElementById('vPays');
+      clearNode(pb);
+      if (!res.payments.length) {
+        var er = document.createElement('tr');
+        var ec = el('td', 'text-center text-muted', 'No payments yet');
+        ec.colSpan = 7;
+        er.appendChild(ec);
+        pb.appendChild(er);
+      }
+      $.each(res.payments, function (i, p) {
+        var tr = document.createElement('tr');
+        tr.appendChild(el('td', null, '#' + p.expensepaymentid));
+        tr.appendChild(el('td', null, p.paymentdate));
+        tr.appendChild(el('td', null, p.payee));
+        tr.appendChild(el('td', null, p.description));
+        tr.appendChild(el('td', null, p.account));
+        tr.appendChild(el('td', 'text-right', fmt(p.amount)));
+        var td  = el('td', 'text-center');
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-danger act-btn';
+        btn.title = 'Delete payment';
+        btn.setAttribute('aria-label', 'Delete payment #' + p.expensepaymentid);
+        var ic = document.createElement('i');
+        ic.className = 'fas fa-trash';
+        ic.setAttribute('aria-hidden', 'true');
+        btn.appendChild(ic);
+        btn.addEventListener('click', function () { askDeletePayment(p); });
+        td.appendChild(btn);
+        tr.appendChild(td);
+        pb.appendChild(tr);
+      });
+    }
+
+    // Open (or reload) the view modal; tab = 'info' | 'pay'
+    function openView(id, tab) {
+      var req = ++viewReq;
+      api({ action: 'bill', expensebillid: id }).done(function (res) {
+        if (req !== viewReq) { return; }
+        if (!res.success) { toastr.error(res.message); return; }
+        fillView(res);
+        $(tab === 'pay' ? '#vTabPay' : '#vTabInfo').tab('show');
+        if (!$('#viewModal').hasClass('show')) { $('#viewModal').modal('show'); }
+      });
+    }
+
+    $('#expensesTable tbody').on('click', '.bill-link', function (e) { e.preventDefault(); openView(rowData(this).expensebillid, 'info'); });
+    $('#expensesTable tbody').on('click', '.btn-view', function () { openView(rowData(this).expensebillid, 'info'); });
+
+    /* ---------- Delete a payment (confirm modal over the view modal) ---------- */
+    function askDeletePayment(p) {
+      payDelId = p.expensepaymentid;
+      $('#payDelText').empty().append(
+        document.createTextNode('Delete payment '),
+        $('<b>').text('#' + p.expensepaymentid),
+        document.createTextNode(' (' + fmt(p.amount) + ', ' + (p.payee || '') + ')? This cannot be undone. Its journal entry is removed too.')
+      );
+      $('#payDelModal').modal('show');
+    }
+
+    // Closing the confirm modal must keep the scroll lock of the view modal
+    $('#payDelModal').on('hidden.bs.modal', function () {
+      if ($('#viewModal').hasClass('show')) { $('body').addClass('modal-open'); }
+    });
+
+    $('#btnConfirmPayDel').on('click', function () {
+      var $btn = $(this).prop('disabled', true);
+      api({ action: 'pay_delete', expensepaymentid: payDelId }).done(function (res) {
+        $('#payDelModal').modal('hide');
+        if (res.success) {
+          toastr.success(res.message);
+        } else {
+          toastr.error(res.message);
+        }
+        table.ajax.reload(null, false);
+        openView(viewId, 'pay');
+      }).fail(function () {
+        $('#payDelModal').modal('hide');
       }).always(function () { $btn.prop('disabled', false); });
     });
 
-    /* ---------- Delete ---------- */
+    /* ================================================================
+     * DELETE BILL
+     * ============================================================== */
     var deleteId = 0;
 
     $('#expensesTable tbody').on('click', '.btn-del', function () {
       var d = rowData(this);
-      if (!d) { return; }
-      deleteId = d.expenseid;
+      deleteId = d.expensebillid;
       $('#delText').empty().append(
-        document.createTextNode('Delete expense '),
-        $('<b>').text('#' + d.expenseid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.payee || '') + ')? This cannot be undone. Its journal entry is removed too.')
+        document.createTextNode('Delete expense bill '),
+        $('<b>').text('#' + d.expensebillid),
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.lines === 1 ? '1 line' : d.lines + ' lines') + ')? This cannot be undone. Its journal entry is removed too.')
       );
       $('#deleteModal').modal('show');
     });
 
     $('#btnConfirmDelete').on('click', function () {
       var $btn = $(this).prop('disabled', true);
-      api({ action: 'delete', expenseid: deleteId }).done(function (res) {
+      api({ action: 'delete', expensebillid: deleteId }).done(function (res) {
+        $('#deleteModal').modal('hide');
         if (res.success) {
           toastr.success(res.message);
-          table.ajax.reload(null, false);
         } else if (res.blocked) {
           toastr.warning(res.message);
         } else {
           toastr.error(res.message);
         }
-      }).always(function () {
+        table.ajax.reload(null, false);
+      }).fail(function () {
         $('#deleteModal').modal('hide');
-        $btn.prop('disabled', false);
-      });
+      }).always(function () { $btn.prop('disabled', false); });
     });
 </script>
 </body>

@@ -16,6 +16,11 @@ declare(strict_types=1);
  * Capital raises the balance of an asset account, Drawing lowers it and can never take more than
  * the balance of that account.
  *
+ * DOCUMENT FILE: every Capital or Drawing row may have one supporting document (PDF, JPG, JPEG or PNG, 5 MB maximum)
+ * saved in uploads/equity/ and stored in equity.documentfile (relative path). Edit can replace or remove it,
+ * Delete removes it from disk after the commit. SQL needed once:
+ *     ALTER TABLE `equity` ADD COLUMN `documentfile` VARCHAR(255) DEFAULT NULL AFTER `description`;
+ *
  * DOUBLE ENTRY (journalentries + journallines), posted in the same transaction as the row:
  *
  *   Capital (sourcetype 'ownercapital'):  Debit  cash / bank account (Assets)
@@ -30,7 +35,7 @@ declare(strict_types=1);
  * DT_BALANCE_SOURCES, so the journal line is what moves the cash account balance there.
  * (If you ever add the equity table to DT_BALANCE_SOURCES, change the cash line to skipbalance = 1.)
  * Profit sharing lines carry skipbalance = 0 and no cash moves.
- * Edit replaces the journal entry, Delete removes it. No schema change for Capital and Drawing: the equity account of a row is read
+ * Edit replaces the journal entry, Delete removes it. The equity account of a row is read
  * back from its journal entry (the line whose account is of type Equity).
  *
  * Profit sharing: the percentages are entered per distribution, must total exactly 100.00 and the portions are
@@ -63,6 +68,16 @@ const DT_SOURCES = ['Capital' => 'ownercapital', 'Drawing' => 'ownerdrawing'];
 
 /** journalentries.sourcetype of a profit sharing distribution. */
 const DT_PS_SOURCE = 'profitsharing';
+
+const DT_MAX_FILE_BYTES = 5 * 1024 * 1024;  // document file: 5 MB maximum
+const DT_UPLOAD_REL     = 'uploads/equity'; // relative folder stored in the database (next to pages/)
+
+/** Allowed document file types: real MIME type (finfo) => extension saved. */
+const DT_FILE_TYPES = [
+    'application/pdf' => 'pdf',
+    'image/jpeg'      => 'jpg',
+    'image/png'       => 'png',
+];
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -481,26 +496,28 @@ function dt_hundredths(int $hundredths): string
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, journal, log)
+ * 3. SHARED BUSINESS RULES (read and validate, files, load and lock, balance, journal, log)
  * ============================================================== */
 
 /**
  * Read and validate the posted equity fields (used by save, before the transaction).
+ * The uploaded document is handled by dt_save_document_file().
  *
- * @return array{id:int,holder:int,account:int,equityacc:int,type:string,amount:float,date:string,desc:?string} Clean fields (empty description becomes null).
+ * @return array{id:int,holder:int,account:int,equityacc:int,type:string,amount:float,date:string,desc:?string,removefile:bool} Clean fields (empty description becomes null).
  *
  * @throws DtFail On invalid input.
  */
 function dt_read_equity_input(): array
 {
-    $id        = max(0, (int)($_POST['equityid'] ?? 0));
-    $holder    = (int)($_POST['shareholderid'] ?? 0);
-    $account   = (int)($_POST['accountid'] ?? 0);
-    $equityAcc = (int)($_POST['equityaccountid'] ?? 0);
-    $type      = trim((string)($_POST['equitytype'] ?? ''));
-    $rawAmount = trim((string)($_POST['amount'] ?? ''));
-    $date      = trim((string)($_POST['equitydate'] ?? ''));
-    $desc      = trim((string)($_POST['description'] ?? ''));
+    $id         = max(0, (int)($_POST['equityid'] ?? 0));
+    $holder     = (int)($_POST['shareholderid'] ?? 0);
+    $account    = (int)($_POST['accountid'] ?? 0);
+    $equityAcc  = (int)($_POST['equityaccountid'] ?? 0);
+    $type       = trim((string)($_POST['equitytype'] ?? ''));
+    $rawAmount  = trim((string)($_POST['amount'] ?? ''));
+    $date       = trim((string)($_POST['equitydate'] ?? ''));
+    $desc       = trim((string)($_POST['description'] ?? ''));
+    $removeFile = ((string)($_POST['removefile'] ?? '0')) === '1';
 
     if (!in_array($type, DT_TYPES, true)) {
         throw new DtFail('Invalid type.', false, 'equitytype');
@@ -536,8 +553,118 @@ function dt_read_equity_input(): array
 
     return [
         'id' => $id, 'holder' => $holder, 'account' => $account, 'equityacc' => $equityAcc, 'type' => $type,
-        'amount' => $amount, 'date' => $date, 'desc' => $desc === '' ? null : $desc,
+        'amount' => $amount, 'date' => $date, 'desc' => $desc === '' ? null : $desc, 'removefile' => $removeFile,
     ];
+}
+
+/**
+ * Make sure uploads/equity/ exists (mode 0755) and holds its .htaccess (no listing, no script execution).
+ *
+ * @return string Absolute folder path (no trailing slash).
+ *
+ * @throws DtFail When the folder or the .htaccess cannot be created.
+ */
+function dt_ensure_upload_dir(): string
+{
+    $dir = __DIR__ . '/../' . DT_UPLOAD_REL;
+
+    if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
+        dt_log_error('[equity upload] cannot create folder ' . $dir);
+        throw new DtFail('The upload folder could not be created.', false, 'documentfile');
+    }
+
+    $htaccess = $dir . '/.htaccess';
+    if (!is_file($htaccess)) {
+        $rules = "Options -Indexes\n"
+            . "<FilesMatch \"\\.(php|php[0-9]|phtml|phar|pht|phps|cgi|pl|py|sh|asp|aspx|jsp)$\">\n"
+            . "    Require all denied\n"
+            . "</FilesMatch>\n";
+        if (file_put_contents($htaccess, $rules, LOCK_EX) === false) {
+            dt_log_error('[equity upload] cannot write ' . $htaccess);
+            throw new DtFail('The upload folder could not be secured.', false, 'documentfile');
+        }
+    }
+
+    return $dir;
+}
+
+/**
+ * Validate and save the uploaded document file (field "documentfile").
+ * Checks the upload error code, is_uploaded_file, the size and the real MIME type (finfo); the extension comes from the MIME type.
+ *
+ * @return string|null Relative path (uploads/equity/NAME.ext), or null when no file was uploaded.
+ *
+ * @throws DtFail On an invalid or unsaved file.
+ */
+function dt_save_document_file(): ?string
+{
+    $file = $_FILES['documentfile'] ?? null;
+    if (!is_array($file) || !isset($file['error']) || !is_int($file['error']) || $file['error'] === UPLOAD_ERR_NO_FILE) {
+        return null;
+    }
+
+    $tooBig = 'The file is too large (maximum 5 MB).';
+    if ($file['error'] === UPLOAD_ERR_INI_SIZE || $file['error'] === UPLOAD_ERR_FORM_SIZE) {
+        throw new DtFail($tooBig, false, 'documentfile');
+    }
+    if ($file['error'] !== UPLOAD_ERR_OK) {
+        throw new DtFail('The file could not be uploaded. Please try again.', false, 'documentfile');
+    }
+
+    $tmp = (string)($file['tmp_name'] ?? '');
+    if ($tmp === '' || !is_uploaded_file($tmp)) {
+        throw new DtFail('The file could not be uploaded. Please try again.', false, 'documentfile');
+    }
+
+    $size = filesize($tmp);
+    if ($size === false || $size <= 0) {
+        throw new DtFail('The file is empty.', false, 'documentfile');
+    }
+    if ($size > DT_MAX_FILE_BYTES) {
+        throw new DtFail($tooBig, false, 'documentfile');
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime  = $finfo->file($tmp);
+    if (!is_string($mime) || !isset(DT_FILE_TYPES[$mime])) {
+        throw new DtFail('Only PDF, JPG, JPEG or PNG files are allowed.', false, 'documentfile');
+    }
+
+    $dir    = dt_ensure_upload_dir();
+    $name   = bin2hex(random_bytes(16)) . '.' . DT_FILE_TYPES[$mime];
+    $target = $dir . '/' . $name;
+
+    if (!move_uploaded_file($tmp, $target)) {
+        dt_log_error('[equity upload] move_uploaded_file failed for ' . $target);
+        throw new DtFail('The file could not be saved. Please try again.', false, 'documentfile');
+    }
+    @chmod($target, 0644);
+
+    return DT_UPLOAD_REL . '/' . $name;
+}
+
+/**
+ * Delete a document file from disk. Only paths made by dt_save_document_file() are accepted. Failures are logged, never thrown.
+ *
+ * @param string|null $relative Relative path stored in the database (null or empty is ignored).
+ *
+ * @return void
+ */
+function dt_delete_document_file(?string $relative): void
+{
+    if ($relative === null || $relative === '') {
+        return;
+    }
+    if (preg_match('#^' . preg_quote(DT_UPLOAD_REL, '#') . '/[a-f0-9]{32}\.(pdf|jpg|png)$#', $relative) !== 1) {
+        dt_log_error('[equity upload] refused to delete unexpected path: ' . $relative);
+
+        return;
+    }
+
+    $path = __DIR__ . '/../' . $relative;
+    if (is_file($path) && !@unlink($path)) {
+        dt_log_error('[equity upload] cannot delete ' . $path);
+    }
 }
 
 /**
@@ -561,7 +688,7 @@ function dt_shareholder_name(PDO $pdo, int $id): ?string
  * @param PDO $pdo      Connection.
  * @param int $equityId Equity id.
  *
- * @return array<string,mixed> Row (equityid, shareholderid, accountid, equitytype, amount).
+ * @return array<string,mixed> Row (equityid, shareholderid, accountid, equitytype, amount, documentfile).
  *
  * @throws DtFail When not found.
  */
@@ -569,7 +696,7 @@ function dt_lock_equity(PDO $pdo, int $equityId): array
 {
     $row = dt_q(
         $pdo,
-        'SELECT equityid, shareholderid, accountid, equitytype, amount FROM equity WHERE equityid = :id FOR UPDATE',
+        'SELECT equityid, shareholderid, accountid, equitytype, amount, documentfile FROM equity WHERE equityid = :id FOR UPDATE',
         ['id' => $equityId]
     )->fetch();
     if (!is_array($row)) {
@@ -1195,7 +1322,7 @@ function dt_act_list(PDO $pdo): array
     $rows  = dt_q(
         $pdo,
         "SELECT e.equityid, e.shareholderid, s.name AS shareholdername, e.accountid,
-                a.code AS accountcode, a.accountname, e.equitytype, e.description, e.amount, e.equitydate,
+                a.code AS accountcode, a.accountname, e.equitytype, e.description, e.amount, e.equitydate, e.documentfile,
                 ea.accountid AS creditaccountid, ea.code AS creditcode, ea.accountname AS creditaccountname
            {$from} {$where}
        ORDER BY {$orderCol} {$dir}, e.equityid DESC" . $limit,
@@ -1216,6 +1343,7 @@ function dt_act_list(PDO $pdo): array
             'description'     => (string)($r['description'] ?? ''),
             'amount'          => round((float)$r['amount'], 2),
             'equitydate'      => substr((string)$r['equitydate'], 0, 10),
+            'documentfile'    => (string)($r['documentfile'] ?? ''),
         ];
     }
 
@@ -1249,93 +1377,119 @@ function dt_act_balance(PDO $pdo): array
  * Locks, in this order: the equity row being edited, then the account rows (ascending id), then the balance is read.
  * Edit: the old journal entry is deleted and a new one is posted.
  *
+ * Document file: a new file is saved before the transaction and removed again when the transaction fails;
+ * a replaced or removed old file is deleted only after the commit.
+ *
  * @param PDO $pdo Connection.
  *
  * @return array<string,mixed> Payload.
  *
- * @throws DtFail On invalid input or a broken rule.
+ * @throws DtFail On invalid input, an invalid file or a broken rule.
  */
 function dt_act_save(PDO $pdo): array
 {
-    $d = dt_read_equity_input();
+    $d       = dt_read_equity_input();
+    $newFile = dt_save_document_file();
 
-    return dt_transaction(static function (PDO $pdo) use ($d): array {
-        $currentAccount = 0;
-        if ($d['id'] > 0) {
-            $old            = dt_lock_equity($pdo, $d['id']);
-            $currentAccount = (int)$old['accountid'];
-        }
-
-        dt_lock_accounts($pdo, [$d['account'], $d['equityacc']]);
-
-        $holderName = dt_shareholder_name($pdo, $d['holder']);
-        if ($holderName === null) {
-            throw new DtFail('The selected shareholder does not exist.', false, 'shareholderid');
-        }
-        dt_check_account($pdo, $d['account'], $currentAccount);
-        dt_check_equity_account($pdo, $d['equityacc']);
-
-        if ($d['type'] === 'Drawing') {
-            $balance = dt_account_balance_cents($pdo, $d['account'], $d['id']);
-            if (dt_cents($d['amount']) > $balance) {
-                throw new DtFail('Amount exceeds the account balance (' . dt_money($balance / 100) . ').', false, 'amount');
+    try {
+        $result = dt_transaction(static function (PDO $pdo) use ($d, $newFile): array {
+            $currentAccount = 0;
+            $oldFile        = null;
+            if ($d['id'] > 0) {
+                $old            = dt_lock_equity($pdo, $d['id']);
+                $currentAccount = (int)$old['accountid'];
+                $oldFile        = (is_string($old['documentfile'] ?? null) && $old['documentfile'] !== '') ? $old['documentfile'] : null;
             }
-        }
 
-        $values = [
-            's' => $d['holder'],
-            'a' => $d['account'],
-            't' => $d['type'],
-            'm' => dt_f2($d['amount']),
-            'd' => $d['date'],
-            'n' => $d['desc'],
-        ];
+            dt_lock_accounts($pdo, [$d['account'], $d['equityacc']]);
 
-        if ($d['id'] > 0) {
-            dt_q(
+            $holderName = dt_shareholder_name($pdo, $d['holder']);
+            if ($holderName === null) {
+                throw new DtFail('The selected shareholder does not exist.', false, 'shareholderid');
+            }
+            dt_check_account($pdo, $d['account'], $currentAccount);
+            dt_check_equity_account($pdo, $d['equityacc']);
+
+            if ($d['type'] === 'Drawing') {
+                $balance = dt_account_balance_cents($pdo, $d['account'], $d['id']);
+                if (dt_cents($d['amount']) > $balance) {
+                    throw new DtFail('Amount exceeds the account balance (' . dt_money($balance / 100) . ').', false, 'amount');
+                }
+            }
+
+            $fileValue = $oldFile;
+            $cleanup   = null;
+            if ($newFile !== null) {
+                $fileValue = $newFile;
+                $cleanup   = $oldFile;
+            } elseif ($d['removefile']) {
+                $fileValue = null;
+                $cleanup   = $oldFile;
+            }
+
+            $values = [
+                's' => $d['holder'],
+                'a' => $d['account'],
+                't' => $d['type'],
+                'm' => dt_f2($d['amount']),
+                'd' => $d['date'],
+                'n' => $d['desc'],
+                'f' => $fileValue,
+            ];
+
+            if ($d['id'] > 0) {
+                dt_q(
+                    $pdo,
+                    'UPDATE equity
+                        SET shareholderid = :s, accountid = :a, equitytype = :t, amount = :m, equitydate = :d, description = :n, documentfile = :f
+                      WHERE equityid = :id',
+                    $values + ['id' => $d['id']]
+                );
+                $rowId = $d['id'];
+                dt_journal_delete($pdo, $rowId);
+            } else {
+                dt_q(
+                    $pdo,
+                    'INSERT INTO equity (shareholderid, accountid, equitytype, amount, equitydate, description, documentfile)
+                     VALUES (:s, :a, :t, :m, :d, :n, :f)',
+                    $values
+                );
+                $rowId = (int)$pdo->lastInsertId();
+            }
+
+            // Double entry. Capital: Debit cash, Credit equity. Drawing: Debit equity, Credit cash.
+            dt_journal_post(
                 $pdo,
-                'UPDATE equity
-                    SET shareholderid = :s, accountid = :a, equitytype = :t, amount = :m, equitydate = :d, description = :n
-                  WHERE equityid = :id',
-                $values + ['id' => $d['id']]
+                $d['type'],
+                $rowId,
+                $d['date'],
+                $d['type'] . ' #' . $rowId . ($d['type'] === 'Capital' ? ' from ' : ' by ') . $holderName,
+                $d['account'],
+                $d['equityacc'],
+                dt_f2($d['amount'])
             );
-            $rowId = $d['id'];
-            dt_journal_delete($pdo, $rowId);
-        } else {
-            dt_q(
-                $pdo,
-                'INSERT INTO equity (shareholderid, accountid, equitytype, amount, equitydate, description)
-                 VALUES (:s, :a, :t, :m, :d, :n)',
-                $values
-            );
-            $rowId = (int)$pdo->lastInsertId();
-        }
 
-        // Double entry. Capital: Debit cash, Credit equity. Drawing: Debit equity, Credit cash.
-        dt_journal_post(
-            $pdo,
-            $d['type'],
-            $rowId,
-            $d['date'],
-            $d['type'] . ' #' . $rowId . ($d['type'] === 'Capital' ? ' from ' : ' by ') . $holderName,
-            $d['account'],
-            $d['equityacc'],
-            dt_f2($d['amount'])
-        );
+            if ($d['id'] > 0) {
+                dt_log_equity($pdo, 'Update', dt_equity_text($d['type'], 'updated', $d['amount'], $holderName));
 
-        if ($d['id'] > 0) {
-            dt_log_equity($pdo, 'Update', dt_equity_text($d['type'], 'updated', $d['amount'], $holderName));
+                return ['payload' => ['success' => true, 'message' => $d['type'] . ' updated successfully.'], 'cleanup' => $cleanup];
+            }
+            dt_log_equity($pdo, 'Add', dt_equity_text($d['type'], 'added', $d['amount'], $holderName));
 
-            return ['success' => true, 'message' => $d['type'] . ' updated successfully.'];
-        }
-        dt_log_equity($pdo, 'Add', dt_equity_text($d['type'], 'added', $d['amount'], $holderName));
+            return ['payload' => ['success' => true, 'message' => $d['type'] . ' added successfully.'], 'cleanup' => $cleanup];
+        });
+    } catch (Throwable $e) {
+        dt_delete_document_file($newFile); // no orphan file after a failed save
+        throw $e;
+    }
 
-        return ['success' => true, 'message' => $d['type'] . ' added successfully.'];
-    });
+    dt_delete_document_file($result['cleanup']); // old file goes only after the commit
+
+    return $result['payload'];
 }
 
 /**
- * Delete an equity row with its journal entry (one transaction). Always allowed.
+ * Delete an equity row with its journal entry (one transaction). Always allowed. Its document file is deleted after the commit.
  *
  * @param PDO $pdo Connection.
  *
@@ -1347,17 +1501,22 @@ function dt_act_delete(PDO $pdo): array
 {
     $equityId = max(0, (int)($_POST['equityid'] ?? 0));
 
-    return dt_transaction(static function (PDO $pdo) use ($equityId): array {
+    $result = dt_transaction(static function (PDO $pdo) use ($equityId): array {
         $r          = dt_lock_equity($pdo, $equityId);
         $type       = (string)$r['equitytype'];
         $holderName = dt_shareholder_name($pdo, (int)$r['shareholderid']) ?? '';
+        $file       = (is_string($r['documentfile'] ?? null) && $r['documentfile'] !== '') ? $r['documentfile'] : null;
 
         dt_journal_delete($pdo, $equityId);
         dt_q($pdo, 'DELETE FROM equity WHERE equityid = :id', ['id' => $equityId]);
         dt_log_equity($pdo, 'Delete', dt_equity_text($type, 'deleted', $r['amount'], $holderName));
 
-        return ['success' => true, 'message' => $type . ' deleted successfully.'];
+        return ['payload' => ['success' => true, 'message' => $type . ' deleted successfully.'], 'cleanup' => $file];
     });
+
+    dt_delete_document_file($result['cleanup']); // file goes only after the commit
+
+    return $result['payload'];
 }
 
 /**
@@ -1716,6 +1875,9 @@ function dt_handle_post(): never
                 dt_json(dt_fail('The selected owner or account no longer exists.'));
             }
         }
+        if ($e->getCode() === '42S22' && $action === 'save') {
+            dt_json(dt_fail('The equity table has no documentfile column. Run the ALTER TABLE SQL first.'), 500);
+        }
         dt_json(dt_fail('Server error. Please try again.'), 500);
     } catch (Throwable $e) {
         dt_log_error('[equity ' . $action . '] ' . dt_describe_throwable($e));
@@ -1995,6 +2157,10 @@ body.enlarged .brand-text { display: none; }
 .form-control:disabled { background: var(--surface); }
 .form-control.is-invalid { border-color: var(--danger); background-image: none; padding-right: 10px; }
 .form-control.is-invalid:focus { box-shadow: 0 0 0 2px rgba(157, 29, 34, 0.3); }
+.form-control-file { font-size: 14px; max-width: 100%; }
+.form-control-file.is-invalid { outline: 2px solid var(--danger); outline-offset: 2px; }
+.file-note { font-size: 13px; color: var(--muted); }
+.current-file { font-size: 14px; color: var(--text); word-break: break-all; }
 .invalid-feedback { color: var(--danger); font-size: 13px; font-weight: 500; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
@@ -2084,7 +2250,7 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .toast-close-button { color: #ffffff; text-shadow: none; }
 
 /* ===== Widths ===== */
-.px60 { width: 60px; } .px120 { width: 120px; }
+.px60 { width: 60px; } .px90 { width: 90px; } .px120 { width: 120px; }
 
 /* ===== Footer and scroll-to-top ===== */
 .footer { border-top: 1px solid rgba(112, 112, 112, 0.2); text-align: center; padding: 19px 30px 20px; color: var(--muted); }
@@ -2283,6 +2449,7 @@ function dt_render_equity_table(string $tableId, string $amountHeader, string $a
                           <th>Description</th>
                           <th class="text-right"><?= dt_e($amountHeader) ?></th>
                           <th>Date</th>
+                          <th class="px90 text-center">Document</th>
                           <th class="px120 text-center">Action</th>
                         </tr>
                       </thead>
@@ -2378,7 +2545,7 @@ function dt_modal_equity(array $holders, array $accounts, array $equityAccs, str
     ?>
   <div class="modal fade" id="equityModal" tabindex="-1" role="dialog" aria-labelledby="equityModalTitle" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered" role="document">
-      <form class="modal-content" id="equityForm" novalidate autocomplete="off">
+      <form class="modal-content" id="equityForm" novalidate autocomplete="off" enctype="multipart/form-data">
         <div class="modal-header">
           <h5 class="modal-title" id="equityModalTitle">Add Capital</h5>
           <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
@@ -2442,10 +2609,23 @@ function dt_modal_equity(array $holders, array $accounts, array $equityAccs, str
               <div class="invalid-feedback" id="eDateFb">Date is required.</div>
             </div>
           </div>
-          <div class="form-group mb-0">
+          <div class="form-group">
             <label for="eDesc">Description</label>
             <input type="text" class="form-control" id="eDesc" maxlength="<?= DT_MAX_DESC ?>">
             <div class="invalid-feedback" id="eDescFb">The description is too long.</div>
+          </div>
+          <div class="form-group mb-0">
+            <label for="eFile">Document file</label>
+            <div id="eCurrent" class="current-file mb-1" hidden>
+              Current file: <span id="eCurrentName"></span>
+              <div class="custom-control custom-checkbox mt-1">
+                <input type="checkbox" class="custom-control-input" id="eRemoveFile">
+                <label class="custom-control-label" for="eRemoveFile">Remove file</label>
+              </div>
+            </div>
+            <input type="file" class="form-control-file" id="eFile" accept=".pdf,.jpg,.jpeg,.png" aria-describedby="eFileNote eFileFb">
+            <div class="file-note" id="eFileNote">Proof of the investment or drawing. PDF, JPG, JPEG or PNG, maximum 5 MB.</div>
+            <div class="invalid-feedback" id="eFileFb">Only PDF, JPG, JPEG or PNG files are allowed.</div>
           </div>
         </div>
         <div class="modal-footer">
@@ -2496,7 +2676,8 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
               <label for="psRetained">Retained Earnings Account (Debit) <span class="req">*</span></label>
               <select class="form-control" id="psRetained" required>
                 <option value="">Select account</option>
-                <?php foreach ($equityAccs as $a): ?>
+                <?php foreach ($equityAccs as $a):
+                    if (stripos((string)$a['accountname'] . ' ' . (string)$a['code'], 'retained') === false) { continue; } ?>
                   <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
                 <?php endforeach; ?>
               </select>
@@ -2540,7 +2721,8 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
                   <td>
                     <select class="form-control ps-acc" disabled aria-label="Investment account of <?= dt_e($h['name']) ?>">
                       <option value="">Select account</option>
-                      <?php foreach ($equityAccs as $a): ?>
+                      <?php foreach ($equityAccs as $a):
+                          if (stripos((string)$a['accountname'], 'investment') === false) { continue; } ?>
                         <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
                       <?php endforeach; ?>
                     </select>
@@ -2768,6 +2950,7 @@ $cfg = [
     'defaultEquity' => $equityData['defaults'],
     'defaultRetained' => dt_default_retained($equityData['accounts']),
     'paneType' => ['capital' => 'Capital', 'drawing' => 'Drawing', 'profitsharing' => 'ProfitSharing'],
+    'maxFile' => DT_MAX_FILE_BYTES,
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
@@ -2891,6 +3074,7 @@ $n         = dt_n();
     var URL_SELF = CFG.self;
     var TODAY = CFG.today;
     var PANE_TYPE = CFG.paneType;
+    var MAX_FILE = CFG.maxFile;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
@@ -2928,6 +3112,12 @@ $n         = dt_n();
       return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' }).fail(apiFail);
     }
 
+    // POST helper for multipart/form-data (file upload): the caller passes a FormData; CSRF is added here
+    function apiForm(fd) {
+      fd.append('csrf_token', CSRF);
+      return $.ajax({ url: URL_SELF, type: 'POST', data: fd, processData: false, contentType: false, dataType: 'json' }).fail(apiFail);
+    }
+
     /* ---------- Safe sessionStorage (storage can be blocked) ---------- */
     function ssGet(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
     function ssSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
@@ -2962,7 +3152,7 @@ $n         = dt_n();
     /* ---------- Tables ---------- */
     var tables = {};      // Capital, Drawing and ProfitSharing (all server-side), created lazily
 
-    // Exported columns: 1 equity, 2 shareholder, 3 cash account, 4 equity account, 5 description, 6 amount, 7 date
+    // Exported columns: 1 equity, 2 shareholder, 3 cash account, 4 equity account, 5 description, 6 amount, 7 date (the document and action columns are not exported)
     function equityButtons(label) {
       var base = {
         className: 'btn btn-secondary btn-sm',
@@ -3048,6 +3238,13 @@ $n         = dt_n();
           { data: 'description',     render: function (d) { return esc(d); } },
           { data: 'amount', className: 'text-right', render: function (d) { return esc(fmt(d)); } },
           { data: 'equitydate',      render: function (d) { return esc(d); } },
+          {
+            data: 'documentfile', orderable: false, searchable: false, className: 'text-center',
+            render: function (d) {
+              if (!d) { return '<span class="text-muted">No file</span>'; }
+              return '<a class="btn btn-secondary act-btn" href="' + encodeURI('../' + d) + '" target="_blank" rel="noopener"><i class="fas fa-file-alt" aria-hidden="true"></i> View</a>';
+            }
+          },
           {
             data: null, orderable: false, searchable: false, className: 'text-center',
             render: function () {
@@ -3185,7 +3382,8 @@ $n         = dt_n();
       equitytype: '#eType',
       amount: '#eAmount',
       equitydate: '#eDate',
-      description: '#eDesc'
+      description: '#eDesc',
+      documentfile: '#eFile'
     };
     var PS_FIELDS = {
       profitsharingdate: '#psDate',
@@ -3215,6 +3413,39 @@ $n         = dt_n();
     $('#psDate, #psDesc').on('input change', function () { $(this).removeClass('is-invalid'); });
 
     /* ================= Equity modal (Capital / Drawing) ================= */
+
+    var FILE_TYPE_MSG = 'Only PDF, JPG, JPEG or PNG files are allowed.';
+    var FILE_SIZE_MSG = 'The file is too large (maximum 5 MB).';
+
+    /* Client-side file check (type by extension, size). The server checks the real MIME type again. */
+    function fileProblem(file) {
+      if (!file) { return ''; }
+      if (!/\.(pdf|jpe?g|png)$/i.test(file.name)) { return FILE_TYPE_MSG; }
+      if (file.size > MAX_FILE) { return FILE_SIZE_MSG; }
+      if (file.size <= 0) { return 'The file is empty.'; }
+      return '';
+    }
+
+    $('#eFile').on('change', function () {
+      $(this).removeClass('is-invalid');
+      var problem = fileProblem(this.files[0]);
+      if (problem) {
+        markInvalid(EQ_FIELDS, 'documentfile', problem);
+        this.value = '';
+      }
+    });
+
+    /* Current document of the row being edited (name and "Remove file" checkbox) */
+    function showCurrentFile(path) {
+      $('#eRemoveFile').prop('checked', false);
+      if (path) {
+        $('#eCurrentName').text(String(path).split('/').pop());
+        $('#eCurrent').prop('hidden', false);
+      } else {
+        $('#eCurrentName').text('');
+        $('#eCurrent').prop('hidden', true);
+      }
+    }
 
     /* Balance of the chosen account (late answers are ignored with a request counter) */
     var balReq = 0;
@@ -3278,6 +3509,7 @@ $n         = dt_n();
       setSelect($('#eAccount'), '');
       setSelect($('#eEquityAcc'), CFG.defaultEquity[type] || '');
       $('#eDate').val(TODAY);
+      showCurrentFile('');
       toggleBalance();
       setEquityTitle();
       setEquityLabels();
@@ -3301,6 +3533,7 @@ $n         = dt_n();
       $('#eAmount').val(Number(d.amount).toFixed(2));
       $('#eDate').val(d.equitydate);
       $('#eDesc').val(d.description || '');
+      showCurrentFile(d.documentfile);
       toggleBalance();
       setEquityTitle();
       setEquityLabels();
@@ -3317,6 +3550,7 @@ $n         = dt_n();
       var equityAcc = $('#eEquityAcc').val();
       var amount    = parseFloat($('#eAmount').val());
       var date      = $('#eDate').val();
+      var file      = $('#eFile')[0].files[0] || null;
 
       if (!holder)                      { focusField(markInvalid(EQ_FIELDS, 'shareholderid')); return; }
       if (!account)                     { focusField(markInvalid(EQ_FIELDS, 'accountid')); return; }
@@ -3325,18 +3559,24 @@ $n         = dt_n();
       if (isNaN(amount) || amount <= 0) { focusField(markInvalid(EQ_FIELDS, 'amount')); return; }
       if (!date)                        { focusField(markInvalid(EQ_FIELDS, 'equitydate')); return; }
 
+      var problem = fileProblem(file);
+      if (problem) { focusField(markInvalid(EQ_FIELDS, 'documentfile', problem)); return; }
+
+      var fd = new FormData();
+      fd.append('action', 'save');
+      fd.append('equityid', $('#eId').val());
+      fd.append('equitytype', $('#eType').val());
+      fd.append('shareholderid', holder);
+      fd.append('accountid', account);
+      fd.append('equityaccountid', equityAcc);
+      fd.append('amount', $('#eAmount').val());
+      fd.append('equitydate', date);
+      fd.append('description', $.trim($('#eDesc').val()));
+      fd.append('removefile', $('#eRemoveFile').is(':checked') ? '1' : '0');
+      if (file) { fd.append('documentfile', file); }
+
       var $btn = $('#btnSaveEquity').prop('disabled', true);
-      api({
-        action: 'save',
-        equityid: $('#eId').val(),
-        equitytype: $('#eType').val(),
-        shareholderid: holder,
-        accountid: account,
-        equityaccountid: equityAcc,
-        amount: $('#eAmount').val(),
-        equitydate: date,
-        description: $.trim($('#eDesc').val())
-      }).done(function (res) {
+      apiForm(fd).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
           $('#equityModal').modal('hide');
@@ -3688,7 +3928,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete ' + String(d.equitytype).toLowerCase() + ' '),
         $('<b>').text('#' + d.equityid),
-        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.shareholdername || '') + ')? This cannot be undone. Its journal entry is removed too.')
+        document.createTextNode(' (' + fmt(d.amount) + ', ' + (d.shareholdername || '') + ')? This cannot be undone. Its journal entry' + (d.documentfile ? ' and its document file are' : ' is') + ' removed too.')
       );
       $('#deleteModal').modal('show');
     });
