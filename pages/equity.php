@@ -8,29 +8,36 @@ declare(strict_types=1);
  * Bushra Farming and Livestock: Owner's Equity (sidebar > Accounting > Owner's Equity).
  *
  * Three tabs: Capital (money the shareholders put into the business), Drawing (money they take out)
- * and Shares (the percentage each owner or group of owners holds).
- * One page, seven AJAX actions (POST, JSON): list (server-side DataTable), balance, save, delete,
- * listshares, saveshare, deleteshare.
+ * and Profit Sharing (profit moved from Retained Earnings to the investment account of each owner).
+ * One page, nine AJAX actions (POST, JSON): list (server-side DataTable), balance, save, delete,
+ * listps (server-side DataTable), getps, psbalance, saveps, deleteps.
  * Shareholders and accounts are rendered by PHP on GET.
  *
  * Capital raises the balance of an asset account, Drawing lowers it and can never take more than
- * the balance of that account. Shares can never add up to more than 100.00 percent.
+ * the balance of that account.
  *
- * DOUBLE ENTRY (journalentries + journallines), posted in the same transaction as the Capital / Drawing row:
+ * DOUBLE ENTRY (journalentries + journallines), posted in the same transaction as the row:
  *
  *   Capital (sourcetype 'ownercapital'):  Debit  cash / bank account (Assets)
  *                                         Credit Owner's Capital account (Equity)
  *   Drawing (sourcetype 'ownerdrawing'):  Debit  Owner's Drawing account (Equity)
  *                                         Credit cash / bank account (Assets)
+ *   Profit sharing (sourcetype 'profitsharing', sourceid = profitsharingid), one pair of lines per owner portion:
+ *                                         Debit  Retained Earnings account (Equity)
+ *                                         Credit investment account of the owner (Equity)
  *
- * Both lines carry skipbalance = 0: pages/chartofaccounts.php does NOT count the equity table in its
+ * Capital and Drawing lines carry skipbalance = 0: pages/chartofaccounts.php does NOT count the equity table in its
  * DT_BALANCE_SOURCES, so the journal line is what moves the cash account balance there.
  * (If you ever add the equity table to DT_BALANCE_SOURCES, change the cash line to skipbalance = 1.)
- * Edit replaces the journal entry, Delete removes it. No schema change: the equity account of a row is read
+ * Profit sharing lines carry skipbalance = 0 and no cash moves.
+ * Edit replaces the journal entry, Delete removes it. No schema change for Capital and Drawing: the equity account of a row is read
  * back from its journal entry (the line whose account is of type Equity).
- * Shares have no accounting entry.
  *
- * This page writes to equity, shareholdershares, journalentries, journallines and activitylogs.
+ * Profit sharing: the percentages are entered per distribution, must total exactly 100.00 and the portions are
+ * calculated in cents with the largest remainder rule, so they add up exactly to the total.
+ * The total can never be more than the Retained Earnings balance (credit minus debit of its journal lines).
+ *
+ * This page writes to equity, profitsharings, profitsharingdetails, journalentries, journallines and activitylogs.
  *
  * LOGIN REQUIRED: dt_require_login() and dt_require_permission(7, 6). Single tenant: no agency id.
  * ---------------------------------------------------------------
@@ -47,14 +54,15 @@ require_once __DIR__ . '/../db.php';
  * ============================================================== */
 
 const DT_MAX_DESC   = 255;
-const DT_MAX_NOTE   = 255;
-const DT_MAX_GROUP  = 150;
 const DT_MAX_AMOUNT = 1000000000;
 const DT_MAX_PAGE   = 1000;
 const DT_TYPES      = ['Capital', 'Drawing'];
 
 /** journalentries.sourcetype (varchar(20)) per equity type. */
 const DT_SOURCES = ['Capital' => 'ownercapital', 'Drawing' => 'ownerdrawing'];
+
+/** journalentries.sourcetype of a profit sharing distribution. */
+const DT_PS_SOURCE = 'profitsharing';
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -473,7 +481,7 @@ function dt_hundredths(int $hundredths): string
 }
 
 /* ================================================================
- * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, journal, shares, log)
+ * 3. SHARED BUSINESS RULES (read and validate, load and lock, balance, journal, log)
  * ============================================================== */
 
 /**
@@ -572,7 +580,7 @@ function dt_lock_equity(PDO $pdo, int $equityId): array
 }
 
 /**
- * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction, after the equity row is locked.
+ * Lock account rows FOR UPDATE, always in ascending id order. Call inside a transaction, after the header or equity row is locked.
  *
  * @param PDO       $pdo Connection.
  * @param list<int> $ids Account ids (any order, duplicates and zeros are ignored).
@@ -776,106 +784,6 @@ function dt_journal_post(PDO $pdo, string $type, int $equityId, string $date, st
 }
 
 /**
- * Read and validate the posted share fields (used by saveshare, before the transaction).
- *
- * @return array{id:int,holder:int,group:?string,pct:int,note:?string} Clean fields (pct in hundredths, empty values become null).
- *
- * @throws DtFail On invalid input.
- */
-function dt_read_share_input(): array
-{
-    $id        = max(0, (int)($_POST['shareid'] ?? 0));
-    $holder    = max(0, (int)($_POST['shareholderid'] ?? 0));
-    $group     = trim((string)($_POST['groupname'] ?? ''));
-    $rawPct    = trim((string)($_POST['sharepercent'] ?? ''));
-    $note      = trim((string)($_POST['note'] ?? ''));
-
-    if (($holder > 0) === ($group !== '')) {
-        throw new DtFail('Choose a shareholder or write a group name.', false, 'shareholderid');
-    }
-    if (mb_strlen($group) > DT_MAX_GROUP) {
-        throw new DtFail('The group name is too long (maximum ' . DT_MAX_GROUP . ' characters).', false, 'groupname');
-    }
-    if ($rawPct === '' || !is_numeric($rawPct)) {
-        throw new DtFail('Percentage must be between 0.01 and 100.', false, 'sharepercent');
-    }
-    $pct = dt_cents($rawPct);
-    if ($pct < 1 || $pct > 10000) {
-        throw new DtFail('Percentage must be between 0.01 and 100.', false, 'sharepercent');
-    }
-    if (mb_strlen($note) > DT_MAX_NOTE) {
-        throw new DtFail('The note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
-    }
-
-    return [
-        'id' => $id, 'holder' => $holder, 'group' => $group === '' ? null : $group,
-        'pct' => $pct, 'note' => $note === '' ? null : $note,
-    ];
-}
-
-/**
- * Load and lock (FOR UPDATE) a share row. Call inside a transaction.
- *
- * @param PDO $pdo     Connection.
- * @param int $shareId Share id.
- *
- * @return array<string,mixed> Row (shareid, shareholderid, groupname, sharepercent).
- *
- * @throws DtFail When not found.
- */
-function dt_lock_share(PDO $pdo, int $shareId): array
-{
-    $row = dt_q(
-        $pdo,
-        'SELECT shareid, shareholderid, groupname, sharepercent FROM shareholdershares WHERE shareid = :id FOR UPDATE',
-        ['id' => $shareId]
-    )->fetch();
-    if (!is_array($row)) {
-        throw new DtFail('Share not found.');
-    }
-
-    return $row;
-}
-
-/**
- * Lock ALL share rows (ordered by id) and return the sum of their percentages in hundredths, leaving out one row.
- *
- * @param PDO $pdo     Connection.
- * @param int $exclude Share id left out of the sum (0 = none).
- *
- * @return int Sum in hundredths.
- */
-function dt_locked_share_total(PDO $pdo, int $exclude): int
-{
-    $total = 0;
-    $rows  = dt_q($pdo, 'SELECT shareid, sharepercent FROM shareholdershares ORDER BY shareid FOR UPDATE')->fetchAll();
-    foreach ($rows as $r) {
-        if ((int)$r['shareid'] !== $exclude) {
-            $total += dt_cents($r['sharepercent']);
-        }
-    }
-
-    return $total;
-}
-
-/**
- * Name shown for a share row: the shareholder name, or the group name.
- *
- * @param PDO                 $pdo Connection.
- * @param array<string,mixed> $row Share row (shareholderid, groupname).
- *
- * @return string Holder name.
- */
-function dt_share_holder_name(PDO $pdo, array $row): string
-{
-    if ($row['shareholderid'] !== null) {
-        return dt_shareholder_name($pdo, (int)$row['shareholderid']) ?? '';
-    }
-
-    return (string)($row['groupname'] ?? '');
-}
-
-/**
  * Activity text of an equity record: "Capital added: 1,200.00 from Ali" / "Drawing deleted: 50.00 by Ali".
  *
  * @param string $type   Capital | Drawing.
@@ -907,6 +815,316 @@ function dt_log_equity(PDO $pdo, string $action, string $text): void
         'INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
         ['u' => $uid > 0 ? $uid : null, 'a' => $action, 'd' => mb_substr($text, 0, 255)]
     );
+}
+
+/* ---------- Profit sharing ---------- */
+
+/**
+ * Read and validate the posted profit sharing fields (used by saveps, before the transaction).
+ * Only the participating owners are posted: owners[i][shareholderid], owners[i][percent], owners[i][accountid].
+ *
+ * @return array{id:int,date:string,amount:float,retained:int,desc:?string,owners:list<array{holder:int,pct:int,account:int}>} Clean fields (pct in hundredths).
+ *
+ * @throws DtFail On invalid input.
+ */
+function dt_read_ps_input(): array
+{
+    $id        = max(0, (int)($_POST['profitsharingid'] ?? 0));
+    $date      = trim((string)($_POST['profitsharingdate'] ?? ''));
+    $rawAmount = trim((string)($_POST['totalamount'] ?? ''));
+    $retained  = (int)($_POST['retainedaccountid'] ?? 0);
+    $desc      = trim((string)($_POST['description'] ?? ''));
+    $rawOwners = $_POST['owners'] ?? [];
+
+    if (!dt_valid_date($date)) {
+        throw new DtFail('A valid date is required.', false, 'profitsharingdate');
+    }
+    if ($rawAmount === '' || !is_numeric($rawAmount)) {
+        throw new DtFail('Total amount is required.', false, 'totalamount');
+    }
+    $amount = round((float)$rawAmount, 2);
+    if ($amount <= 0) {
+        throw new DtFail('Total amount must be greater than 0.', false, 'totalamount');
+    }
+    if ($amount >= DT_MAX_AMOUNT) {
+        throw new DtFail('Total amount is too large.', false, 'totalamount');
+    }
+    if ($retained <= 0) {
+        throw new DtFail('Retained Earnings account is required.', false, 'retainedaccountid');
+    }
+    if (mb_strlen($desc) > DT_MAX_DESC) {
+        throw new DtFail('The description is too long (maximum ' . DT_MAX_DESC . ' characters).', false, 'description');
+    }
+    if (!is_array($rawOwners) || $rawOwners === []) {
+        throw new DtFail('Select at least one owner.', false, 'owners');
+    }
+
+    $owners   = [];
+    $pctTotal = 0;
+    foreach ($rawOwners as $row) {
+        if (!is_array($row)) {
+            throw new DtFail('Invalid owner row.', false, 'owners');
+        }
+        $holder = (int)($row['shareholderid'] ?? 0);
+        if ($holder <= 0) {
+            throw new DtFail('Invalid owner row.', false, 'owners');
+        }
+        if (isset($owners[$holder])) {
+            throw new DtFail('An owner can appear only once in a distribution.', false, 'owners');
+        }
+        $rawPct  = trim((string)($row['percent'] ?? ''));
+        $account = (int)($row['accountid'] ?? 0);
+        if ($rawPct === '' || !is_numeric($rawPct)) {
+            throw new DtFail('Percentage must be between 0.01 and 100.', false, 'ownerpct:' . $holder);
+        }
+        $pct = dt_cents($rawPct);
+        if ($pct < 1 || $pct > 10000) {
+            throw new DtFail('Percentage must be between 0.01 and 100.', false, 'ownerpct:' . $holder);
+        }
+        if ($account <= 0) {
+            throw new DtFail('Select an investment account for this owner.', false, 'owneracc:' . $holder);
+        }
+        if ($account === $retained) {
+            throw new DtFail('The Retained Earnings account must be different from every investment account.', false, 'owneracc:' . $holder);
+        }
+        $owners[$holder] = ['holder' => $holder, 'pct' => $pct, 'account' => $account];
+        $pctTotal       += $pct;
+    }
+    if ($pctTotal !== 10000) {
+        throw new DtFail('The percentages total ' . dt_hundredths($pctTotal) . '%. They must total exactly 100.00%.', false, 'owners');
+    }
+
+    return [
+        'id' => $id, 'date' => $date, 'amount' => $amount, 'retained' => $retained,
+        'desc' => $desc === '' ? null : $desc, 'owners' => array_values($owners),
+    ];
+}
+
+/**
+ * Split a total in cents by percentages in hundredths with the largest remainder rule.
+ * The portions always add up exactly to the total. On equal remainders the first owner in the list wins.
+ *
+ * @param int                $totalCents Total in cents.
+ * @param array<int,int>     $percents   Percentage in hundredths per key (the values add up to 10000).
+ *
+ * @return array<int,int> Portion in cents per key.
+ */
+function dt_split_cents(int $totalCents, array $percents): array
+{
+    $out   = [];
+    $rems  = [];
+    $given = 0;
+    foreach ($percents as $key => $pct) {
+        $product     = $totalCents * $pct;
+        $out[$key]   = intdiv($product, 10000);
+        $rems[$key]  = $product % 10000;
+        $given      += $out[$key];
+    }
+
+    $left = $totalCents - $given;
+    if ($left > 0) {
+        $keys = array_keys($rems);
+        $pos  = array_flip($keys);
+        usort($keys, static fn ($a, $b): int => ($rems[$b] <=> $rems[$a]) ?: ($pos[$a] <=> $pos[$b]));
+        foreach (array_slice($keys, 0, $left) as $key) {
+            $out[$key]++;
+        }
+    }
+
+    return $out;
+}
+
+/**
+ * Load and lock (FOR UPDATE) a profit sharing header. Call inside a transaction.
+ *
+ * @param PDO $pdo Connection.
+ * @param int $id  Profit sharing id.
+ *
+ * @return array<string,mixed> Row (profitsharingid, totalamount).
+ *
+ * @throws DtFail When not found.
+ */
+function dt_lock_ps(PDO $pdo, int $id): array
+{
+    $row = dt_q(
+        $pdo,
+        'SELECT profitsharingid, totalamount FROM profitsharings WHERE profitsharingid = :id FOR UPDATE',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Record not found.');
+    }
+
+    return $row;
+}
+
+/**
+ * Check that an account used by a profit sharing exists, is ON, is of type Equity and is a posting (leaf) account.
+ *
+ * @param PDO    $pdo       Connection.
+ * @param int    $accountId Account id.
+ * @param string $field     Field name returned on failure.
+ * @param string $label     Name of the account in the messages.
+ *
+ * @return void
+ *
+ * @throws DtFail When the account is not valid.
+ */
+function dt_check_ps_account(PDO $pdo, int $accountId, string $field, string $label): void
+{
+    $row = dt_q(
+        $pdo,
+        'SELECT a.accounttype, a.status, (SELECT COUNT(*) FROM accounts c WHERE c.parentaccountid = a.accountid) AS kids
+           FROM accounts a WHERE a.accountid = :id',
+        ['id' => $accountId]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('The ' . $label . ' does not exist.', false, $field);
+    }
+    if (strtoupper((string)$row['status']) !== 'ON') {
+        throw new DtFail('The ' . $label . ' is OFF in the Chart of Accounts.', false, $field);
+    }
+    if ((string)$row['accounttype'] !== 'Equity') {
+        throw new DtFail('The ' . $label . ' must be an Equity account.', false, $field);
+    }
+    if ((int)$row['kids'] > 0) {
+        throw new DtFail('The ' . $label . ' is a group account. Select one of its sub-accounts.', false, $field);
+    }
+}
+
+/**
+ * Available Retained Earnings in cents: credit minus debit of the account in journallines,
+ * leaving out the journal entry of the distribution being edited. The balance may be negative.
+ *
+ * @param PDO $pdo       Connection.
+ * @param int $accountId Retained Earnings account id.
+ * @param int $exclude   Profit sharing id left out (0 = none).
+ *
+ * @return int Balance in cents.
+ *
+ * @throws DtFail When the journal tables are missing.
+ */
+function dt_retained_balance_cents(PDO $pdo, int $accountId, int $exclude): int
+{
+    try {
+        return (int)dt_q(
+            $pdo,
+            'SELECT CAST(ROUND(COALESCE(SUM(l.credit - l.debit), 0) * 100, 0) AS SIGNED)
+               FROM journallines l
+               JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE l.accountid = :a AND NOT (e.sourcetype = :t AND e.sourceid = :s)',
+            ['a' => $accountId, 't' => DT_PS_SOURCE, 's' => $exclude]
+        )->fetchColumn();
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[profit sharing balance] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first.');
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Remove the journal entry (and its lines) of a profit sharing. A missing journal table is logged and skipped.
+ *
+ * @param PDO $pdo Connection.
+ * @param int $id  Profit sharing id.
+ *
+ * @return void
+ *
+ * @throws PDOException On a database error other than a missing table or column.
+ */
+function dt_ps_journal_delete(PDO $pdo, int $id): void
+{
+    $params = ['t' => DT_PS_SOURCE, 's' => $id];
+    try {
+        dt_q(
+            $pdo,
+            'DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE e.sourcetype = :t AND e.sourceid = :s',
+            $params
+        );
+        dt_q($pdo, 'DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s', $params);
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[profit sharing journal delete] skipped: ' . dt_describe_throwable($e));
+
+            return;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Post the balanced double entry of a profit sharing (inside the same transaction).
+ * Per owner portion: Debit Retained Earnings, Credit the investment account of the owner. All lines skipbalance = 0.
+ * Total debits must equal total credits and the total of the distribution, otherwise nothing is saved.
+ *
+ * @param PDO                                      $pdo         Connection.
+ * @param int                                      $id          Profit sharing id.
+ * @param string                                   $date        Entry date (Y-m-d).
+ * @param string                                   $description Text.
+ * @param int                                      $retained    Retained Earnings account id.
+ * @param list<array{account:int,cents:int}>       $portions    Investment account and portion in cents of every owner.
+ * @param int                                      $totalCents  Total of the distribution in cents.
+ *
+ * @return void
+ *
+ * @throws DtFail When the entry is not balanced or the journal tables are missing.
+ */
+function dt_ps_journal_post(PDO $pdo, int $id, string $date, string $description, int $retained, array $portions, int $totalCents): void
+{
+    $lines   = [];
+    $debits  = 0;
+    $credits = 0;
+    foreach ($portions as $p) {
+        $lines[]  = ['account' => $retained, 'debit' => $p['cents'], 'credit' => 0];
+        $lines[]  = ['account' => $p['account'], 'debit' => 0, 'credit' => $p['cents']];
+    }
+    foreach ($lines as $l) {
+        $debits  += $l['debit'];
+        $credits += $l['credit'];
+    }
+    if ($debits !== $credits || $debits !== $totalCents) {
+        throw new DtFail('The journal entry is not balanced. Nothing was saved.');
+    }
+
+    try {
+        dt_q(
+            $pdo,
+            'INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+            ['d' => $date, 't' => DT_PS_SOURCE, 's' => $id, 'x' => mb_substr($description, 0, 255), 'a' => dt_hundredths($totalCents)]
+        );
+        $entryId = (int)$pdo->lastInsertId();
+        $ins     = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, :sk)');
+        foreach ($lines as $l) {
+            $ins->execute([
+                'j' => $entryId, 'a' => $l['account'],
+                'dr' => dt_hundredths($l['debit']), 'cr' => dt_hundredths($l['credit']), 'sk' => 0,
+            ]);
+        }
+    } catch (PDOException $e) {
+        if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            dt_log_error('[profit sharing journal] ' . dt_describe_throwable($e));
+            throw new DtFail('The journal tables are missing. Run the journal SQL in phpMyAdmin first. Nothing was saved.');
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Activity text of a profit sharing: "Profit sharing #4 added: 50,000.00 to 5 owners".
+ *
+ * @param int    $id     Profit sharing id.
+ * @param string $verb   added | updated | deleted.
+ * @param mixed  $amount Total amount.
+ * @param int    $owners Number of owners.
+ *
+ * @return string Description.
+ */
+function dt_ps_text(int $id, string $verb, mixed $amount, int $owners): string
+{
+    return 'Profit sharing #' . $id . ' ' . $verb . ': ' . dt_money($amount) . ' to ' . $owners . ($owners === 1 ? ' owner' : ' owners');
 }
 
 /* ================================================================
@@ -1143,132 +1361,86 @@ function dt_act_delete(PDO $pdo): array
 }
 
 /**
- * List all share rows (client-side DataTable) with the registered and remaining percentage.
+ * List profit sharing distributions (DataTables server-side).
  *
  * @param PDO $pdo Connection.
  *
  * @return array<string,mixed> Payload.
  */
-function dt_act_listshares(PDO $pdo): array
+function dt_act_listps(PDO $pdo): array
 {
-    $rows = dt_q(
+    $draw   = (int)($_POST['draw'] ?? 0);
+    $start  = max(0, (int)($_POST['start'] ?? 0));
+    $length = (int)($_POST['length'] ?? 10);
+    if ($length !== -1) {
+        $length = max(1, min(DT_MAX_PAGE, $length));
+    }
+    $search = '';
+    if (isset($_POST['search']) && is_array($_POST['search'])) {
+        $search = trim((string)($_POST['search']['value'] ?? ''));
+    }
+
+    $orderMap = [
+        1 => 'p.profitsharingid', 2 => 'p.profitsharingdate', 3 => 'ra.accountname',
+        4 => 'p.totalamount', 5 => 'p.description',
+    ];
+    $colIdx = 1;
+    $dir    = 'DESC';
+    if (isset($_POST['order'][0]) && is_array($_POST['order'][0])) {
+        $colIdx = (int)($_POST['order'][0]['column'] ?? 1);
+        $dir    = ((string)($_POST['order'][0]['dir'] ?? '') === 'asc') ? 'ASC' : 'DESC';
+    }
+    $orderCol = $orderMap[$colIdx] ?? 'p.profitsharingid';
+
+    $from = 'FROM profitsharings p LEFT JOIN accounts ra ON ra.accountid = p.retainedaccountid';
+
+    $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM profitsharings')->fetchColumn();
+
+    $where  = '';
+    $params = [];
+    if ($search !== '') {
+        $like    = '%' . addcslashes($search, '\\%_') . '%';
+        $likeNum = '%' . addcslashes(str_replace(',', '', $search), '\\%_') . '%';
+        $where   = 'WHERE (CAST(p.profitsharingid AS CHAR) LIKE :s1
+                      OR CAST(p.profitsharingdate AS CHAR) LIKE :s2
+                      OR CONCAT(COALESCE(ra.code, \'\'), \' \', COALESCE(ra.accountname, \'\')) LIKE :s3
+                      OR CAST(ROUND(p.totalamount, 2) AS CHAR) LIKE :s4
+                      OR p.description LIKE :s5)';
+        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's4' => $likeNum, 's5' => $like];
+    }
+
+    $recordsFiltered = (int)dt_q($pdo, "SELECT COUNT(*) {$from} {$where}", $params)->fetchColumn();
+
+    $limit = $length > 0 ? ' LIMIT ' . $length . ' OFFSET ' . $start : '';
+    $rows  = dt_q(
         $pdo,
-        'SELECT ss.shareid, ss.shareholderid, ss.groupname, ss.sharepercent, ss.note, s.name AS shareholdername
-           FROM shareholdershares ss
-           LEFT JOIN shareholders s ON s.shareholderid = ss.shareholderid
-       ORDER BY ss.sharepercent DESC, ss.shareid ASC'
+        "SELECT p.profitsharingid, p.profitsharingdate, p.totalamount, p.retainedaccountid, p.description,
+                ra.code AS retainedcode, ra.accountname AS retainedaccountname
+           {$from} {$where}
+       ORDER BY {$orderCol} {$dir}, p.profitsharingid DESC" . $limit,
+        $params
     )->fetchAll();
 
-    $total = 0;
-    $data  = [];
+    $data = [];
     foreach ($rows as $r) {
-        $isShareholder = $r['shareholderid'] !== null;
-        $total        += dt_cents($r['sharepercent']);
-        $data[]        = [
-            'shareid'       => (int)$r['shareid'],
-            'shareholderid' => $isShareholder ? (int)$r['shareholderid'] : null,
-            'holdername'    => $isShareholder ? (string)($r['shareholdername'] ?? '') : (string)($r['groupname'] ?? ''),
-            'holdertype'    => $isShareholder ? 'Shareholder' : 'Group',
-            'sharepercent'  => round(dt_cents($r['sharepercent']) / 100, 2),
-            'note'          => (string)($r['note'] ?? ''),
+        $data[] = [
+            'profitsharingid'   => (int)$r['profitsharingid'],
+            'profitsharingdate' => substr((string)$r['profitsharingdate'], 0, 10),
+            'retainedaccountid' => (int)$r['retainedaccountid'],
+            'retainedname'      => trim((string)($r['retainedcode'] ?? '') . ' ' . (string)($r['retainedaccountname'] ?? '')),
+            'totalamount'       => round((float)$r['totalamount'], 2),
+            'description'       => (string)($r['description'] ?? ''),
         ];
     }
 
     return [
-        'success' => true, 'data' => $data,
-        'totalpercent' => round($total / 100, 2),
-        'remainingpercent' => round(max(0, 10000 - $total) / 100, 2),
+        'success' => true, 'draw' => $draw, 'recordsTotal' => $recordsTotal,
+        'recordsFiltered' => $recordsFiltered, 'data' => $data,
     ];
 }
 
 /**
- * Add (id = 0) or edit a share row (one transaction).
- * Locks the row being edited, then ALL share rows, and sums them in hundredths.
- *
- * @param PDO $pdo Connection.
- *
- * @return array<string,mixed> Payload.
- *
- * @throws DtFail On invalid input or a broken rule.
- */
-function dt_act_saveshare(PDO $pdo): array
-{
-    $d = dt_read_share_input();
-
-    return dt_transaction(static function (PDO $pdo) use ($d): array {
-        if ($d['id'] > 0) {
-            dt_lock_share($pdo, $d['id']);
-        }
-        $others = dt_locked_share_total($pdo, $d['id']);
-
-        if ($d['holder'] > 0) {
-            $holderName = dt_shareholder_name($pdo, $d['holder']);
-            if ($holderName === null) {
-                throw new DtFail('The selected shareholder does not exist.', false, 'shareholderid');
-            }
-            $dup = dt_q(
-                $pdo,
-                'SELECT shareid FROM shareholdershares WHERE shareholderid = :s AND shareid <> :id',
-                ['s' => $d['holder'], 'id' => $d['id']]
-            )->fetchColumn();
-            if ($dup !== false) {
-                throw new DtFail('This shareholder already has a share. Edit it instead.', false, 'shareholderid');
-            }
-        } else {
-            $holderName = (string)$d['group'];
-            $dup        = dt_q(
-                $pdo,
-                'SELECT shareid FROM shareholdershares WHERE LOWER(groupname) = LOWER(:g) AND shareid <> :id',
-                ['g' => $holderName, 'id' => $d['id']]
-            )->fetchColumn();
-            if ($dup !== false) {
-                throw new DtFail('This group name already exists.', false, 'groupname');
-            }
-        }
-
-        if ($others + $d['pct'] > 10000) {
-            throw new DtFail(
-                'The total would be ' . dt_hundredths($others + $d['pct']) . '% (maximum 100%). Remaining: '
-                . dt_hundredths(max(0, 10000 - $others)) . '%.',
-                false,
-                'sharepercent'
-            );
-        }
-
-        $values = [
-            's' => $d['holder'] > 0 ? $d['holder'] : null,
-            'g' => $d['holder'] > 0 ? null : $d['group'],
-            'p' => dt_hundredths($d['pct']),
-            'n' => $d['note'],
-        ];
-        $text = dt_hundredths($d['pct']) . '% ' . $holderName;
-
-        if ($d['id'] > 0) {
-            dt_q(
-                $pdo,
-                'UPDATE shareholdershares
-                    SET shareholderid = :s, groupname = :g, sharepercent = :p, note = :n
-                  WHERE shareid = :id',
-                $values + ['id' => $d['id']]
-            );
-            dt_log_equity($pdo, 'Update', 'Share updated: ' . $text);
-
-            return ['success' => true, 'message' => 'Share updated successfully.'];
-        }
-
-        dt_q(
-            $pdo,
-            'INSERT INTO shareholdershares (shareholderid, groupname, sharepercent, note) VALUES (:s, :g, :p, :n)',
-            $values
-        );
-        dt_log_equity($pdo, 'Add', 'Share added: ' . $text);
-
-        return ['success' => true, 'message' => 'Share added successfully.'];
-    });
-}
-
-/**
- * Delete a share row (one transaction). Always allowed.
+ * One profit sharing with its owner portions (read-only, used to fill the edit modal).
  *
  * @param PDO $pdo Connection.
  *
@@ -1276,18 +1448,224 @@ function dt_act_saveshare(PDO $pdo): array
  *
  * @throws DtFail When not found.
  */
-function dt_act_deleteshare(PDO $pdo): array
+function dt_act_getps(PDO $pdo): array
 {
-    $shareId = max(0, (int)($_POST['shareid'] ?? 0));
+    $id  = max(0, (int)($_POST['profitsharingid'] ?? 0));
+    $row = dt_q(
+        $pdo,
+        'SELECT profitsharingid, profitsharingdate, totalamount, retainedaccountid, description
+           FROM profitsharings WHERE profitsharingid = :id',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Record not found.');
+    }
 
-    return dt_transaction(static function (PDO $pdo) use ($shareId): array {
-        $r          = dt_lock_share($pdo, $shareId);
-        $holderName = dt_share_holder_name($pdo, $r);
+    $details = [];
+    $rows    = dt_q(
+        $pdo,
+        'SELECT shareholderid, sharepercent, amount, investmentaccountid
+           FROM profitsharingdetails WHERE profitsharingid = :id ORDER BY profitsharingdetailid',
+        ['id' => $id]
+    )->fetchAll();
+    foreach ($rows as $r) {
+        $details[] = [
+            'shareholderid'       => (int)$r['shareholderid'],
+            'sharepercent'        => round((float)$r['sharepercent'], 2),
+            'amount'              => round((float)$r['amount'], 2),
+            'investmentaccountid' => (int)$r['investmentaccountid'],
+        ];
+    }
 
-        dt_q($pdo, 'DELETE FROM shareholdershares WHERE shareid = :id', ['id' => $shareId]);
-        dt_log_equity($pdo, 'Delete', 'Share deleted: ' . dt_hundredths(dt_cents($r['sharepercent'])) . '% ' . $holderName);
+    return [
+        'success' => true,
+        'data'    => [
+            'profitsharingid'   => (int)$row['profitsharingid'],
+            'profitsharingdate' => substr((string)$row['profitsharingdate'], 0, 10),
+            'totalamount'       => round((float)$row['totalamount'], 2),
+            'retainedaccountid' => (int)$row['retainedaccountid'],
+            'description'       => (string)($row['description'] ?? ''),
+            'details'           => $details,
+        ],
+    ];
+}
 
-        return ['success' => true, 'message' => 'Share deleted successfully.'];
+/**
+ * Available Retained Earnings of an account, leaving out the distribution being edited (read-only, no locks).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload: balance is a number, or null when the account is 0 or not an Equity account.
+ */
+function dt_act_psbalance(PDO $pdo): array
+{
+    $accountId = (int)($_POST['retainedaccountid'] ?? 0);
+    $psId      = max(0, (int)($_POST['profitsharingid'] ?? 0));
+
+    if ($accountId <= 0) {
+        return ['success' => true, 'balance' => null];
+    }
+    $isEquity = dt_q(
+        $pdo,
+        "SELECT accountid FROM accounts WHERE accountid = :a AND accounttype = 'Equity'",
+        ['a' => $accountId]
+    )->fetchColumn() !== false;
+    if (!$isEquity) {
+        return ['success' => true, 'balance' => null];
+    }
+
+    return ['success' => true, 'balance' => dt_retained_balance_cents($pdo, $accountId, $psId) / 100];
+}
+
+/**
+ * Add (id = 0) or edit a profit sharing with its double entry (one transaction).
+ * Locks, in this order: the header being edited, then the account rows (ascending id), then the balance is read.
+ * Edit: the details and the journal entry are replaced.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ *
+ * @throws DtFail On invalid input or a broken rule.
+ */
+function dt_act_saveps(PDO $pdo): array
+{
+    $d = dt_read_ps_input();
+
+    return dt_transaction(static function (PDO $pdo) use ($d): array {
+        if ($d['id'] > 0) {
+            dt_lock_ps($pdo, $d['id']);
+        }
+
+        $accountIds = [$d['retained']];
+        foreach ($d['owners'] as $o) {
+            $accountIds[] = $o['account'];
+        }
+        dt_lock_accounts($pdo, $accountIds);
+
+        dt_check_ps_account($pdo, $d['retained'], 'retainedaccountid', 'Retained Earnings account');
+
+        $names = [];
+        foreach ($d['owners'] as $o) {
+            $name = dt_shareholder_name($pdo, $o['holder']);
+            if ($name === null) {
+                throw new DtFail('A selected owner no longer exists.', false, 'owners');
+            }
+            $names[$o['holder']] = $name;
+            dt_check_ps_account($pdo, $o['account'], 'owneracc:' . $o['holder'], 'investment account of ' . $name);
+        }
+
+        $totalCents = dt_cents($d['amount']);
+        $available  = dt_retained_balance_cents($pdo, $d['retained'], $d['id']);
+        if ($totalCents > $available) {
+            throw new DtFail('Amount exceeds the available Retained Earnings balance (' . dt_money($available / 100) . ').', false, 'totalamount');
+        }
+
+        $percents = [];
+        foreach ($d['owners'] as $o) {
+            $percents[$o['holder']] = $o['pct'];
+        }
+        $cents = dt_split_cents($totalCents, $percents);
+        foreach ($d['owners'] as $o) {
+            if ($cents[$o['holder']] <= 0) {
+                throw new DtFail(
+                    'The portion of ' . $names[$o['holder']] . ' would be 0.00. Increase the total amount or the percentage.',
+                    false,
+                    'ownerpct:' . $o['holder']
+                );
+            }
+        }
+
+        $values = [
+            'd' => $d['date'],
+            't' => dt_f2($d['amount']),
+            'r' => $d['retained'],
+            'n' => $d['desc'],
+        ];
+
+        if ($d['id'] > 0) {
+            dt_q(
+                $pdo,
+                'UPDATE profitsharings
+                    SET profitsharingdate = :d, totalamount = :t, retainedaccountid = :r, description = :n
+                  WHERE profitsharingid = :id',
+                $values + ['id' => $d['id']]
+            );
+            $psId = $d['id'];
+            dt_q($pdo, 'DELETE FROM profitsharingdetails WHERE profitsharingid = :id', ['id' => $psId]);
+            dt_ps_journal_delete($pdo, $psId);
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO profitsharings (profitsharingdate, totalamount, retainedaccountid, description)
+                 VALUES (:d, :t, :r, :n)',
+                $values
+            );
+            $psId = (int)$pdo->lastInsertId();
+        }
+
+        $ins      = $pdo->prepare(
+            'INSERT INTO profitsharingdetails (profitsharingid, shareholderid, sharepercent, amount, investmentaccountid)
+             VALUES (:p, :s, :c, :m, :a)'
+        );
+        $portions = [];
+        foreach ($d['owners'] as $o) {
+            $ins->execute([
+                'p' => $psId, 's' => $o['holder'], 'c' => dt_hundredths($o['pct']),
+                'm' => dt_hundredths($cents[$o['holder']]), 'a' => $o['account'],
+            ]);
+            $portions[] = ['account' => $o['account'], 'cents' => $cents[$o['holder']]];
+        }
+
+        // Double entry. Per owner portion: Debit Retained Earnings, Credit the investment account of the owner.
+        dt_ps_journal_post(
+            $pdo,
+            $psId,
+            $d['date'],
+            'Profit sharing #' . $psId . ($d['desc'] !== null ? ' - ' . $d['desc'] : ''),
+            $d['retained'],
+            $portions,
+            $totalCents
+        );
+
+        if ($d['id'] > 0) {
+            dt_log_equity($pdo, 'Update', dt_ps_text($psId, 'updated', $d['amount'], count($d['owners'])));
+
+            return ['success' => true, 'message' => 'Profit sharing updated successfully.'];
+        }
+        dt_log_equity($pdo, 'Add', dt_ps_text($psId, 'added', $d['amount'], count($d['owners'])));
+
+        return ['success' => true, 'message' => 'Profit sharing added successfully.'];
+    });
+}
+
+/**
+ * Delete a profit sharing with its details and its journal entry (one transaction). Always allowed.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ *
+ * @throws DtFail When not found.
+ */
+function dt_act_deleteps(PDO $pdo): array
+{
+    $psId = max(0, (int)($_POST['profitsharingid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($psId): array {
+        $r      = dt_lock_ps($pdo, $psId);
+        $owners = (int)dt_q(
+            $pdo,
+            'SELECT COUNT(*) FROM profitsharingdetails WHERE profitsharingid = :id',
+            ['id' => $psId]
+        )->fetchColumn();
+
+        dt_ps_journal_delete($pdo, $psId);
+        dt_q($pdo, 'DELETE FROM profitsharingdetails WHERE profitsharingid = :id', ['id' => $psId]);
+        dt_q($pdo, 'DELETE FROM profitsharings WHERE profitsharingid = :id', ['id' => $psId]);
+        dt_log_equity($pdo, 'Delete', dt_ps_text($psId, 'deleted', $r['totalamount'], $owners));
+
+        return ['success' => true, 'message' => 'Profit sharing deleted successfully.'];
     });
 }
 
@@ -1304,7 +1682,8 @@ function dt_handle_post(): never
 
     $handlers = [
         'list' => 'dt_act_list', 'balance' => 'dt_act_balance', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
-        'listshares' => 'dt_act_listshares', 'saveshare' => 'dt_act_saveshare', 'deleteshare' => 'dt_act_deleteshare',
+        'listps' => 'dt_act_listps', 'getps' => 'dt_act_getps', 'psbalance' => 'dt_act_psbalance',
+        'saveps' => 'dt_act_saveps', 'deleteps' => 'dt_act_deleteps',
     ];
     $action = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
@@ -1328,22 +1707,13 @@ function dt_handle_post(): never
             if ($action === 'save') {
                 dt_json(dt_fail('The selected shareholder or account no longer exists.'));
             }
-            if ($action === 'saveshare') {
-                $msg = $e->getMessage();
-                if (str_contains($msg, 'uqshareholdersharesgroupname')) {
-                    $out = dt_fail('This group name already exists.');
-                    $out['field'] = 'groupname';
+            if ($action === 'saveps') {
+                if (str_contains($e->getMessage(), 'uqprofitsharingdetailsprofitsharingidshareholderid')) {
+                    $out          = dt_fail('An owner can appear only once in a distribution.');
+                    $out['field'] = 'owners';
                     dt_json($out);
                 }
-                if (str_contains($msg, 'uqshareholdersharesshareholderid')) {
-                    $out = dt_fail('This shareholder already has a share. Edit it instead.');
-                    $out['field'] = 'shareholderid';
-                    dt_json($out);
-                }
-                if (str_contains($msg, 'fkshareholdersharesshareholderid')) {
-                    dt_json(dt_fail('The selected shareholder no longer exists.'));
-                }
-                dt_json(dt_fail('This holder already has a share.'));
+                dt_json(dt_fail('The selected owner or account no longer exists.'));
             }
         }
         dt_json(dt_fail('Server error. Please try again.'), 500);
@@ -1420,6 +1790,24 @@ function dt_load_equity_accounts(PDO $pdo): array
     }
 
     return ['accounts' => $rows, 'defaults' => $defaults];
+}
+
+/**
+ * Default Retained Earnings account: the first Equity account whose name contains "retained"; 0 = none.
+ *
+ * @param array<int,array<string,mixed>> $equityAccounts Rows of dt_load_equity_accounts().
+ *
+ * @return int Account id.
+ */
+function dt_default_retained(array $equityAccounts): int
+{
+    foreach ($equityAccounts as $r) {
+        if (stripos((string)$r['accountname'], 'retained') !== false) {
+            return (int)$r['accountid'];
+        }
+    }
+
+    return 0;
 }
 
 /* ================================================================
@@ -1604,6 +1992,7 @@ body.enlarged .brand-text { display: none; }
 }
 .form-control:focus { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); outline: 0; color: var(--text); }
 .form-control[readonly] { background: var(--surface); }
+.form-control:disabled { background: var(--surface); }
 .form-control.is-invalid { border-color: var(--danger); background-image: none; padding-right: 10px; }
 .form-control.is-invalid:focus { box-shadow: 0 0 0 2px rgba(157, 29, 34, 0.3); }
 .invalid-feedback { color: var(--danger); font-size: 13px; font-weight: 500; }
@@ -1612,11 +2001,6 @@ label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
 .form-text { font-size: 13px; }
 .help-line { margin-top: 4px; font-size: 13px; color: var(--muted); }
-
-/* ===== Badges ===== */
-.badge { display: inline-block; padding: 2px 8px; font-size: 12px; font-weight: 600; line-height: 1.5; color: #ffffff; border-radius: 0; }
-.badge-holder { background: var(--brand-accent-dark); }
-.badge-group { background: #6c757d; }
 
 /* ===== Tabs ===== */
 .nav-tabs { border-bottom: 1px solid var(--line); }
@@ -1628,7 +2012,6 @@ label .req { color: var(--danger); }
 .nav-tabs.compact-tabs .nav-link:hover { color: var(--brand-accent-dark); }
 .nav-tabs.compact-tabs .nav-link.active { background: var(--brand-primary); color: #ffffff; border-color: var(--brand-primary); }
 .tab-content { padding-top: 16px; }
-.share-summary { margin: 0 0 12px; font-weight: 600; color: var(--heading); }
 
 /* ===== Select2 ===== */
 .select2-container { width: 100% !important; }
@@ -1643,6 +2026,7 @@ label .req { color: var(--danger); }
 .select2-container--bootstrap4 .select2-results__option[aria-selected=true] { background: var(--surface); color: var(--heading); }
 .select2-container--bootstrap4 .select2-search--dropdown .select2-search__field { border-radius: 0; border-color: var(--line); }
 .select2-container--bootstrap4 .select2-search--dropdown .select2-search__field:focus { border-color: var(--brand-accent); outline: 0; box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); }
+.select2-container--bootstrap4.select2-container--disabled .select2-selection { background: var(--surface); }
 select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-color: var(--danger); }
 .modal .select2-container { z-index: 2000; }
 
@@ -1653,6 +2037,18 @@ select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-c
 .modal-header .close { color: #ffffff; opacity: .9; text-shadow: none; }
 .modal-header .close:hover { opacity: 1; color: #ffffff; }
 .modal-footer { border-top: 1px solid var(--line); padding: 10px 20px; }
+
+/* ===== Profit sharing modal ===== */
+.ps-table { width: 100%; font-size: 14px; }
+.ps-table thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
+.ps-table td { vertical-align: middle; }
+.ps-table .ps-pct { min-width: 100px; text-align: right; }
+.ps-table .select2-container { min-width: 220px; }
+.ps-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.ps-summary { font-weight: 600; color: var(--heading); margin: 8px 0 0; }
+.ps-summary.ps-ok { color: var(--brand-accent-dark); }
+.ps-summary.ps-bad { color: var(--danger); }
+.ps-error { color: var(--danger); font-size: 13px; font-weight: 500; margin-top: 4px; }
 
 /* ===== DataTable ===== */
 .eq-table { width: 100% !important; font-size: 14px; }
@@ -1896,6 +2292,31 @@ function dt_render_equity_table(string $tableId, string $amountHeader, string $a
 }
 
 /**
+ * The server-side profit sharing table.
+ *
+ * @return void
+ */
+function dt_render_ps_table(): void
+{
+    ?>
+                    <table id="tblProfitSharing" class="table table-hover table-bordered eq-table">
+                      <thead>
+                        <tr>
+                          <th class="px60">#</th>
+                          <th>Profit Sharing No.</th>
+                          <th>Date</th>
+                          <th>Retained Earnings Account</th>
+                          <th class="text-right">Total Amount</th>
+                          <th>Description</th>
+                          <th class="px120 text-center">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody></tbody>
+                    </table>
+<?php
+}
+
+/**
  * Owner's equity list card: header, tabs and the three tables.
  *
  * @return void
@@ -1920,7 +2341,7 @@ function dt_view_list(): void
                     <a class="nav-link" id="tab-drawing" data-toggle="tab" href="#drawing" role="tab" aria-controls="drawing" aria-selected="false">Drawing</a>
                   </li>
                   <li class="nav-item">
-                    <a class="nav-link" id="tab-shares" data-toggle="tab" href="#shares" role="tab" aria-controls="shares" aria-selected="false">Shares</a>
+                    <a class="nav-link" id="tab-profitsharing" data-toggle="tab" href="#profitsharing" role="tab" aria-controls="profitsharing" aria-selected="false">Profit Sharing</a>
                   </li>
                 </ul>
 
@@ -1931,21 +2352,8 @@ function dt_view_list(): void
                   <div class="tab-pane fade" id="drawing" role="tabpanel" aria-labelledby="tab-drawing">
 <?php dt_render_equity_table('tblDrawing', 'Withdrawn Amount', 'Paid From (Credit)', 'Drawing Account (Debit)'); ?>
                   </div>
-                  <div class="tab-pane fade" id="shares" role="tabpanel" aria-labelledby="tab-shares">
-                    <p class="share-summary" id="sharesSummary">Registered: 0.00% | Remaining: 100.00%</p>
-                    <table id="tblShares" class="table table-hover table-bordered eq-table">
-                      <thead>
-                        <tr>
-                          <th class="px60">#</th>
-                          <th>Holder</th>
-                          <th>Type</th>
-                          <th class="text-right">Percentage</th>
-                          <th>Note</th>
-                          <th class="px120 text-center">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody></tbody>
-                    </table>
+                  <div class="tab-pane fade" id="profitsharing" role="tabpanel" aria-labelledby="tab-profitsharing">
+<?php dt_render_ps_table(); ?>
                   </div>
                 </div>
               </div>
@@ -2051,60 +2459,118 @@ function dt_modal_equity(array $holders, array $accounts, array $equityAccs, str
 }
 
 /**
- * Add / edit share modal.
+ * Add / edit profit sharing modal.
  *
- * @param array<int,array<string,mixed>> $holders Shareholders.
+ * @param array<int,array<string,mixed>> $holders    Shareholders (every one is a row of the owners table).
+ * @param array<int,array<string,mixed>> $equityAccs Equity posting accounts (Retained Earnings and investment accounts).
+ * @param string                         $today      Today (Y-m-d).
  *
  * @return void
  */
-function dt_modal_share(array $holders): void
+function dt_modal_ps(array $holders, array $equityAccs, string $today): void
 {
     ?>
-  <div class="modal fade" id="shareModal" tabindex="-1" role="dialog" aria-labelledby="shareModalTitle" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered" role="document">
-      <form class="modal-content" id="shareForm" novalidate autocomplete="off">
+  <div class="modal fade" id="psModal" tabindex="-1" role="dialog" aria-labelledby="psModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg" role="document">
+      <form class="modal-content" id="psForm" novalidate autocomplete="off">
         <div class="modal-header">
-          <h5 class="modal-title" id="shareModalTitle">Add Share</h5>
+          <h5 class="modal-title" id="psModalTitle">Add Profit Sharing</h5>
           <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
         </div>
         <div class="modal-body">
-          <input type="hidden" id="sId" value="0">
+          <input type="hidden" id="psId" value="0">
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="psDate">Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="psDate" value="<?= dt_e($today) ?>" required>
+              <div class="invalid-feedback" id="psDateFb">Date is required.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="psTotal">Total Amount <span class="req">*</span></label>
+              <input type="number" class="form-control" id="psTotal" step="0.01" min="0.01" required>
+              <div class="invalid-feedback" id="psTotalFb">Enter an amount greater than 0.</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="psRetained">Retained Earnings Account (Debit) <span class="req">*</span></label>
+              <select class="form-control" id="psRetained" required>
+                <option value="">Select account</option>
+                <?php foreach ($equityAccs as $a): ?>
+                  <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
+                <?php endforeach; ?>
+              </select>
+              <div class="invalid-feedback" id="psRetainedFb">Retained Earnings account is required.</div>
+            </div>
+            <div class="form-group col-md-6" id="psBalanceGroup" hidden>
+              <label for="psBalance">Available Retained Earnings</label>
+              <input type="number" class="form-control" id="psBalance" step="0.01" readonly tabindex="-1">
+            </div>
+          </div>
           <div class="form-group">
-            <label for="sKind">Holder <span class="req">*</span></label>
-            <select class="form-control" id="sKind">
-              <option value="shareholder">Shareholder</option>
-              <option value="group">Group</option>
-            </select>
+            <label for="psDesc">Description</label>
+            <input type="text" class="form-control" id="psDesc" maxlength="<?= DT_MAX_DESC ?>">
+            <div class="invalid-feedback" id="psDescFb">The description is too long.</div>
           </div>
-          <div class="form-group" id="sHolderBox">
-            <label for="sHolder">Shareholder <span class="req">*</span></label>
-            <select class="form-control" id="sHolder">
-              <option value="">Select shareholder</option>
-              <?php foreach ($holders as $h): ?>
-                <option value="<?= (int)$h['shareholderid'] ?>"><?= dt_e($h['name']) ?></option>
-              <?php endforeach; ?>
-            </select>
-            <div class="invalid-feedback" id="sHolderFb">Choose a shareholder or write a group name.</div>
+
+          <div class="ps-head">
+            <label class="mb-0">Owners <span class="req">*</span></label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnSplitEqually"><i class="fas fa-equals mr-1" aria-hidden="true"></i> Split equally</button>
           </div>
-          <div class="form-group" id="sGroupBox" hidden>
-            <label for="sGroup">Group name <span class="req">*</span></label>
-            <input type="text" class="form-control" id="sGroup" maxlength="<?= DT_MAX_GROUP ?>">
-            <div class="invalid-feedback" id="sGroupFb">Group name is required.</div>
+          <div class="table-scroll">
+            <table id="psOwners" class="table table-bordered ps-table mb-0">
+              <thead>
+                <tr>
+                  <th class="px60 text-center">Pays</th>
+                  <th>Owner</th>
+                  <th>Percentage</th>
+                  <th>Investment Account (Credit)</th>
+                </tr>
+              </thead>
+              <tbody>
+<?php foreach ($holders as $h):
+    $hid = (int)$h['shareholderid']; ?>
+                <tr class="ps-owner" data-holder="<?= $hid ?>">
+                  <td class="text-center"><input type="checkbox" class="ps-check" id="psChk<?= $hid ?>" aria-label="Participates: <?= dt_e($h['name']) ?>"></td>
+                  <td><label for="psChk<?= $hid ?>" class="mb-0"><?= dt_e($h['name']) ?></label></td>
+                  <td>
+                    <input type="number" class="form-control ps-pct" step="0.01" min="0.01" max="100" disabled aria-label="Percentage of <?= dt_e($h['name']) ?>">
+                    <div class="invalid-feedback">Percentage must be between 0.01 and 100.</div>
+                  </td>
+                  <td>
+                    <select class="form-control ps-acc" disabled aria-label="Investment account of <?= dt_e($h['name']) ?>">
+                      <option value="">Select account</option>
+                      <?php foreach ($equityAccs as $a): ?>
+                        <option value="<?= (int)$a['accountid'] ?>"><?= dt_e($a['code'] . ' ' . $a['accountname']) ?></option>
+                      <?php endforeach; ?>
+                    </select>
+                    <div class="invalid-feedback">Select an investment account for this owner.</div>
+                  </td>
+                </tr>
+<?php endforeach; ?>
+              </tbody>
+            </table>
           </div>
-          <div class="form-group">
-            <label for="sPercent">Percentage <span class="req">*</span></label>
-            <input type="number" class="form-control" id="sPercent" step="0.01" min="0.01" max="100" required>
-            <small class="form-text text-muted" id="sRemain">Remaining: 100.00%</small>
-            <div class="invalid-feedback" id="sPercentFb">Percentage must be between 0.01 and 100.</div>
-          </div>
-          <div class="form-group mb-0">
-            <label for="sNote">Note</label>
-            <input type="text" class="form-control" id="sNote" maxlength="<?= DT_MAX_NOTE ?>">
-            <div class="invalid-feedback" id="sNoteFb">The note is too long.</div>
+          <p class="ps-summary" id="psPctTotal">Total: 0.00% | Remaining: 100.00%</p>
+          <div class="ps-error" id="psOwnersFb" hidden></div>
+
+          <div class="mt-3">
+            <label class="mb-1">Preview</label>
+            <div class="table-scroll">
+              <table id="psPreview" class="table table-sm table-bordered ps-table mb-0">
+                <thead>
+                  <tr><th>Owner</th><th class="text-right">Percentage</th><th class="text-right">Portion</th></tr>
+                </thead>
+                <tbody></tbody>
+                <tfoot>
+                  <tr><th>Total</th><th class="text-right" id="psPrevPct">-</th><th class="text-right" id="psPrevAmt">-</th></tr>
+                </tfoot>
+              </table>
+            </div>
           </div>
         </div>
         <div class="modal-footer">
-          <button type="submit" class="btn btn-success btn-sm" id="btnSaveShare"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSavePs"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
           <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
         </div>
       </form>
@@ -2114,7 +2580,7 @@ function dt_modal_share(array $holders): void
 }
 
 /**
- * Delete modal shared by equity rows and share rows.
+ * Delete modal shared by equity rows and profit sharing rows.
  *
  * @return void
  */
@@ -2283,7 +2749,7 @@ $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => "Owner's Equity", 'heading' => "Owner's Equity",
-    'sub' => 'Record capital added, drawings taken and the share percentage of each owner.',
+    'sub' => 'Record capital added, drawings taken and the profit shared with the owners.',
 ];
 
 /* ---------- Render ---------- */
@@ -2292,14 +2758,16 @@ dt_render_open($page);
 dt_view_list();
 dt_render_close();
 dt_modal_equity($holders, $accounts, $equityData['accounts'], $today);
-dt_modal_share($holders);
+dt_modal_ps($holders, $equityData['accounts'], $today);
 dt_modal_delete();
 
 $cfg = [
     'csrf' => $csrf, 'self' => 'equity.php', 'today' => $today, 'hasAccounts' => $hasAccounts,
     'hasEquityAccounts' => count($equityData['accounts']) > 0,
+    'hasHolders' => count($holders) > 0,
     'defaultEquity' => $equityData['defaults'],
-    'paneType' => ['capital' => 'Capital', 'drawing' => 'Drawing', 'shares' => 'Shares'],
+    'defaultRetained' => dt_default_retained($equityData['accounts']),
+    'paneType' => ['capital' => 'Capital', 'drawing' => 'Drawing', 'profitsharing' => 'ProfitSharing'],
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
@@ -2492,8 +2960,7 @@ $n         = dt_n();
               "<'row mt-2'<'col-md-5'i><'col-md-7'p>>";
 
     /* ---------- Tables ---------- */
-    var tables = {};      // Capital, Drawing (server-side) and Shares (client-side), created lazily
-    var sharesInfo = { total: 0, remaining: 100 };
+    var tables = {};      // Capital, Drawing and ProfitSharing (all server-side), created lazily
 
     // Exported columns: 1 equity, 2 shareholder, 3 cash account, 4 equity account, 5 description, 6 amount, 7 date
     function equityButtons(label) {
@@ -2517,6 +2984,34 @@ $n         = dt_n();
             if (!tbl) { return; }
             tbl.widths = [40, '*', '*', '*', '*', 70, 60];
             $.each(tbl.body, function (i, row) { if (row[5]) { row[5].alignment = 'right'; } });
+          }
+        }),
+        $.extend({}, base, { extend: 'print',      text: '<i class="fas fa-print"></i> Print',      action: exportAll('print') })
+      ];
+    }
+
+    // Exported columns: 1 number, 2 date, 3 retained earnings account, 4 total, 5 description
+    function psButtons() {
+      var base = {
+        className: 'btn btn-secondary btn-sm',
+        title: 'Profit Sharing',
+        filename: 'Profit Sharing',
+        exportOptions: { columns: [1, 2, 3, 4, 5] }
+      };
+      return [
+        $.extend({}, base, { extend: 'copyHtml5',  text: '<i class="fas fa-copy"></i> Copy',        title: '', action: exportAll('copyHtml5') }),
+        $.extend({}, base, { extend: 'csvHtml5',   text: '<i class="fas fa-file-csv"></i> CSV',     action: exportAll('csvHtml5') }),
+        $.extend({}, base, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel', action: exportAll('excelHtml5') }),
+        $.extend({}, base, {
+          extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf"></i> PDF',
+          orientation: 'landscape', pageSize: 'A4',
+          action: exportAll('pdfHtml5'),
+          customize: function (doc) {
+            var tbl = null;
+            $.each(doc.content, function (i, c) { if (c.table) { tbl = c.table; } });
+            if (!tbl) { return; }
+            tbl.widths = [50, 60, '*', 80, '*'];
+            $.each(tbl.body, function (i, row) { if (row[3]) { row[3].alignment = 'right'; } });
           }
         }),
         $.extend({}, base, { extend: 'print',      text: '<i class="fas fa-print"></i> Print',      action: exportAll('print') })
@@ -2575,96 +3070,64 @@ $n         = dt_n();
       });
     }
 
-    function updateSharesSummary() {
-      $('#sharesSummary').text('Registered: ' + fmt(sharesInfo.total) + '% | Remaining: ' + fmt(sharesInfo.remaining) + '%');
-    }
-
-    function initSharesTable() {
-      var base = {
-        className: 'btn btn-secondary btn-sm',
-        title: 'Owners Shares',
-        filename: 'Owners Shares',
-        exportOptions: { columns: [1, 2, 3, 4] }
-      };
-
-      tables.Shares = $('#tblShares').DataTable({
+    function initPsTable() {
+      tables.ProfitSharing = $('#tblProfitSharing').DataTable({
+        serverSide: true,
         autoWidth: false,
+        searchDelay: 400,
         ajax: {
           url: URL_SELF,
           type: 'POST',
-          data: function (d) { d.action = 'listshares'; d.csrf_token = CSRF; },
-          dataSrc: function (json) {
-            sharesInfo = { total: Number(json.totalpercent || 0), remaining: Number(json.remainingpercent || 0) };
-            updateSharesSummary();
-            return json.data || [];
-          },
+          data: function (d) { d.action = 'listps'; d.csrf_token = CSRF; },
+          dataSrc: 'data',
           error: function (xhr) {
             if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
-            if (window.console) { console.warn('shares list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
-            toastr.error('Could not load shares.');
+            if (window.console) { console.warn('profit sharing list request failed (HTTP ' + (xhr && xhr.status) + ')'); }
+            toastr.error('Could not load records.');
           }
         },
         columns: [
           {
             data: null, orderable: false, searchable: false,
-            render: function (d, t, row, meta) { return meta.row + 1; }
+            render: function (d, t, row, meta) { return meta.row + meta.settings._iDisplayStart + 1; }
           },
-          { data: 'holdername', render: function (d) { return esc(d); } },
-          {
-            data: 'holdertype',
-            render: function (d, type) {
-              if (type !== 'display') { return d; }
-              return d === 'Group' ? '<span class="badge badge-group">Group</span>' : '<span class="badge badge-holder">Shareholder</span>';
-            }
-          },
-          {
-            data: 'sharepercent', className: 'text-right',
-            render: function (d, type) { return type === 'display' ? esc(fmt(d)) + '%' : d; }
-          },
-          { data: 'note', render: function (d) { return esc(d); } },
+          { data: 'profitsharingid',   render: function (d) { return esc(d); } },
+          { data: 'profitsharingdate', render: function (d) { return esc(d); } },
+          { data: 'retainedname',      render: function (d) { return esc(d); } },
+          { data: 'totalamount', className: 'text-right', render: function (d) { return esc(fmt(d)); } },
+          { data: 'description',       render: function (d) { return esc(d); } },
           {
             data: null, orderable: false, searchable: false, className: 'text-center',
             render: function () {
-              return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit share"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
-                     '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete share"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+              return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit profit sharing"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+                     '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete profit sharing"><i class="fas fa-trash" aria-hidden="true"></i></button>';
             }
           }
         ],
-        order: [],
+        order: [[1, 'desc']],
         pageLength: 10,
         lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
         dom: DOM,
-        buttons: [
-          $.extend({}, base, { extend: 'copyHtml5',  text: '<i class="fas fa-copy"></i> Copy',        title: '' }),
-          $.extend({}, base, { extend: 'csvHtml5',   text: '<i class="fas fa-file-csv"></i> CSV' }),
-          $.extend({}, base, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel' }),
-          $.extend({}, base, {
-            extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf"></i> PDF',
-            orientation: 'portrait', pageSize: 'A4',
-            customize: function (doc) {
-              var tbl = null;
-              $.each(doc.content, function (i, c) { if (c.table) { tbl = c.table; } });
-              if (!tbl) { return; }
-              tbl.widths = ['*', 80, 70, '*'];
-              $.each(tbl.body, function (i, row) { if (row[2]) { row[2].alignment = 'right'; } });
-            }
-          }),
-          $.extend({}, base, { extend: 'print',      text: '<i class="fas fa-print"></i> Print' })
-        ],
-        language: { search: 'Search:', searchPlaceholder: 'Search share...', emptyTable: 'No shares found', zeroRecords: 'No shares found' }
+        buttons: psButtons(),
+        language: {
+          search: 'Search:',
+          searchPlaceholder: 'Search profit sharing...',
+          emptyTable: 'No profit sharing found',
+          zeroRecords: 'No profit sharing found'
+        }
       });
     }
 
     function initTable(type) {
-      if (type === 'Shares') { initSharesTable(); } else { initEquityTable(type); }
+      if (type === 'ProfitSharing') { initPsTable(); } else { initEquityTable(type); }
     }
 
     function reloadEquity() {
       $.each(['Capital', 'Drawing'], function (i, type) { if (tables[type]) { tables[type].ajax.reload(null, false); } });
     }
 
-    function reloadShares() {
-      if (tables.Shares) { tables.Shares.ajax.reload(null, false); }
+    function reloadPs() {
+      if (tables.ProfitSharing) { tables.ProfitSharing.ajax.reload(null, false); }
     }
 
     function activeType() {
@@ -2673,7 +3136,7 @@ $n         = dt_n();
     }
 
     function setAddLabel(type) {
-      $('#btnAddText').text(type === 'Shares' ? 'Add Share' : 'Add ' + type);
+      $('#btnAddText').text(type === 'ProfitSharing' ? 'Add Profit Sharing' : 'Add ' + type);
     }
 
     /* ---------- Tabs: remember the active one, lazy init, fix widths ---------- */
@@ -2687,7 +3150,7 @@ $n         = dt_n();
     });
 
     var savedPane = ssGet('eq_tab');
-    if (savedPane === 'drawing' || savedPane === 'shares') {
+    if (savedPane === 'drawing' || savedPane === 'profitsharing') {
       setAddLabel(PANE_TYPE[savedPane]);
       $('#eqTabs a[href="#' + savedPane + '"]').tab('show');
     } else {
@@ -2696,7 +3159,7 @@ $n         = dt_n();
 
     /* ---------- Select2 ---------- */
     $('#eHolder, #eAccount, #eEquityAcc').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#equityModal') });
-    $('#sHolder').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#shareModal') });
+    $('#psRetained, #psOwners .ps-acc').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#psModal') });
 
     /* Inactive accounts stay disabled; only the one used by the row being edited is enabled */
     function lockOff($s) { $s.find('option[data-off="1"]').prop('disabled', true); }
@@ -2724,15 +3187,15 @@ $n         = dt_n();
       equitydate: '#eDate',
       description: '#eDesc'
     };
-    var SH_FIELDS = {
-      shareholderid: '#sHolder',
-      groupname: '#sGroup',
-      sharepercent: '#sPercent',
-      note: '#sNote'
+    var PS_FIELDS = {
+      profitsharingdate: '#psDate',
+      totalamount: '#psTotal',
+      retainedaccountid: '#psRetained',
+      description: '#psDesc'
     };
-    var EQ_FB = {}, SH_FB = {};
+    var EQ_FB = {}, PS_FB = {};
     $.each(EQ_FIELDS, function (key, sel) { EQ_FB[key] = $(sel + 'Fb').text(); });
-    $.each(SH_FIELDS, function (key, sel) { SH_FB[key] = $(sel + 'Fb').text(); });
+    $.each(PS_FIELDS, function (key, sel) { PS_FB[key] = $(sel + 'Fb').text(); });
 
     function clearInvalid(fields, defaults) {
       $.each(fields, function (key, sel) {
@@ -2749,7 +3212,7 @@ $n         = dt_n();
     }
 
     $('#eType, #eHolder, #eAccount, #eEquityAcc, #eAmount, #eDate, #eDesc').on('input change', function () { $(this).removeClass('is-invalid'); });
-    $('#sHolder, #sGroup, #sPercent, #sNote').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#psDate, #psDesc').on('input change', function () { $(this).removeClass('is-invalid'); });
 
     /* ================= Equity modal (Capital / Drawing) ================= */
 
@@ -2887,90 +3350,310 @@ $n         = dt_n();
       }).always(function () { $btn.prop('disabled', false); });
     });
 
-    /* ================= Share modal ================= */
+    /* ================= Profit sharing modal ================= */
 
-    var shareEditPct = 0; // percentage of the row being edited (added back to the remaining text)
+    var PCT_FB = 'Percentage must be between 0.01 and 100.';
+    var ACC_FB = 'Select an investment account for this owner.';
 
-    function updateRemain() {
-      var rem = Math.max(0, 100 - (sharesInfo.total - shareEditPct));
-      $('#sRemain').text('Remaining: ' + fmt(rem) + '%');
+    function psRows() { return $('#psOwners tbody tr.ps-owner'); }
+
+    function psRow(holderId) { return $('#psOwners tbody tr.ps-owner[data-holder="' + String(holderId).replace(/[^0-9]/g, '') + '"]'); }
+
+    function psParticipating() {
+      return psRows().filter(function () { return $(this).find('.ps-check').prop('checked'); });
     }
 
-    /* Show the field of the chosen holder kind and clear the unused one */
-    function applyKind() {
-      var group = ($('#sKind').val() === 'group');
-      $('#sHolderBox').prop('hidden', group);
-      $('#sGroupBox').prop('hidden', !group);
-      if (group) { setSelect($('#sHolder'), ''); } else { $('#sGroup').val(''); }
-      $('#sHolder, #sGroup').removeClass('is-invalid');
+    // Text to whole hundredths (cents or hundredths of a percent)
+    function psCents(v) {
+      var n = parseFloat(v);
+      return isNaN(n) ? 0 : Math.round(n * 100);
     }
 
-    $('#sKind').on('change', applyKind);
-
-    function shareMark(key, message) {
-      var k = key;
-      if (key === 'shareholderid' && $('#sKind').val() === 'group') { k = 'groupname'; }
-      return markInvalid(SH_FIELDS, k, message);
+    // Largest remainder rule in whole cents; same result as the server (ties go to the first owner of the list)
+    function psSplit(total, pcts) {
+      var out = [], rems = [], given = 0, i, prod;
+      for (i = 0; i < pcts.length; i++) {
+        prod = total * pcts[i];
+        out[i] = Math.floor(prod / 10000);
+        rems[i] = prod % 10000;
+        given += out[i];
+      }
+      var left = total - given;
+      if (left > 0) {
+        var idx = [];
+        for (i = 0; i < pcts.length; i++) { idx.push(i); }
+        idx.sort(function (a, b) { return (rems[b] - rems[a]) || (a - b); });
+        for (i = 0; i < left && i < idx.length; i++) { out[idx[i]]++; }
+      }
+      return out;
     }
 
-    function openShareAdd() {
-      $('#shareForm')[0].reset();
-      clearInvalid(SH_FIELDS, SH_FB);
-      $('#sId').val(0);
-      $('#sKind').val('shareholder');
-      applyKind();
-      shareEditPct = 0;
-      updateRemain();
-      $('#shareModalTitle').text('Add Share');
-      $('#shareModal').modal('show');
+    function psOwnersError(message) {
+      if (message) { $('#psOwnersFb').text(message).prop('hidden', false); } else { $('#psOwnersFb').text('').prop('hidden', true); }
     }
 
-    function openShareEdit(d) {
-      $('#shareForm')[0].reset();
-      clearInvalid(SH_FIELDS, SH_FB);
-      $('#sId').val(d.shareid);
-      $('#sKind').val(d.holdertype === 'Group' ? 'group' : 'shareholder');
-      applyKind();
-      if (d.holdertype === 'Group') { $('#sGroup').val(d.holdername || ''); } else { setSelect($('#sHolder'), d.shareholderid); }
-      $('#sPercent').val(Number(d.sharepercent).toFixed(2));
-      $('#sNote').val(d.note || '');
-      shareEditPct = Number(d.sharepercent) || 0;
-      updateRemain();
-      $('#shareModalTitle').text('Edit Share');
-      $('#shareModal').modal('show');
+    function psClearOwnerInvalid() {
+      psOwnersError('');
+      psRows().each(function () {
+        $(this).find('.ps-pct').removeClass('is-invalid').siblings('.invalid-feedback').text(PCT_FB);
+        $(this).find('.ps-acc').removeClass('is-invalid').siblings('.invalid-feedback').text(ACC_FB);
+      });
     }
 
-    $('#shareForm').on('submit', function (e) {
+    /* Live percentage total and preview (owner, percentage, portion) */
+    function psRefresh() {
+      var $rows = psParticipating();
+      var names = [], pcts = [], pctTotal = 0;
+      $rows.each(function () {
+        var p = psCents($(this).find('.ps-pct').val());
+        names.push($.trim($(this).find('label').text()));
+        pcts.push(p);
+        pctTotal += p;
+      });
+
+      var $sum = $('#psPctTotal');
+      $sum.text('Total: ' + fmt(pctTotal / 100) + '% | Remaining: ' + fmt((10000 - pctTotal) / 100) + '%');
+      $sum.toggleClass('ps-ok', $rows.length > 0 && pctTotal === 10000);
+      $sum.toggleClass('ps-bad', $rows.length > 0 && pctTotal !== 10000);
+
+      var total = psCents($('#psTotal').val());
+      var portions = (pctTotal === 10000 && total > 0) ? psSplit(total, pcts) : null;
+      var $body = $('#psPreview tbody').empty();
+      var amtSum = 0, i;
+
+      if ($rows.length === 0) {
+        $body.append($('<tr>').append($('<td>', { colspan: 3, 'class': 'text-muted text-center' }).text('No owner selected.')));
+      }
+      for (i = 0; i < names.length; i++) {
+        if (portions) { amtSum += portions[i]; }
+        $body.append(
+          $('<tr>')
+            .append($('<td>').text(names[i]))
+            .append($('<td>', { 'class': 'text-right' }).text(fmt(pcts[i] / 100) + '%'))
+            .append($('<td>', { 'class': 'text-right' }).text(portions ? fmt(portions[i] / 100) : '-'))
+        );
+      }
+      $('#psPrevPct').text($rows.length ? fmt(pctTotal / 100) + '%' : '-');
+      $('#psPrevAmt').text(portions ? fmt(amtSum / 100) : '-');
+    }
+
+    /* Available Retained Earnings of the chosen account (late answers are ignored with a request counter) */
+    var psBalReq = 0;
+
+    function psLoadBalance() {
+      var account = $('#psRetained').val();
+      var req = ++psBalReq;
+      if (!account) {
+        $('#psBalance').val('');
+        $('#psBalanceGroup').prop('hidden', true);
+        return;
+      }
+      api({ action: 'psbalance', retainedaccountid: account, profitsharingid: $('#psId').val() }).done(function (res) {
+        if (req !== psBalReq || !res.success) { return; }
+        $('#psBalance').val(res.balance === null ? '' : Number(res.balance).toFixed(2));
+        $('#psBalanceGroup').prop('hidden', res.balance === null);
+      });
+    }
+
+    function psSetTitle() {
+      $('#psModalTitle').text((parseInt($('#psId').val(), 10) > 0 ? 'Edit' : 'Add') + ' Profit Sharing');
+    }
+
+    function psReset() {
+      $('#psForm')[0].reset();
+      clearInvalid(PS_FIELDS, PS_FB);
+      psClearOwnerInvalid();
+      psBalReq++;
+      $('#psBalance').val('');
+      $('#psBalanceGroup').prop('hidden', true);
+      $('#psId').val(0);
+      $('#psDate').val(TODAY);
+      setSelect($('#psRetained'), '');
+      psRows().each(function () {
+        var $tr = $(this);
+        $tr.find('.ps-check').prop('checked', false);
+        $tr.find('.ps-pct').val('').prop('disabled', true);
+        var $a = $tr.find('.ps-acc').prop('disabled', true);
+        setSelect($a, '');
+      });
+    }
+
+    function openPsAdd() {
+      if (!CFG.hasEquityAccounts) {
+        toastr.warning('Add an active Equity account (for example Retained Earnings) in Chart of Accounts first.');
+        return;
+      }
+      if (!CFG.hasHolders) {
+        toastr.warning('Add a shareholder first.');
+        return;
+      }
+      psReset();
+      setSelect($('#psRetained'), CFG.defaultRetained || '');
+      psSetTitle();
+      psLoadBalance();
+      psRefresh();
+      $('#psModal').modal('show');
+    }
+
+    function openPsEdit(id) {
+      if (!CFG.hasEquityAccounts) {
+        toastr.warning('Add an active Equity account (for example Retained Earnings) in Chart of Accounts first.');
+        return;
+      }
+      api({ action: 'getps', profitsharingid: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var d = res.data;
+        psReset();
+        $('#psId').val(d.profitsharingid);
+        $('#psDate').val(d.profitsharingdate);
+        $('#psTotal').val(Number(d.totalamount).toFixed(2));
+        setSelect($('#psRetained'), d.retainedaccountid);
+        $('#psDesc').val(d.description || '');
+        $.each(d.details, function (i, r) {
+          var $tr = psRow(r.shareholderid);
+          if (!$tr.length) { return; }
+          $tr.find('.ps-check').prop('checked', true);
+          $tr.find('.ps-pct').prop('disabled', false).val(Number(r.sharepercent).toFixed(2));
+          var $a = $tr.find('.ps-acc').prop('disabled', false);
+          setSelect($a, r.investmentaccountid);
+        });
+        psSetTitle();
+        psLoadBalance();
+        psRefresh();
+        $('#psModal').modal('show');
+      });
+    }
+
+    /* Owner row: the checkbox enables or clears the percentage and the investment account */
+    $('#psOwners').on('change', '.ps-check', function () {
+      var $tr = $(this).closest('tr');
+      var on  = this.checked;
+      var $p  = $tr.find('.ps-pct').prop('disabled', !on);
+      var $a  = $tr.find('.ps-acc').prop('disabled', !on);
+      if (!on) {
+        $p.val('').removeClass('is-invalid');
+        $a.removeClass('is-invalid');
+        setSelect($a, '');
+      }
+      psOwnersError('');
+      psRefresh();
+    });
+
+    $('#psOwners').on('input change', '.ps-pct, .ps-acc', function () {
+      $(this).removeClass('is-invalid');
+      psOwnersError('');
+      psRefresh();
+    });
+
+    $('#psTotal').on('input change', function () { $(this).removeClass('is-invalid'); psRefresh(); });
+
+    $('#psRetained').on('change', function () {
+      $(this).removeClass('is-invalid');
+      psLoadBalance();
+    });
+
+    /* Split equally: whole hundredths, the first owners get the extra 0.01 so the total is exactly 100.00 */
+    $('#btnSplitEqually').on('click', function () {
+      var $rows = psParticipating();
+      var n = $rows.length;
+      if (n === 0) {
+        toastr.warning('Select at least one owner first.');
+        return;
+      }
+      var base = Math.floor(10000 / n);
+      var rem  = 10000 - base * n;
+      $rows.each(function (i) {
+        var v = base + (i < rem ? 1 : 0);
+        $(this).find('.ps-pct').val((v / 100).toFixed(2)).removeClass('is-invalid');
+      });
+      psOwnersError('');
+      psRefresh();
+    });
+
+    /* Server answer for a field: header fields, the owners block or one cell of an owner row */
+    function psServerError(res) {
+      var f = res.field || '';
+      if (PS_FIELDS[f]) {
+        focusField(markInvalid(PS_FIELDS, f, res.message));
+        return;
+      }
+      if (f === 'owners') {
+        psParticipating().find('.ps-pct').addClass('is-invalid').siblings('.invalid-feedback').text('');
+        psOwnersError(res.message);
+        return;
+      }
+      var m = /^owner(pct|acc):(\d+)$/.exec(f);
+      if (m) {
+        var $in = psRow(m[2]).find(m[1] === 'pct' ? '.ps-pct' : '.ps-acc');
+        $in.addClass('is-invalid').siblings('.invalid-feedback').text(res.message);
+        focusField($in);
+      }
+    }
+
+    $('#psForm').on('submit', function (e) {
       e.preventDefault();
-      clearInvalid(SH_FIELDS, SH_FB);
+      clearInvalid(PS_FIELDS, PS_FB);
+      psClearOwnerInvalid();
 
-      var group  = ($('#sKind').val() === 'group');
-      var holder = group ? '' : $('#sHolder').val();
-      var name   = group ? $.trim($('#sGroup').val()) : '';
-      var pct    = parseFloat($('#sPercent').val());
+      var date      = $('#psDate').val();
+      var rawTotal  = parseFloat($('#psTotal').val());
+      var retained  = $('#psRetained').val();
 
-      if (group && name === '')         { focusField(shareMark('groupname')); return; }
-      if (!group && !holder)            { focusField(shareMark('shareholderid')); return; }
-      if (isNaN(pct) || pct < 0.01 || pct > 100) { focusField(markInvalid(SH_FIELDS, 'sharepercent')); return; }
+      if (!date)                           { focusField(markInvalid(PS_FIELDS, 'profitsharingdate')); return; }
+      if (isNaN(rawTotal) || rawTotal <= 0) { focusField(markInvalid(PS_FIELDS, 'totalamount')); return; }
+      if (!retained)                       { focusField(markInvalid(PS_FIELDS, 'retainedaccountid')); return; }
 
-      var $btn = $('#btnSaveShare').prop('disabled', true);
+      var rows = psParticipating().get();
+      if (rows.length === 0) { psOwnersError('Select at least one owner.'); return; }
+
+      var owners = [], pctTotal = 0, i;
+      for (i = 0; i < rows.length; i++) {
+        var $tr = $(rows[i]);
+        var $p  = $tr.find('.ps-pct');
+        var $a  = $tr.find('.ps-acc');
+        var pv  = parseFloat($p.val());
+        var acc = $a.val();
+
+        if (isNaN(pv) || pv < 0.01 || pv > 100) { $p.addClass('is-invalid'); focusField($p); return; }
+        if (!acc)                               { $a.addClass('is-invalid').siblings('.invalid-feedback').text(ACC_FB); focusField($a); return; }
+        if (acc === retained) {
+          $a.addClass('is-invalid').siblings('.invalid-feedback').text('The Retained Earnings account must be different from every investment account.');
+          focusField($a);
+          return;
+        }
+        pctTotal += psCents($p.val());
+        owners.push({ shareholderid: $tr.attr('data-holder'), percent: $p.val(), accountid: acc });
+      }
+
+      if (pctTotal !== 10000) {
+        psParticipating().find('.ps-pct').addClass('is-invalid').siblings('.invalid-feedback').text('');
+        psOwnersError('The percentages total ' + fmt(pctTotal / 100) + '%. They must total exactly 100.00%.');
+        return;
+      }
+
+      var bal = $('#psBalance').val();
+      if (bal !== '' && psCents($('#psTotal').val()) > psCents(bal)) {
+        focusField(markInvalid(PS_FIELDS, 'totalamount', 'Amount exceeds the available Retained Earnings balance (' + fmt(bal) + ').'));
+        return;
+      }
+
+      var $btn = $('#btnSavePs').prop('disabled', true);
       api({
-        action: 'saveshare',
-        shareid: $('#sId').val(),
-        shareholderid: holder || 0,
-        groupname: name,
-        sharepercent: $('#sPercent').val(),
-        note: $.trim($('#sNote').val())
+        action: 'saveps',
+        profitsharingid: $('#psId').val(),
+        profitsharingdate: date,
+        totalamount: $('#psTotal').val(),
+        retainedaccountid: retained,
+        description: $.trim($('#psDesc').val()),
+        owners: owners
       }).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
-          $('#shareModal').modal('hide');
-          reloadShares();
+          $('#psModal').modal('hide');
+          reloadPs();
           return;
         }
-        if (res.field && SH_FIELDS[res.field]) {
-          focusField(shareMark(res.field, res.message));
-        }
+        psServerError(res);
         toastr.error(res.message);
       }).always(function () { $btn.prop('disabled', false); });
     });
@@ -2978,7 +3661,7 @@ $n         = dt_n();
     /* ================= Add button (follows the active tab) ================= */
     $('#btnAdd').on('click', function () {
       var type = activeType();
-      if (type === 'Shares') { openShareAdd(); } else { openEquityAdd(type); }
+      if (type === 'ProfitSharing') { openPsAdd(); } else { openEquityAdd(type); }
     });
 
     /* ================= Edit ================= */
@@ -2987,9 +3670,9 @@ $n         = dt_n();
       if (d) { openEquityEdit(d); }
     });
 
-    $('#tblShares tbody').on('click', '.btn-edit', function () {
-      var d = tables.Shares.row($(this).closest('tr')).data();
-      if (d) { openShareEdit(d); }
+    $('#profitsharing').on('click', '.btn-edit', function () {
+      var d = tables.ProfitSharing.row($(this).closest('tr')).data();
+      if (d) { openPsEdit(d.profitsharingid); }
     });
 
     /* ================= Delete (one shared modal) ================= */
@@ -3010,28 +3693,28 @@ $n         = dt_n();
       $('#deleteModal').modal('show');
     });
 
-    $('#tblShares tbody').on('click', '.btn-del', function () {
-      var d = tables.Shares.row($(this).closest('tr')).data();
+    $('#profitsharing').on('click', '.btn-del', function () {
+      var d = tables.ProfitSharing.row($(this).closest('tr')).data();
       if (!d) { return; }
-      deleteKind = 'share';
-      deleteId = d.shareid;
-      $('#delTitle').text('Delete Share');
+      deleteKind = 'ps';
+      deleteId = d.profitsharingid;
+      $('#delTitle').text('Delete Profit Sharing');
       $('#delText').empty().append(
-        document.createTextNode('Delete share '),
-        $('<b>').text('#' + d.shareid),
-        document.createTextNode(' (' + fmt(d.sharepercent) + '%, ' + (d.holdername || '') + ')? This cannot be undone.')
+        document.createTextNode('Delete profit sharing '),
+        $('<b>').text('#' + d.profitsharingid),
+        document.createTextNode(' (' + fmt(d.totalamount) + ')? This cannot be undone. Its owner portions and its journal entry are removed too.')
       );
       $('#deleteModal').modal('show');
     });
 
     $('#btnConfirmDelete').on('click', function () {
       var $btn = $(this).prop('disabled', true);
-      var isShare = (deleteKind === 'share');
-      var data = isShare ? { action: 'deleteshare', shareid: deleteId } : { action: 'delete', equityid: deleteId };
+      var isPs = (deleteKind === 'ps');
+      var data = isPs ? { action: 'deleteps', profitsharingid: deleteId } : { action: 'delete', equityid: deleteId };
       api(data).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
-          if (isShare) { reloadShares(); } else { reloadEquity(); }
+          if (isPs) { reloadPs(); } else { reloadEquity(); }
         } else {
           toastr.error(res.message);
         }
