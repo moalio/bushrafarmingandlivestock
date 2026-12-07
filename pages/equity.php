@@ -27,9 +27,9 @@ declare(strict_types=1);
  *                                         Credit Owner's Capital account (Equity)
  *   Drawing (sourcetype 'ownerdrawing'):  Debit  Owner's Drawing account (Equity)
  *                                         Credit cash / bank account (Assets)
- *   Profit sharing (sourcetype 'profitsharing', sourceid = profitsharingid), one pair of lines per owner portion:
- *                                         Debit  Retained Earnings account (Equity)
- *                                         Credit investment account of the owner (Equity)
+ *   Profit sharing (sourcetype 'profitsharing', sourceid = profitsharingid):
+ *                                         Debit  Retained Earnings account (Equity), ONE line for the whole distribution total
+ *                                         Credit investment account of each owner (Equity), one line per owner allocation
  *
  * Capital and Drawing lines carry skipbalance = 0: pages/chartofaccounts.php does NOT count the equity table in its
  * DT_BALANCE_SOURCES, so the journal line is what moves the cash account balance there.
@@ -38,9 +38,17 @@ declare(strict_types=1);
  * Edit replaces the journal entry, Delete removes it. The equity account of a row is read
  * back from its journal entry (the line whose account is of type Equity).
  *
- * Profit sharing: the percentages are entered per distribution, must total exactly 100.00 and the portions are
- * calculated in cents with the largest remainder rule, so they add up exactly to the total.
- * The total can never be more than the Retained Earnings balance (credit minus debit of its journal lines).
+ * Profit sharing (FIXED MONEY ALLOCATIONS, no percentages are entered):
+ *   - The distribution has one total (e.g. 10,000.00). Each participating owner gets a fixed amount.
+ *   - The page offers two modes: Equal (total split in whole cents, the extra cents go to the first owners of the list,
+ *     so 10,000.00 among five owners = 2,000.00 each) and Manual (the user types every amount).
+ *   - The server only trusts the posted amounts: every amount must be at least 0.01 and the amounts must add up
+ *     EXACTLY (in cents) to the distribution total.
+ *   - The total can never be more than the Retained Earnings balance (credit minus debit of its journal lines).
+ *     The Retained Earnings balance comes ONLY from the journal. A company valuation (for example 50,000.00)
+ *     is NOT a balance and is never used here: only profit already booked in Retained Earnings can be shared.
+ *   - profitsharingdetails.sharepercent is NOT NULL in the schema, so it is kept and filled with the share of the owner
+ *     in the total (derived from the amounts, information only). No SQL change is needed.
  *
  * This page writes to equity, profitsharings, profitsharingdetails, journalentries, journallines and activitylogs.
  *
@@ -944,13 +952,15 @@ function dt_log_equity(PDO $pdo, string $action, string $text): void
     );
 }
 
-/* ---------- Profit sharing ---------- */
+/* ---------- Profit sharing (fixed money allocations) ---------- */
 
 /**
  * Read and validate the posted profit sharing fields (used by saveps, before the transaction).
- * Only the participating owners are posted: owners[i][shareholderid], owners[i][percent], owners[i][accountid].
+ * Only the participating owners are posted: owners[i][shareholderid], owners[i][amount], owners[i][accountid].
+ * Every owner gets a fixed amount (equal or manual is decided in the browser; the server only checks the amounts):
+ * each amount is at least 0.01 and the amounts add up EXACTLY (in cents) to the distribution total.
  *
- * @return array{id:int,date:string,amount:float,retained:int,desc:?string,owners:list<array{holder:int,pct:int,account:int}>} Clean fields (pct in hundredths).
+ * @return array{id:int,date:string,amount:float,retained:int,desc:?string,owners:list<array{holder:int,cents:int,account:int}>} Clean fields (cents = allocation in whole cents).
  *
  * @throws DtFail On invalid input.
  */
@@ -986,8 +996,8 @@ function dt_read_ps_input(): array
         throw new DtFail('Select at least one owner.', false, 'owners');
     }
 
-    $owners   = [];
-    $pctTotal = 0;
+    $owners     = [];
+    $centsTotal = 0;
     foreach ($rawOwners as $row) {
         if (!is_array($row)) {
             throw new DtFail('Invalid owner row.', false, 'owners');
@@ -999,14 +1009,14 @@ function dt_read_ps_input(): array
         if (isset($owners[$holder])) {
             throw new DtFail('An owner can appear only once in a distribution.', false, 'owners');
         }
-        $rawPct  = trim((string)($row['percent'] ?? ''));
-        $account = (int)($row['accountid'] ?? 0);
-        if ($rawPct === '' || !is_numeric($rawPct)) {
-            throw new DtFail('Percentage must be between 0.01 and 100.', false, 'ownerpct:' . $holder);
+        $rawShare = trim((string)($row['amount'] ?? ''));
+        $account  = (int)($row['accountid'] ?? 0);
+        if ($rawShare === '' || !is_numeric($rawShare)) {
+            throw new DtFail('Enter an amount of at least 0.01 for this owner.', false, 'owneramt:' . $holder);
         }
-        $pct = dt_cents($rawPct);
-        if ($pct < 1 || $pct > 10000) {
-            throw new DtFail('Percentage must be between 0.01 and 100.', false, 'ownerpct:' . $holder);
+        $cents = dt_cents($rawShare);
+        if ($cents < 1 || $cents >= DT_MAX_AMOUNT * 100) {
+            throw new DtFail('Enter an amount of at least 0.01 for this owner.', false, 'owneramt:' . $holder);
         }
         if ($account <= 0) {
             throw new DtFail('Select an investment account for this owner.', false, 'owneracc:' . $holder);
@@ -1014,11 +1024,15 @@ function dt_read_ps_input(): array
         if ($account === $retained) {
             throw new DtFail('The Retained Earnings account must be different from every investment account.', false, 'owneracc:' . $holder);
         }
-        $owners[$holder] = ['holder' => $holder, 'pct' => $pct, 'account' => $account];
-        $pctTotal       += $pct;
+        $owners[$holder] = ['holder' => $holder, 'cents' => $cents, 'account' => $account];
+        $centsTotal     += $cents;
     }
-    if ($pctTotal !== 10000) {
-        throw new DtFail('The percentages total ' . dt_hundredths($pctTotal) . '%. They must total exactly 100.00%.', false, 'owners');
+    if ($centsTotal !== dt_cents($amount)) {
+        throw new DtFail(
+            'The allocations total ' . dt_money($centsTotal / 100) . '. They must equal the distribution total ' . dt_money($amount) . '.',
+            false,
+            'owners'
+        );
     }
 
     return [
@@ -1028,37 +1042,21 @@ function dt_read_ps_input(): array
 }
 
 /**
- * Split a total in cents by percentages in hundredths with the largest remainder rule.
- * The portions always add up exactly to the total. On equal remainders the first owner in the list wins.
+ * Share of an owner in the distribution, in hundredths of a percent, rounded half up with integers only
+ * (2,000.00 of 10,000.00 = 2000 = 20.00%). Information only: it fills profitsharingdetails.sharepercent (NOT NULL).
  *
- * @param int                $totalCents Total in cents.
- * @param array<int,int>     $percents   Percentage in hundredths per key (the values add up to 10000).
+ * @param int $cents      Allocation in cents.
+ * @param int $totalCents Distribution total in cents (above 0).
  *
- * @return array<int,int> Portion in cents per key.
+ * @return int Hundredths of a percent, from 0 to 10000.
  */
-function dt_split_cents(int $totalCents, array $percents): array
+function dt_share_hundredths(int $cents, int $totalCents): int
 {
-    $out   = [];
-    $rems  = [];
-    $given = 0;
-    foreach ($percents as $key => $pct) {
-        $product     = $totalCents * $pct;
-        $out[$key]   = intdiv($product, 10000);
-        $rems[$key]  = $product % 10000;
-        $given      += $out[$key];
+    if ($totalCents <= 0) {
+        return 0;
     }
 
-    $left = $totalCents - $given;
-    if ($left > 0) {
-        $keys = array_keys($rems);
-        $pos  = array_flip($keys);
-        usort($keys, static fn ($a, $b): int => ($rems[$b] <=> $rems[$a]) ?: ($pos[$a] <=> $pos[$b]));
-        foreach (array_slice($keys, 0, $left) as $key) {
-            $out[$key]++;
-        }
-    }
-
-    return $out;
+    return max(0, min(10000, intdiv(2 * $cents * 10000 + $totalCents, 2 * $totalCents)));
 }
 
 /**
@@ -1122,6 +1120,7 @@ function dt_check_ps_account(PDO $pdo, int $accountId, string $field, string $la
 /**
  * Available Retained Earnings in cents: credit minus debit of the account in journallines,
  * leaving out the journal entry of the distribution being edited. The balance may be negative.
+ * This is the ONLY source of the available amount: a company valuation is never a Retained Earnings balance.
  *
  * @param PDO $pdo       Connection.
  * @param int $accountId Retained Earnings account id.
@@ -1184,7 +1183,8 @@ function dt_ps_journal_delete(PDO $pdo, int $id): void
 
 /**
  * Post the balanced double entry of a profit sharing (inside the same transaction).
- * Per owner portion: Debit Retained Earnings, Credit the investment account of the owner. All lines skipbalance = 0.
+ * ONE debit line of the distribution total on Retained Earnings, then one credit line per owner allocation on the
+ * investment account of the owner (10,000.00 among five owners: Debit 10,000.00, Credit 2,000.00 x 5). All lines skipbalance = 0.
  * Total debits must equal total credits and the total of the distribution, otherwise nothing is saved.
  *
  * @param PDO                                      $pdo         Connection.
@@ -1192,7 +1192,7 @@ function dt_ps_journal_delete(PDO $pdo, int $id): void
  * @param string                                   $date        Entry date (Y-m-d).
  * @param string                                   $description Text.
  * @param int                                      $retained    Retained Earnings account id.
- * @param list<array{account:int,cents:int}>       $portions    Investment account and portion in cents of every owner.
+ * @param list<array{account:int,cents:int}>       $portions    Investment account and allocation in cents of every owner.
  * @param int                                      $totalCents  Total of the distribution in cents.
  *
  * @return void
@@ -1201,12 +1201,11 @@ function dt_ps_journal_delete(PDO $pdo, int $id): void
  */
 function dt_ps_journal_post(PDO $pdo, int $id, string $date, string $description, int $retained, array $portions, int $totalCents): void
 {
-    $lines   = [];
+    $lines   = [['account' => $retained, 'debit' => $totalCents, 'credit' => 0]];
     $debits  = 0;
     $credits = 0;
     foreach ($portions as $p) {
-        $lines[]  = ['account' => $retained, 'debit' => $p['cents'], 'credit' => 0];
-        $lines[]  = ['account' => $p['account'], 'debit' => 0, 'credit' => $p['cents']];
+        $lines[] = ['account' => $p['account'], 'debit' => 0, 'credit' => $p['cents']];
     }
     foreach ($lines as $l) {
         $debits  += $l['debit'];
@@ -1599,7 +1598,7 @@ function dt_act_listps(PDO $pdo): array
 }
 
 /**
- * One profit sharing with its owner portions (read-only, used to fill the edit modal).
+ * One profit sharing with its owner allocations (read-only, used to fill the edit modal).
  *
  * @param PDO $pdo Connection.
  *
@@ -1623,14 +1622,13 @@ function dt_act_getps(PDO $pdo): array
     $details = [];
     $rows    = dt_q(
         $pdo,
-        'SELECT shareholderid, sharepercent, amount, investmentaccountid
+        'SELECT shareholderid, amount, investmentaccountid
            FROM profitsharingdetails WHERE profitsharingid = :id ORDER BY profitsharingdetailid',
         ['id' => $id]
     )->fetchAll();
     foreach ($rows as $r) {
         $details[] = [
             'shareholderid'       => (int)$r['shareholderid'],
-            'sharepercent'        => round((float)$r['sharepercent'], 2),
             'amount'              => round((float)$r['amount'], 2),
             'investmentaccountid' => (int)$r['investmentaccountid'],
         ];
@@ -1680,6 +1678,8 @@ function dt_act_psbalance(PDO $pdo): array
  * Add (id = 0) or edit a profit sharing with its double entry (one transaction).
  * Locks, in this order: the header being edited, then the account rows (ascending id), then the balance is read.
  * Edit: the details and the journal entry are replaced.
+ * The allocations were already checked to add up exactly to the total (dt_read_ps_input); here the total is checked
+ * against the available Retained Earnings, so the allocations can never exceed it either.
  *
  * @param PDO $pdo Connection.
  *
@@ -1720,19 +1720,12 @@ function dt_act_saveps(PDO $pdo): array
             throw new DtFail('Amount exceeds the available Retained Earnings balance (' . dt_money($available / 100) . ').', false, 'totalamount');
         }
 
-        $percents = [];
+        $allocated = 0;
         foreach ($d['owners'] as $o) {
-            $percents[$o['holder']] = $o['pct'];
+            $allocated += $o['cents'];
         }
-        $cents = dt_split_cents($totalCents, $percents);
-        foreach ($d['owners'] as $o) {
-            if ($cents[$o['holder']] <= 0) {
-                throw new DtFail(
-                    'The portion of ' . $names[$o['holder']] . ' would be 0.00. Increase the total amount or the percentage.',
-                    false,
-                    'ownerpct:' . $o['holder']
-                );
-            }
+        if ($allocated !== $totalCents) {
+            throw new DtFail('The allocations must equal the distribution total.', false, 'owners');
         }
 
         $values = [
@@ -1763,6 +1756,7 @@ function dt_act_saveps(PDO $pdo): array
             $psId = (int)$pdo->lastInsertId();
         }
 
+        // sharepercent (NOT NULL in the schema) is the share of the owner in the total, derived from the amount (information only).
         $ins      = $pdo->prepare(
             'INSERT INTO profitsharingdetails (profitsharingid, shareholderid, sharepercent, amount, investmentaccountid)
              VALUES (:p, :s, :c, :m, :a)'
@@ -1770,13 +1764,13 @@ function dt_act_saveps(PDO $pdo): array
         $portions = [];
         foreach ($d['owners'] as $o) {
             $ins->execute([
-                'p' => $psId, 's' => $o['holder'], 'c' => dt_hundredths($o['pct']),
-                'm' => dt_hundredths($cents[$o['holder']]), 'a' => $o['account'],
+                'p' => $psId, 's' => $o['holder'], 'c' => dt_hundredths(dt_share_hundredths($o['cents'], $totalCents)),
+                'm' => dt_hundredths($o['cents']), 'a' => $o['account'],
             ]);
-            $portions[] = ['account' => $o['account'], 'cents' => $cents[$o['holder']]];
+            $portions[] = ['account' => $o['account'], 'cents' => $o['cents']];
         }
 
-        // Double entry. Per owner portion: Debit Retained Earnings, Credit the investment account of the owner.
+        // Double entry. One Debit of the total on Retained Earnings, one Credit per owner on the investment account of the owner.
         dt_ps_journal_post(
             $pdo,
             $psId,
@@ -2208,9 +2202,12 @@ select.is-invalid + .select2-container--bootstrap4 .select2-selection { border-c
 .ps-table { width: 100%; font-size: 14px; }
 .ps-table thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: nowrap; font-weight: 600; }
 .ps-table td { vertical-align: middle; }
-.ps-table .ps-pct { min-width: 100px; text-align: right; }
+.ps-table .ps-amt { min-width: 120px; text-align: right; }
 .ps-table .select2-container { min-width: 220px; }
 .ps-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.ps-mode { display: flex; align-items: center; gap: 8px; }
+.ps-mode label { margin: 0; }
+.ps-mode .form-control { width: auto; height: 32px; padding: 3px 8px; font-size: 14px; }
 .ps-summary { font-weight: 600; color: var(--heading); margin: 8px 0 0; }
 .ps-summary.ps-ok { color: var(--brand-accent-dark); }
 .ps-summary.ps-bad { color: var(--danger); }
@@ -2639,7 +2636,7 @@ function dt_modal_equity(array $holders, array $accounts, array $equityAccs, str
 }
 
 /**
- * Add / edit profit sharing modal.
+ * Add / edit profit sharing modal (fixed money allocations: Equal or Manual).
  *
  * @param array<int,array<string,mixed>> $holders    Shareholders (every one is a row of the owners table).
  * @param array<int,array<string,mixed>> $equityAccs Equity posting accounts (Retained Earnings and investment accounts).
@@ -2666,8 +2663,9 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
               <div class="invalid-feedback" id="psDateFb">Date is required.</div>
             </div>
             <div class="form-group col-md-6">
-              <label for="psTotal">Total Amount <span class="req">*</span></label>
+              <label for="psTotal">Distribution Total <span class="req">*</span></label>
               <input type="number" class="form-control" id="psTotal" step="0.01" min="0.01" required>
+              <div class="help-line">The amount moved out of Retained Earnings. Not the company value.</div>
               <div class="invalid-feedback" id="psTotalFb">Enter an amount greater than 0.</div>
             </div>
           </div>
@@ -2686,6 +2684,7 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
             <div class="form-group col-md-6" id="psBalanceGroup" hidden>
               <label for="psBalance">Available Retained Earnings</label>
               <input type="number" class="form-control" id="psBalance" step="0.01" readonly tabindex="-1">
+              <div class="help-line">Only this balance can be distributed.</div>
             </div>
           </div>
           <div class="form-group">
@@ -2696,7 +2695,13 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
 
           <div class="ps-head">
             <label class="mb-0">Owners <span class="req">*</span></label>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnSplitEqually"><i class="fas fa-equals mr-1" aria-hidden="true"></i> Split equally</button>
+            <div class="ps-mode">
+              <label for="psMode">Distribution</label>
+              <select class="form-control" id="psMode">
+                <option value="equal">Equal</option>
+                <option value="manual">Manual</option>
+              </select>
+            </div>
           </div>
           <div class="table-scroll">
             <table id="psOwners" class="table table-bordered ps-table mb-0">
@@ -2704,7 +2709,7 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
                 <tr>
                   <th class="px60 text-center">Pays</th>
                   <th>Owner</th>
-                  <th>Percentage</th>
+                  <th>Amount</th>
                   <th>Investment Account (Credit)</th>
                 </tr>
               </thead>
@@ -2715,8 +2720,8 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
                   <td class="text-center"><input type="checkbox" class="ps-check" id="psChk<?= $hid ?>" aria-label="Participates: <?= dt_e($h['name']) ?>"></td>
                   <td><label for="psChk<?= $hid ?>" class="mb-0"><?= dt_e($h['name']) ?></label></td>
                   <td>
-                    <input type="number" class="form-control ps-pct" step="0.01" min="0.01" max="100" disabled aria-label="Percentage of <?= dt_e($h['name']) ?>">
-                    <div class="invalid-feedback">Percentage must be between 0.01 and 100.</div>
+                    <input type="number" class="form-control ps-amt" step="0.01" min="0.01" disabled aria-label="Amount of <?= dt_e($h['name']) ?>">
+                    <div class="invalid-feedback">Enter an amount of at least 0.01 for this owner.</div>
                   </td>
                   <td>
                     <select class="form-control ps-acc" disabled aria-label="Investment account of <?= dt_e($h['name']) ?>">
@@ -2733,7 +2738,7 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
               </tbody>
             </table>
           </div>
-          <p class="ps-summary" id="psPctTotal">Total: 0.00% | Remaining: 100.00%</p>
+          <p class="ps-summary" id="psAllocTotal">Allocated: 0.00 of 0.00 | Remaining: 0.00</p>
           <div class="ps-error" id="psOwnersFb" hidden></div>
 
           <div class="mt-3">
@@ -2741,11 +2746,11 @@ function dt_modal_ps(array $holders, array $equityAccs, string $today): void
             <div class="table-scroll">
               <table id="psPreview" class="table table-sm table-bordered ps-table mb-0">
                 <thead>
-                  <tr><th>Owner</th><th class="text-right">Percentage</th><th class="text-right">Portion</th></tr>
+                  <tr><th>Owner</th><th class="text-right">Amount</th><th class="text-right">Share of total</th></tr>
                 </thead>
                 <tbody></tbody>
                 <tfoot>
-                  <tr><th>Total</th><th class="text-right" id="psPrevPct">-</th><th class="text-right" id="psPrevAmt">-</th></tr>
+                  <tr><th>Total</th><th class="text-right" id="psPrevAmt">-</th><th class="text-right" id="psPrevPct">-</th></tr>
                 </tfoot>
               </table>
             </div>
@@ -3590,9 +3595,9 @@ $n         = dt_n();
       }).always(function () { $btn.prop('disabled', false); });
     });
 
-    /* ================= Profit sharing modal ================= */
+    /* ================= Profit sharing modal (fixed money allocations) ================= */
 
-    var PCT_FB = 'Percentage must be between 0.01 and 100.';
+    var AMT_FB = 'Enter an amount of at least 0.01 for this owner.';
     var ACC_FB = 'Select an investment account for this owner.';
 
     function psRows() { return $('#psOwners tbody tr.ps-owner'); }
@@ -3603,28 +3608,19 @@ $n         = dt_n();
       return psRows().filter(function () { return $(this).find('.ps-check').prop('checked'); });
     }
 
-    // Text to whole hundredths (cents or hundredths of a percent)
+    // Text to whole cents
     function psCents(v) {
       var n = parseFloat(v);
       return isNaN(n) ? 0 : Math.round(n * 100);
     }
 
-    // Largest remainder rule in whole cents; same result as the server (ties go to the first owner of the list)
-    function psSplit(total, pcts) {
-      var out = [], rems = [], given = 0, i, prod;
-      for (i = 0; i < pcts.length; i++) {
-        prod = total * pcts[i];
-        out[i] = Math.floor(prod / 10000);
-        rems[i] = prod % 10000;
-        given += out[i];
-      }
-      var left = total - given;
-      if (left > 0) {
-        var idx = [];
-        for (i = 0; i < pcts.length; i++) { idx.push(i); }
-        idx.sort(function (a, b) { return (rems[b] - rems[a]) || (a - b); });
-        for (i = 0; i < left && i < idx.length; i++) { out[idx[i]]++; }
-      }
+    // Equal split in whole cents: the first owners of the list get the extra 0.01 (10,000.00 among 5 = 2,000.00 each)
+    function psSplitEqual(total, n) {
+      var out = [], base, rem, i;
+      if (n <= 0) { return out; }
+      base = Math.floor(total / n);
+      rem  = total - base * n;
+      for (i = 0; i < n; i++) { out.push(base + (i < rem ? 1 : 0)); }
       return out;
     }
 
@@ -3635,46 +3631,66 @@ $n         = dt_n();
     function psClearOwnerInvalid() {
       psOwnersError('');
       psRows().each(function () {
-        $(this).find('.ps-pct').removeClass('is-invalid').siblings('.invalid-feedback').text(PCT_FB);
+        $(this).find('.ps-amt').removeClass('is-invalid').siblings('.invalid-feedback').text(AMT_FB);
         $(this).find('.ps-acc').removeClass('is-invalid').siblings('.invalid-feedback').text(ACC_FB);
       });
     }
 
-    /* Live percentage total and preview (owner, percentage, portion) */
+    /* Mode: Equal fills the amounts and locks them, Manual lets the user type every amount */
+    function psIsEqual() { return $('#psMode').val() === 'equal'; }
+
+    function psApplyMode() {
+      $('#psOwners .ps-amt').prop('readonly', psIsEqual());
+    }
+
+    function psApplyEqual() {
+      var $rows = psParticipating();
+      var total = psCents($('#psTotal').val());
+      var parts = (total > 0) ? psSplitEqual(total, $rows.length) : [];
+      $rows.each(function (i) {
+        $(this).find('.ps-amt').val(parts.length ? (parts[i] / 100).toFixed(2) : '').removeClass('is-invalid');
+      });
+    }
+
+    /* Live allocation total and preview (owner, amount, share of the total) */
     function psRefresh() {
       var $rows = psParticipating();
-      var names = [], pcts = [], pctTotal = 0;
+      var names = [], amts = [], allocated = 0;
       $rows.each(function () {
-        var p = psCents($(this).find('.ps-pct').val());
+        var c = psCents($(this).find('.ps-amt').val());
         names.push($.trim($(this).find('label').text()));
-        pcts.push(p);
-        pctTotal += p;
+        amts.push(c);
+        allocated += c;
       });
 
-      var $sum = $('#psPctTotal');
-      $sum.text('Total: ' + fmt(pctTotal / 100) + '% | Remaining: ' + fmt((10000 - pctTotal) / 100) + '%');
-      $sum.toggleClass('ps-ok', $rows.length > 0 && pctTotal === 10000);
-      $sum.toggleClass('ps-bad', $rows.length > 0 && pctTotal !== 10000);
+      var total     = psCents($('#psTotal').val());
+      var remaining = total - allocated;
+      var $sum      = $('#psAllocTotal');
+      var balanced  = ($rows.length > 0 && total > 0 && remaining === 0);
+      $sum.text('Allocated: ' + fmt(allocated / 100) + ' of ' + fmt(total / 100) + ' | Remaining: ' + fmt(remaining / 100));
+      $sum.toggleClass('ps-ok', balanced);
+      $sum.toggleClass('ps-bad', $rows.length > 0 && !balanced);
 
-      var total = psCents($('#psTotal').val());
-      var portions = (pctTotal === 10000 && total > 0) ? psSplit(total, pcts) : null;
       var $body = $('#psPreview tbody').empty();
-      var amtSum = 0, i;
-
+      var i;
       if ($rows.length === 0) {
         $body.append($('<tr>').append($('<td>', { colspan: 3, 'class': 'text-muted text-center' }).text('No owner selected.')));
       }
       for (i = 0; i < names.length; i++) {
-        if (portions) { amtSum += portions[i]; }
         $body.append(
           $('<tr>')
             .append($('<td>').text(names[i]))
-            .append($('<td>', { 'class': 'text-right' }).text(fmt(pcts[i] / 100) + '%'))
-            .append($('<td>', { 'class': 'text-right' }).text(portions ? fmt(portions[i] / 100) : '-'))
+            .append($('<td>', { 'class': 'text-right' }).text(fmt(amts[i] / 100)))
+            .append($('<td>', { 'class': 'text-right' }).text(total > 0 ? fmt(Math.round(amts[i] * 10000 / total) / 100) + '%' : '-'))
         );
       }
-      $('#psPrevPct').text($rows.length ? fmt(pctTotal / 100) + '%' : '-');
-      $('#psPrevAmt').text(portions ? fmt(amtSum / 100) : '-');
+      $('#psPrevAmt').text($rows.length ? fmt(allocated / 100) : '-');
+      $('#psPrevPct').text($rows.length && total > 0 ? fmt(Math.round(allocated * 10000 / total) / 100) + '%' : '-');
+    }
+
+    function psSync() {
+      if (psIsEqual()) { psApplyEqual(); }
+      psRefresh();
     }
 
     /* Available Retained Earnings of the chosen account (late answers are ignored with a request counter) */
@@ -3708,11 +3724,13 @@ $n         = dt_n();
       $('#psBalanceGroup').prop('hidden', true);
       $('#psId').val(0);
       $('#psDate').val(TODAY);
+      $('#psMode').val('equal');
+      psApplyMode();
       setSelect($('#psRetained'), '');
       psRows().each(function () {
         var $tr = $(this);
         $tr.find('.ps-check').prop('checked', false);
-        $tr.find('.ps-pct').val('').prop('disabled', true);
+        $tr.find('.ps-amt').val('').prop('disabled', true);
         var $a = $tr.find('.ps-acc').prop('disabled', true);
         setSelect($a, '');
       });
@@ -3753,10 +3771,19 @@ $n         = dt_n();
           var $tr = psRow(r.shareholderid);
           if (!$tr.length) { return; }
           $tr.find('.ps-check').prop('checked', true);
-          $tr.find('.ps-pct').prop('disabled', false).val(Number(r.sharepercent).toFixed(2));
+          $tr.find('.ps-amt').prop('disabled', false).val(Number(r.amount).toFixed(2));
           var $a = $tr.find('.ps-acc').prop('disabled', false);
           setSelect($a, r.investmentaccountid);
         });
+
+        // Saved amounts that match an equal split open in Equal mode, any other split opens in Manual mode
+        var $rows = psParticipating();
+        var parts = psSplitEqual(psCents(d.totalamount), $rows.length);
+        var same  = ($rows.length > 0);
+        $rows.each(function (i) { if (psCents($(this).find('.ps-amt').val()) !== parts[i]) { same = false; } });
+        $('#psMode').val(same ? 'equal' : 'manual');
+        psApplyMode();
+
         psSetTitle();
         psLoadBalance();
         psRefresh();
@@ -3764,11 +3791,11 @@ $n         = dt_n();
       });
     }
 
-    /* Owner row: the checkbox enables or clears the percentage and the investment account */
+    /* Owner row: the checkbox enables or clears the amount and the investment account */
     $('#psOwners').on('change', '.ps-check', function () {
       var $tr = $(this).closest('tr');
       var on  = this.checked;
-      var $p  = $tr.find('.ps-pct').prop('disabled', !on);
+      var $p  = $tr.find('.ps-amt').prop('disabled', !on);
       var $a  = $tr.find('.ps-acc').prop('disabled', !on);
       if (!on) {
         $p.val('').removeClass('is-invalid');
@@ -3776,38 +3803,26 @@ $n         = dt_n();
         setSelect($a, '');
       }
       psOwnersError('');
-      psRefresh();
+      psSync();
     });
 
-    $('#psOwners').on('input change', '.ps-pct, .ps-acc', function () {
+    $('#psOwners').on('input change', '.ps-amt, .ps-acc', function () {
       $(this).removeClass('is-invalid');
       psOwnersError('');
       psRefresh();
     });
 
-    $('#psTotal').on('input change', function () { $(this).removeClass('is-invalid'); psRefresh(); });
+    $('#psTotal').on('input change', function () { $(this).removeClass('is-invalid'); psSync(); });
+
+    $('#psMode').on('change', function () {
+      psApplyMode();
+      psOwnersError('');
+      psSync();
+    });
 
     $('#psRetained').on('change', function () {
       $(this).removeClass('is-invalid');
       psLoadBalance();
-    });
-
-    /* Split equally: whole hundredths, the first owners get the extra 0.01 so the total is exactly 100.00 */
-    $('#btnSplitEqually').on('click', function () {
-      var $rows = psParticipating();
-      var n = $rows.length;
-      if (n === 0) {
-        toastr.warning('Select at least one owner first.');
-        return;
-      }
-      var base = Math.floor(10000 / n);
-      var rem  = 10000 - base * n;
-      $rows.each(function (i) {
-        var v = base + (i < rem ? 1 : 0);
-        $(this).find('.ps-pct').val((v / 100).toFixed(2)).removeClass('is-invalid');
-      });
-      psOwnersError('');
-      psRefresh();
     });
 
     /* Server answer for a field: header fields, the owners block or one cell of an owner row */
@@ -3818,13 +3833,13 @@ $n         = dt_n();
         return;
       }
       if (f === 'owners') {
-        psParticipating().find('.ps-pct').addClass('is-invalid').siblings('.invalid-feedback').text('');
+        psParticipating().find('.ps-amt').addClass('is-invalid').siblings('.invalid-feedback').text('');
         psOwnersError(res.message);
         return;
       }
-      var m = /^owner(pct|acc):(\d+)$/.exec(f);
+      var m = /^owner(amt|acc):(\d+)$/.exec(f);
       if (m) {
-        var $in = psRow(m[2]).find(m[1] === 'pct' ? '.ps-pct' : '.ps-acc');
+        var $in = psRow(m[2]).find(m[1] === 'amt' ? '.ps-amt' : '.ps-acc');
         $in.addClass('is-invalid').siblings('.invalid-feedback').text(res.message);
         focusField($in);
       }
@@ -3846,33 +3861,34 @@ $n         = dt_n();
       var rows = psParticipating().get();
       if (rows.length === 0) { psOwnersError('Select at least one owner.'); return; }
 
-      var owners = [], pctTotal = 0, i;
+      var totalCents = psCents($('#psTotal').val());
+      var owners = [], allocated = 0, i;
       for (i = 0; i < rows.length; i++) {
         var $tr = $(rows[i]);
-        var $p  = $tr.find('.ps-pct');
+        var $p  = $tr.find('.ps-amt');
         var $a  = $tr.find('.ps-acc');
-        var pv  = parseFloat($p.val());
+        var pc  = psCents($p.val());
         var acc = $a.val();
 
-        if (isNaN(pv) || pv < 0.01 || pv > 100) { $p.addClass('is-invalid'); focusField($p); return; }
-        if (!acc)                               { $a.addClass('is-invalid').siblings('.invalid-feedback').text(ACC_FB); focusField($a); return; }
+        if (pc < 1)  { $p.addClass('is-invalid').siblings('.invalid-feedback').text(AMT_FB); focusField($p); return; }
+        if (!acc)    { $a.addClass('is-invalid').siblings('.invalid-feedback').text(ACC_FB); focusField($a); return; }
         if (acc === retained) {
           $a.addClass('is-invalid').siblings('.invalid-feedback').text('The Retained Earnings account must be different from every investment account.');
           focusField($a);
           return;
         }
-        pctTotal += psCents($p.val());
-        owners.push({ shareholderid: $tr.attr('data-holder'), percent: $p.val(), accountid: acc });
+        allocated += pc;
+        owners.push({ shareholderid: $tr.attr('data-holder'), amount: $p.val(), accountid: acc });
       }
 
-      if (pctTotal !== 10000) {
-        psParticipating().find('.ps-pct').addClass('is-invalid').siblings('.invalid-feedback').text('');
-        psOwnersError('The percentages total ' + fmt(pctTotal / 100) + '%. They must total exactly 100.00%.');
+      if (allocated !== totalCents) {
+        psParticipating().find('.ps-amt').addClass('is-invalid').siblings('.invalid-feedback').text('');
+        psOwnersError('The allocations total ' + fmt(allocated / 100) + '. They must equal the distribution total ' + fmt(totalCents / 100) + '.');
         return;
       }
 
       var bal = $('#psBalance').val();
-      if (bal !== '' && psCents($('#psTotal').val()) > psCents(bal)) {
+      if (bal !== '' && totalCents > psCents(bal)) {
         focusField(markInvalid(PS_FIELDS, 'totalamount', 'Amount exceeds the available Retained Earnings balance (' + fmt(bal) + ').'));
         return;
       }
@@ -3942,7 +3958,7 @@ $n         = dt_n();
       $('#delText').empty().append(
         document.createTextNode('Delete profit sharing '),
         $('<b>').text('#' + d.profitsharingid),
-        document.createTextNode(' (' + fmt(d.totalamount) + ')? This cannot be undone. Its owner portions and its journal entry are removed too.')
+        document.createTextNode(' (' + fmt(d.totalamount) + ')? This cannot be undone. Its owner allocations and its journal entry are removed too.')
       );
       $('#deleteModal').modal('show');
     });
