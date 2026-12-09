@@ -275,10 +275,10 @@ function dt_icon(string $name): string
         'arrow-up'   => '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>',
         'arrow-down' => '<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
-        'files'      => '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
         'farms'       => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'   => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+        'workspace_old'   => '<rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/>',
         'investments' => '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
-        'tasks'       => '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/><polyline points="9 14 11 16 15 12"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -432,6 +432,7 @@ $allNavigation = [
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
         ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -445,10 +446,12 @@ $allNavigation = [
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
         ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
+    /* REMOVED Tasks / Files menu (kept only as a comment)
     ['key' => 'tasks', 'label' => 'Tasks / Files', 'icon' => 'tasks', 'menu' => 12, 'submenu' => 1, 'page' => 'tasks.php', 'subs' => [
         ['label' => 'Tasks', 'page' => 'tasks.php', 'submenu' => 1],
         ['label' => 'Files', 'page' => 'files.php', 'submenu' => 2],
     ]],
+    */
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
         ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
@@ -470,7 +473,6 @@ $allNavigation = [
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
         ['label' => 'Investments Report', 'page' => 'investmentsreport.php', 'submenu' => 24],
         ['label' => 'Farms Report',       'page' => 'farmsreport.php',       'submenu' => 25],
-        ['label' => 'Tasks Report',       'page' => 'tasksreport.php',       'submenu' => 26],
         ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
