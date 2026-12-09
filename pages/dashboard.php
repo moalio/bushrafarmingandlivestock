@@ -275,9 +275,10 @@ function dt_icon(string $name): string
         'arrow-up'   => '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>',
         'arrow-down' => '<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'files'      => '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
         'farms'       => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
         'investments' => '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
-        'tasks'       => '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
+        'tasks'       => '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/><polyline points="9 14 11 16 15 12"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -413,6 +414,7 @@ $logoUrl    = dt_find_logo(DT_LOGO_FILE);
  *   Reports    > Tasks Report     tasksreport.php      8-26  (new)
  *   Farms                         farms.php            13-1  (new: stand alone)
  *   Tasks                         tasks.php            12-1  (new: stand alone)
+ *   Tasks      > Files            files.php            12-2  (new: shares the Tasks menu)
  *   Accounting > Investments      investments.php      7-11  (new: moved from stand alone 11-1)
  *
  * @var list<array<string,mixed>> $allNavigation
@@ -443,7 +445,10 @@ $allNavigation = [
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
         ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
-    ['key' => 'tasks', 'label' => 'Tasks', 'icon' => 'tasks', 'menu' => 12, 'submenu' => 1, 'page' => 'tasks.php', 'subs' => []],
+    ['key' => 'tasks', 'label' => 'Tasks / Files', 'icon' => 'tasks', 'menu' => 12, 'submenu' => 1, 'page' => 'tasks.php', 'subs' => [
+        ['label' => 'Tasks', 'page' => 'tasks.php', 'submenu' => 1],
+        ['label' => 'Files', 'page' => 'files.php', 'submenu' => 2],
+    ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
         ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
@@ -680,7 +685,7 @@ $nonce = dt_e(dt_nonce());
         .side-menu .nav-btn[aria-expanded="true"] > .ico:last-child { transform: rotate(180deg); }
         .side-menu .sub { display: none; background: var(--surface); }
         .side-menu .sub.show { display: block; }
-        .side-menu .sub a { padding: 9px 20px 9px 56px; font-size: 14px; }
+        .side-menu .sub a { padding: 11px 20px 11px 56px; font-size: 15px; }
         .backdrop { display: none; }
 
         /* Content */
