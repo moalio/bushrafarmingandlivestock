@@ -275,6 +275,9 @@ function dt_icon(string $name): string
         'arrow-up'   => '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>',
         'arrow-down' => '<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'       => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'investments' => '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
+        'tasks'       => '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -398,18 +401,26 @@ $logoUrl    = dt_find_logo(DT_LOGO_FILE);
  * Permission ids follow DT_ROUTES of db.php where the page already has one.
  * NEW pages and their ids (must be added to DT_ROUTES and to the catalog of pages/users.php):
  *   People     > Lenders          lenders.php          6-5
+ *   People     > Investees        investees.php        6-6   (new)
  *   Accounting > General Journal  generaljournal.php   7-10
  *   Accounting > Customer Deposit customerdeposit.php  7-9   (had no id in DT_ROUTES)
  *   Reports    > Purchase Report  purchasesreport.php  8-2   (already in DT_ROUTES)
  *   Reports    > Deposit Report   depositreport.php    8-21  (had no id in DT_ROUTES)
  *   Reports    > Trial Balance    trialbalance.php     8-22  (new: no id in DT_ROUTES yet)
  *   Reports    > Products Report  productsreport.php   8-23  (new: no id in DT_ROUTES yet)
+ *   Reports    > Investments Rpt  investmentsreport.php 8-24 (new)
+ *   Reports    > Farms Report     farmsreport.php      8-25  (new)
+ *   Reports    > Tasks Report     tasksreport.php      8-26  (new)
+ *   Farms                         farms.php            13-1  (new: stand alone)
+ *   Tasks                         tasks.php            12-1  (new: stand alone)
+ *   Accounting > Investments      investments.php      7-11  (new: moved from stand alone 11-1)
  *
  * @var list<array<string,mixed>> $allNavigation
  */
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',    'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
@@ -417,6 +428,7 @@ $allNavigation = [
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
@@ -429,7 +441,9 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
+    ['key' => 'tasks', 'label' => 'Tasks', 'icon' => 'tasks', 'menu' => 12, 'submenu' => 1, 'page' => 'tasks.php', 'subs' => []],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
         ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
@@ -449,6 +463,9 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php', 'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',       'submenu' => 25],
+        ['label' => 'Tasks Report',       'page' => 'tasksreport.php',       'submenu' => 26],
         ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
