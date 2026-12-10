@@ -11,9 +11,10 @@ declare(strict_types=1);
  * nothing is saved. Same shell as pages/livestock.php (topbar, sidebar, footer, CSS, DataTable).
  *
  * 3 tabs, each with its own card, Add button, static rows, Add/Edit modal and Delete modal:
- *   Raw Materials  (prefix rm)
- *   Work in Process (prefix wp)
- *   Finished Goods (prefix fg)
+ *   Raw Materials  (prefix rm)  fields match the `rawmaterials` table:
+ *                               rawmaterialname, rawmaterialtype
+ *   Work in Process (prefix wp)   tab only, its Add button does not open yet
+ *   Finished Goods (prefix fg)    tab only, its Add button does not open yet
  *
  * LOGIN REQUIRED: signed-in user with the Farms permission (menu 13, submenu 1).
  * ---------------------------------------------------------------
@@ -128,8 +129,8 @@ function dt_icon(string $name): string
 }
 
 /* ================================================================
- * 2. DESIGN DATA: the 3 tabs (fields, static rows). No database.
- * Field: [key, label, type (text|number|money|date|select), options (select only), required]
+ * 2. DESIGN DATA: Raw Materials (fields, static rows). No database.
+ * Field: [key (= rawmaterials column), label, type (text|number|money|date|select), options (select only), required, placeholder]
  * A row is a list of values in the same order as the fields.
  * ============================================================== */
 
@@ -142,12 +143,8 @@ $farmTabs = [
             ['rmAdjustments', 'btn-secondary', 'fa-sliders-h',     'Adjustments'],
         ],
         'fields' => [
-            ['name',     'Name',          'text',   [], true],
-            ['category', 'Category',      'select', ['Feed', 'Seed', 'Fertilizer', 'Medicine', 'Packaging', 'Fuel'], true],
-            ['unit',     'Unit',          'select', ['kg', 'bag', 'litre', 'ton', 'piece'], true],
-            ['stock',    'Quantity On Hand', 'number', [], true],
-            ['cost',     'Cost Each',     'money',  [], true],
-            ['status',   'Status',        'select', ['In Stock', 'Low Stock', 'Out of Stock'], true],
+            ['rawmaterialname', 'Raw Material Name', 'text', [], true, ''],
+            ['rawmaterialtype', 'Raw Material Type', 'text', [], true, ''],
         ],
         'rows' => [],
     ],
@@ -627,6 +624,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
             <p class="page-sub">Manage raw materials, work in process and finished goods of the farm.</p>
         </div>
 
+        <?php if (count($farmTabs) > 1): ?>
         <!-- ===================== Tabs ===================== -->
         <ul class="nav nav-tabs farm-tabs" id="farmTabs" role="tablist">
             <?php $first = true; foreach ($farmTabs as $p => $t): ?>
@@ -637,10 +635,11 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                 </li>
             <?php $first = false; endforeach; ?>
         </ul>
+        <?php endif; ?>
 
         <div class="tab-content">
         <?php $first = true; foreach ($farmTabs as $p => $t): ?>
-            <div class="tab-pane fade<?= $first ? ' show active' : '' ?>" id="pane-<?= $p ?>" role="tabpanel" aria-labelledby="tab-<?= $p ?>">
+            <div class="tab-pane fade<?= $first ? ' show active' : '' ?>" id="pane-<?= $p ?>" role="tabpanel"<?= count($farmTabs) > 1 ? ' aria-labelledby="tab-' . $p . '"' : '' ?>>
               <div class="row">
                 <div class="col-12 mb-4">
                   <div class="card">
@@ -715,7 +714,8 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
         <div class="modal-body">
           <input type="hidden" id="<?= $p ?>-id" value="0">
           <?php foreach ($t['fields'] as $f):
-              $id = $p . '-' . $f[0]; ?>
+              $id          = $p . '-' . $f[0];
+              $placeholder = (string)($f[5] ?? ''); ?>
             <div class="form-group">
               <label for="<?= $id ?>"><?= dt_e($f[1]) ?><?= $f[4] ? ' <span class="req">*</span>' : '' ?></label>
               <?php if ($f[2] === 'select'): ?>
@@ -730,12 +730,11 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
               <?php elseif ($f[2] === 'date'): ?>
                 <input type="date" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>"<?= $f[4] ? ' required' : '' ?>>
               <?php else: ?>
-                <input type="text" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>" maxlength="150"<?= $f[4] ? ' required' : '' ?>>
+                <input type="text" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>" maxlength="<?= $f[0] === 'rawmaterialtype' ? '100' : '150' ?>"<?= $placeholder !== '' ? ' placeholder="' . dt_e($placeholder) . '"' : '' ?><?= $f[4] ? ' required' : '' ?>>
               <?php endif; ?>
               <div class="invalid-feedback"><?= dt_e($f[1]) ?> is required.</div>
             </div>
           <?php endforeach; ?>
-          <p class="design-note">Design only: nothing is saved yet.</p>
         </div>
         <div class="modal-footer">
           <button type="submit" class="btn btn-success btn-sm"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
@@ -916,8 +915,9 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
       $('#modal-' + p).modal('show');
     }
 
-    /* Add buttons stay as design only: they do not open a modal yet */
-    $('.farm-table tbody').on('click', '.btn-edit', function () {
+    /* Only Raw Materials opens its modals for now; Work in Process and Finished Goods stay closed until their section */
+    $('.btn-add[data-p="rm"]').on('click', function () { openModal('rm', null); });
+    $('#tbl-rm tbody').on('click', '.btn-edit', function () {
       var p = $(this).closest('table').attr('data-p');
       openModal(p, JSON.parse($(this).closest('tr').attr('data-vals')));
     });
@@ -938,7 +938,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     });
 
     /* ---------- Delete modal ---------- */
-    $('.farm-table tbody').on('click', '.btn-del', function () {
+    $('#tbl-rm tbody').on('click', '.btn-del', function () {
       var p = $(this).closest('table').attr('data-p'), vals = JSON.parse($(this).closest('tr').attr('data-vals'));
       $('#delName-' + p).text(vals[TABS[p].keys[0]]);
       $('#del-' + p).modal('show');
