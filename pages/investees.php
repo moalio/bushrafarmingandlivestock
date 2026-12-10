@@ -6,10 +6,10 @@ if (!defined('DT_ALLOW_CDN')) { define('DT_ALLOW_CDN', true); }
 require_once __DIR__ . '/../db.php';
 
 const BF_TYPES    = ['Individual', 'Corporate'];
-const BF_FIELDS   = ['name' => 150, 'contact' => 50, 'address' => 255, 'licensenumber' => 100,
+const BF_FIELDS   = ['name' => 150, 'contact' => 50, 'address' => 255,
     'representativename' => 150, 'representativetitle' => 100, 'representativecontact' => 50, 'guarantorname' => 150,
     'guarantorcontact' => 50, 'guarantorrelationship' => 100, 'note' => 255];
-const BF_FILES    = ['representativeidentityfile', 'guarantoridentityfile'];
+const BF_FILES    = ['identityfile', 'licensefile', 'constitutionfile', 'representativeidentityfile', 'guarantoridentityfile'];
 const BF_MIMES    = ['application/pdf' => 'pdf', 'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
 const BF_DIR      = 'uploads/investees/';
 const BF_MAX_SIZE = 5242880; // 5 MB
@@ -53,7 +53,7 @@ function bf_unlink(?string $path): void
     }
 }
 
-/** Save one posted identity file; null when none was chosen. */
+/** Save one posted document; null when none was chosen. */
 function bf_upload(string $field): ?string
 {
     $f = $_FILES[$field] ?? null;
@@ -63,7 +63,7 @@ function bf_upload(string $field): ?string
     if ($ext === null) { throw new BfFail('Only PDF, JPG, PNG or WEBP files are allowed.'); }
     $dir = __DIR__ . '/../' . BF_DIR;
     if (!is_dir($dir) && !mkdir($dir, 0755, true)) { throw new BfFail('Upload folder cannot be created.'); }
-    // Identity documents are private: block direct URL access.
+    // Identity and company documents are private: block direct URL access.
     if (!is_file($dir . '.htaccess')) { file_put_contents($dir . '.htaccess', "Require all denied\n"); }
     $name = bin2hex(random_bytes(16)) . '.' . $ext;
     if (!move_uploaded_file($f['tmp_name'], $dir . $name)) { throw new BfFail('File could not be saved.'); }
@@ -95,8 +95,11 @@ function bf_save(): array
                 $keep = empty($_POST['remove_' . $field]) ? ($row[$field] ?? null) : null;
                 $d[$field] = $new[$field] ?? $keep;
             }
-            if ($type !== 'Corporate') {
-                $d['licensenumber'] = $d['representativename'] = $d['representativetitle'] = $d['representativecontact'] = $d['representativeidentityfile'] = null;
+            if ($type === 'Corporate') {
+                $d['identityfile'] = null; // Individual only
+            } else {
+                $d['licensefile'] = $d['constitutionfile'] = null;
+                $d['representativename'] = $d['representativetitle'] = $d['representativecontact'] = $d['representativeidentityfile'] = null;
             }
             if ($type === 'Corporate' && $d['representativename'] !== null && $d['representativetitle'] === null) {
                 throw new BfFail('Representative title is required.');
@@ -141,7 +144,7 @@ function bf_delete(): array
         if ($used) { throw new BfFail("Cannot delete \"{$row['name']}\": it has $used investment(s)."); }
         bf_q('DELETE FROM investees WHERE investeeid = :id', ['id' => $id]);
         bf_log('Delete', 'Investee deleted: ' . $row['name']);
-        $files = [$row['representativeidentityfile'], $row['guarantoridentityfile']];
+        $files = array_map(static fn ($f) => $row[$f], BF_FILES);
     });
     array_map('bf_unlink', $files);
 
@@ -170,7 +173,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     }
 }
 
-/* Protected document viewer: investees.php?id=1&doc=guarantoridentityfile */
+/* Protected document viewer: investees.php?id=1&doc=licensefile */
 if (isset($_GET['doc'])) {
     $doc  = in_array($_GET['doc'], BF_FILES, true) ? $_GET['doc'] : BF_FILES[0];
     $path = (string)bf_q("SELECT $doc FROM investees WHERE investeeid = :id", ['id' => (int)($_GET['id'] ?? 0)])->fetchColumn();
@@ -309,7 +312,7 @@ body.closed #side{display:none}body.closed main{margin-left:0}
       <?php foreach (BF_TYPES as $i => $t): ?><li class="nav-item"><a class="nav-link py-1<?= $i ? '' : ' active' ?>" data-toggle="pill" data-type="<?= $t ?>" href="#"><?= $t ?></a></li><?php endforeach; ?>
     </ul>
     <div class="table-responsive"><table id="tbl" class="table table-hover table-bordered w-100">
-      <thead><tr><th>#</th><th>Name</th><th>Contact</th><th>Address</th><th>License</th><th>Representative</th><th>Guarantor</th><th>Note</th><th>Action</th></tr></thead>
+      <thead><tr><th>#</th><th>Name</th><th>Contact</th><th>Address</th><th>Documents</th><th>Representative</th><th>Guarantor</th><th>Note</th><th>Action</th></tr></thead>
     </table></div>
   </div></div>
   <footer class="text-center text-muted pt-4">&copy; <?= date('Y') ?> Bushra Farming and Livestock. All rights reserved.</footer>
@@ -322,7 +325,9 @@ body.closed #side{display:none}body.closed main{margin-left:0}
       <input type="hidden" name="investeeid" id="investeeid"><input type="hidden" name="investeetype" id="investeetype">
       <?php
       bf_input('name', 'Name *'); bf_input('contact', 'Contact'); bf_input('address', 'Address');
-      bf_input('licensenumber', 'License number', 'corp');
+      bf_file('identityfile', 'Identity document (PDF or image)', 'ind');
+      bf_file('licensefile', 'License file (PDF or image)', 'corp');
+      bf_file('constitutionfile', 'Constitution file (PDF or image)', 'corp');
       bf_input('representativename', 'Representative name', 'corp'); bf_input('representativetitle', 'Representative title', 'corp');
       bf_input('representativecontact', 'Representative contact', 'corp');
       bf_file('representativeidentityfile', 'Representative ID (PDF or image)', 'corp');
@@ -354,12 +359,22 @@ $(function () {
   var FILES = <?= json_encode(BF_FILES) ?>;
   function esc(s) { return $('<div>').text(s == null ? '' : s).html().replace(/"/g, '&quot;'); }
   function text(d) { return esc(d); }
+  function link(row, field, label) {
+    return '<a target="_blank" href="investees.php?id=' + Number(row.investeeid) + '&doc=' + field + '">' + label + '</a>';
+  }
   function person(row, key, extra) {
     var out = [row[key + 'name'], row[key + 'contact'], extra].filter(Boolean).map(esc);
-    if (row[key + 'identityfile']) out.push('<a target="_blank" href="investees.php?id=' + row.investeeid + '&doc=' + key + 'identityfile">View ID</a>');
+    if (row[key + 'identityfile']) out.push(link(row, key + 'identityfile', 'View ID'));
     return out.join('<br>');
   }
-  var cols = { columns: ':visible:not(:last-child)' };
+  function docs(row) {
+    var list = row.investeetype === 'Corporate'
+      ? [['licensefile', 'License'], ['constitutionfile', 'Constitution']]
+      : [['identityfile', 'ID']];
+    return list.filter(function (x) { return row[x[0]]; }).map(function (x) { return link(row, x[0], x[1]); }).join('<br>');
+  }
+  // Export every visible column except Documents (4) and Action (8).
+  var cols = { columns: function (i) { return i !== 4 && i !== 8 && table.column(i).visible(); } };
   var table = $('#tbl').DataTable({
     ajax: { url: 'investees.php', type: 'POST', data: function (d) { d.action = 'list'; d.investeetype = type; d.csrf_token = CSRF; },
       error: function (x) { if (x.status === 401) location.href = 'login.php'; else toastr.error('Could not load investees.'); } },
@@ -372,7 +387,7 @@ $(function () {
     language: { emptyTable: 'No investees yet' },
     columns: [
       { data: 'investeeid' }, { data: 'name', render: text }, { data: 'contact', render: text }, { data: 'address', render: text },
-      { data: 'licensenumber', render: text, visible: false },
+      { data: null, orderable: false, render: function (d, t, r) { return docs(r); } },
       { data: null, visible: false, render: function (d, t, r) { return person(r, 'representative', r.representativetitle); } },
       { data: null, render: function (d, t, r) { return person(r, 'guarantor', r.guarantorrelationship); } },
       { data: 'note', render: text },
@@ -383,7 +398,7 @@ $(function () {
 
   $('[data-toggle="pill"]').on('shown.bs.tab', function () {
     type = $(this).data('type');
-    table.columns([4, 5]).visible(type === 'Corporate');
+    table.columns([5]).visible(type === 'Corporate');
     table.clear().draw();
     table.ajax.reload();
   });
@@ -395,6 +410,7 @@ $(function () {
     $('#investeetype').val(kind);
     $('#form .form-control').each(function () { this.value = row && row[this.name] ? row[this.name] : ''; });
     $('.corp').toggleClass('d-none', kind !== 'Corporate');
+    $('.ind').toggleClass('d-none', kind !== 'Individual');
     FILES.forEach(function (f) { $('#rm_' + f).toggleClass('d-none', !(row && row[f])); });
     $('#title').text((row ? 'Edit ' : 'Add ') + kind + ' Investee');
     $('#modal').modal('show');
