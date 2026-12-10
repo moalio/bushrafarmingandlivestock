@@ -198,6 +198,28 @@ foreach (['uploads', 'assets', 'images'] as $folder) {
     if ($found) { $logo = "../$folder/" . rawurlencode(basename($found[0])); break; }
 }
 
+/* Thin-line icons, the same ones dashboard.php draws (no icon font). */
+const BF_ICONS = ['home' => 'home', 'paw' => 'livestock', 'tractor' => 'farms', 'tag' => 'products', 'users' => 'people', 'th-large' => 'workspace',
+    'chart-bar' => 'accounting', 'file-alt' => 'reports', 'cog' => 'settings'];
+function bf_icon(string $name): string
+{
+    static $paths = [
+        'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+        'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'products'   => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
+        'people'     => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+        'accounting' => '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
+        'reports'    => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+        'settings'   => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+        'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
+    ];
+    return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+        . ($paths[$name] ?? '') . '</svg>';
+}
+
 /* Sidebar (same order and ids as dashboard.php). Group entries: submenu => [page, label]. */
 $nav = [
     ['Dashboard', 'home', 1, 'dashboard.php'],
@@ -223,7 +245,7 @@ $nav = [
 $can = ['users' => dt_has_permission(10, 1), 'activities' => dt_has_permission(10, 2)];
 ob_start();
 foreach ($nav as [$label, $icon, $menu, $target]) {
-    $head = '<i class="fas fa-fw fa-' . $icon . '"></i> <span>' . dt_e($label) . '</span>';
+    $head = bf_icon(BF_ICONS[$icon] ?? 'home') . ' <span>' . dt_e($label) . '</span>';
     if (is_string($target)) {
         if (dt_has_permission($menu, 1)) { echo '<a href="' . $target . '">' . $head . '</a>'; }
         continue;
@@ -235,7 +257,7 @@ foreach ($nav as [$label, $icon, $menu, $target]) {
         }
     }
     if ($links !== '') {
-        echo '<button type="button" data-toggle="collapse" data-target="#m' . $menu . '">' . $head . ' <i class="fas fa-angle-down ml-auto"></i></button>'
+        echo '<button type="button" data-toggle="collapse" data-target="#m' . $menu . '">' . $head . bf_icon('caret') . '</button>'
             . '<div class="collapse sub' . ($menu === 6 ? ' show' : '') . '" id="m' . $menu . '" data-parent="#side">' . $links . '</div>';
     }
 }
@@ -269,14 +291,17 @@ function bf_file(string $name, string $label, string $class): void
 <link rel="stylesheet" href="https://cdn.datatables.net/buttons/2.4.2/css/buttons.bootstrap4.min.css">
 <style nonce="<?= $n ?>">
 :root{--p:#9d1d22;--a:#0f7a37;--line:#e9ecef;--bg:#f6f4f4}
-body{font-family:Poppins,system-ui,sans-serif;font-size:14px;background:var(--bg);color:#4a4f57}
-.top{position:fixed;inset:0 0 auto;height:70px;background:#fff;display:flex;align-items:center;z-index:100;box-shadow:0 1px 4px rgba(0,0,0,.12)}
-.brand{width:240px;text-align:center;font-weight:600;color:var(--p)}.brand img{height:46px;max-width:100%}
-#toggle{border:0;background:none;color:var(--p);font-size:20px;padding:0 20px}
-#side{position:fixed;top:70px;bottom:0;left:0;width:240px;overflow-y:auto;background:#fff;border-right:1px solid var(--line);z-index:90}
-#side a,#side button{display:flex;align-items:center;gap:12px;width:100%;padding:12px 20px;border:0;background:none;color:#4a4f57;text-align:left;text-decoration:none}
-#side i{color:var(--p)}#side a:hover,#side button:hover,#side a.active{color:var(--p);background:var(--bg)}#side a.active{font-weight:600}
-#side .sub{background:var(--bg)}#side .sub a{padding-left:52px}
+body{font-family:Poppins,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5;background:var(--bg);color:#4a4f57}
+main h1{font-size:24px;line-height:34px;font-weight:500;color:#2a1213;margin:0}
+.text-muted{color:#6b727b!important}
+.card{box-shadow:0 -3px 31px 0 rgba(0,0,0,.04),0 6px 20px 0 rgba(0,0,0,.03)!important}
+.top{position:fixed;inset:0 0 auto;height:70px;background:#fff;display:flex;align-items:center;z-index:100;box-shadow:0 2px 3px -2px rgba(0,0,0,.18)}
+.brand{display:flex;align-items:center;justify-content:center;width:240px;height:70px;border-right:1px solid var(--line);text-align:center;font-weight:600;font-size:14px;line-height:1.2;color:var(--p);text-decoration:none}.brand img{height:46px;max-width:100%}
+#toggle{border:0;background:none;color:var(--p);font-size:24px;height:70px;width:60px;padding:0}#toggle:hover{background:var(--bg)}
+#side{position:fixed;top:70px;bottom:0;left:0;width:240px;overflow-y:auto;padding:10px 0 30px;background:#fff;border-right:1px solid var(--line);z-index:90}
+#side a,#side button{display:flex;align-items:center;gap:12px;width:100%;padding:13px 20px;border:0;border-left:4px solid transparent;background:none;color:#4a4f57;font-size:15px;text-align:left;text-decoration:none}
+.ico{width:18px;height:18px;flex:none;display:inline-block;vertical-align:middle}#side .ico{color:var(--p)}#side button .ico:last-child{margin-left:auto;width:14px;height:14px;color:#6b727b}#toggle .ico{width:24px;height:24px}#side a:hover,#side button:hover{color:var(--p);background:var(--bg)}#side a.active{color:var(--p);background:rgba(157,29,34,.08);font-weight:600}
+#side .sub{background:var(--bg)}#side .sub a{padding:11px 20px 11px 56px}
 main{margin-left:240px;padding:92px 20px 20px}
 body.closed #side{display:none}body.closed main{margin-left:0}
 @media(max-width:768px){#side{display:none}main{margin-left:0;padding-left:12px;padding-right:12px}.brand{width:130px}body.closed #side{display:block}}
@@ -291,7 +316,7 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 <body>
 <header class="top">
   <a class="brand" href="dashboard.php"><?php if ($logo): ?><img src="<?= dt_e($logo) ?>" alt="Bushra Farming and Livestock"><?php else: ?>Bushra Farming<br>&amp; Livestock<?php endif; ?></a>
-  <button type="button" id="toggle" aria-label="Toggle menu"><i class="fas fa-bars"></i></button>
+  <button type="button" id="toggle" aria-label="Toggle menu"><?= bf_icon('menu') ?></button>
   <div class="dropdown ml-auto mr-3">
     <button type="button" class="btn dropdown-toggle" data-toggle="dropdown"><?= dt_e($userName) ?></button>
     <div class="dropdown-menu dropdown-menu-right">

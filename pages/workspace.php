@@ -401,7 +401,7 @@ $nonce = dt_e(dt_nonce());
         .side-menu .nav-btn[aria-expanded="true"] > .ico:last-child { transform: rotate(180deg); }
         .side-menu .sub { display: none; background: var(--surface); }
         .side-menu .sub.show { display: block; }
-        .side-menu .sub a { padding: 9px 20px 9px 56px; font-size: 14px; }
+        .side-menu .sub a { padding: 11px 20px 11px 56px; font-size: 15px; }
         .backdrop { display: none; }
 
         /* Content */

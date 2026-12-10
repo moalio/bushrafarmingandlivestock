@@ -1,9 +1,13 @@
 <?php
 declare(strict_types=1);
 /**
- * pages/investments.php: Accounting > Investments (permission 7-11). Tabs: Investments, Drawings.
+ * pages/investments.php: Accounting > Investments (permission 7-11). Tabs: Investments, Drawings, Gains & Losses.
  * Investment journal (sourcetype 'investment'): Debit investments account, Credit paid-from account, both skipbalance = 0.
  * Drawing journal (sourcetype 'investmentdrawing'): Debit cash/bank account, Credit the investment's investments account, both skipbalance = 0.
+ * Gain journal (sourcetype 'investmentresult'): Debit the investment's investments account, Credit the Revenue gain account (4200 Investment gain).
+ * Loss journal (sourcetype 'investmentresult'): Debit the Expense loss account (5300 Investment loss), Credit the investment's investments account.
+ * Remaining invested balance = amount + gains - losses - drawings.
+ * Needs the table investmentresults (see investmentresults.sql).
  */
 
 if (!defined('DT_ALLOW_CDN')) { define('DT_ALLOW_CDN', true); }
@@ -13,6 +17,7 @@ const BF_MIMES    = ['application/pdf' => 'pdf', 'image/jpeg' => 'jpg', 'image/p
 const BF_DIR      = 'uploads/investments/';
 const BF_MAX_SIZE = 5242880; // 5 MB
 const BF_TERMS    = ['Monthly', 'Yearly'];
+const BF_RESULTS  = ['Gain', 'Loss'];
 
 final class BfFail extends RuntimeException {}
 
@@ -102,6 +107,19 @@ function bf_accounts(): array
     return $out;
 }
 
+/** Selectable gain accounts (Revenue) and loss accounts (Expense): ON, no sub-accounts. */
+function bf_result_accounts(): array
+{
+    $rows = bf_q("SELECT a.accountid, a.code, a.accountname, a.accounttype FROM accounts a
+        WHERE a.accounttype IN ('Revenue', 'Expense') AND a.status = 'ON'
+          AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
+    $out = ['Gain' => [], 'Loss' => []];
+    foreach ($rows as $r) {
+        $out[$r['accounttype'] === 'Revenue' ? 'Gain' : 'Loss'][(int)$r['accountid']] = $r['code'] . ' ' . $r['accountname'];
+    }
+    return $out;
+}
+
 /** Send one stored document inline (the path comes from the database, never from the request). */
 function bf_view(string|false|null $path): never
 {
@@ -116,6 +134,38 @@ function bf_view(string|false|null $path): never
     exit;
 }
 
+/** Remove the journal entry of one source record (investment, investmentdrawing or investmentresult). */
+function bf_unpost_src(string $type, int $id): void
+{
+    bf_q('DELETE l FROM journallines l JOIN journalentries e ON e.journalentryid = l.journalentryid
+        WHERE e.sourcetype = :t AND e.sourceid = :id', ['t' => $type, 'id' => $id]);
+    bf_q('DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :id', ['t' => $type, 'id' => $id]);
+}
+
+/** Write one balanced journal entry; $lines = [[accountid, debit, credit], ...]. */
+function bf_post(string $date, string $type, int $source, string $text, string $total, array $lines): void
+{
+    bf_q('INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)',
+        ['d' => $date, 't' => $type, 's' => $source, 'x' => mb_substr($text, 0, 255), 'a' => $total]);
+    $entry = (int)dt_pdo()->lastInsertId();
+    foreach ($lines as [$account, $debit, $credit]) {
+        bf_q('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)',
+            ['j' => $entry, 'a' => $account, 'dr' => $debit, 'cr' => $credit]);
+    }
+}
+
+/** Gains, losses and drawings of an investment in cents, ignoring one drawing and one gain/loss (the ones being edited). */
+function bf_totals(int $investment, int $exceptDraw = 0, int $exceptResult = 0): array
+{
+    $r = bf_q("SELECT
+            COALESCE(SUM(CASE WHEN resulttype = 'Gain' THEN amount END), 0) AS g,
+            COALESCE(SUM(CASE WHEN resulttype = 'Loss' THEN amount END), 0) AS l
+        FROM investmentresults WHERE investmentid = :i AND resultid <> :x", ['i' => $investment, 'x' => $exceptResult])->fetch(PDO::FETCH_ASSOC);
+    $drawn = bf_q('SELECT COALESCE(SUM(amount), 0) FROM investmentdrawings WHERE investmentid = :i AND drawingid <> :d',
+        ['i' => $investment, 'd' => $exceptDraw])->fetchColumn();
+    return ['gain' => bf_cents($r['g']), 'loss' => bf_cents($r['l']), 'drawn' => bf_cents($drawn)];
+}
+
 /* ---------- Investments ---------- */
 
 function bf_row(int $id): array
@@ -123,13 +173,6 @@ function bf_row(int $id): array
     $row = bf_q('SELECT * FROM investments WHERE investmentid = :id FOR UPDATE', ['id' => $id])->fetch(PDO::FETCH_ASSOC);
     if (!$row) { throw new BfFail('Investment not found.'); }
     return $row;
-}
-
-function bf_unpost(int $id): void
-{
-    bf_q("DELETE l FROM journallines l JOIN journalentries e ON e.journalentryid = l.journalentryid
-        WHERE e.sourcetype = 'investment' AND e.sourceid = :id", ['id' => $id]);
-    bf_q("DELETE FROM journalentries WHERE sourcetype = 'investment' AND sourceid = :id", ['id' => $id]);
 }
 
 function bf_save(): array
@@ -167,13 +210,18 @@ function bf_save(): array
             if (!isset($accounts['to'][$d['debitaccountid']])) { throw new BfFail('Select an investments account (Assets).'); }
 
             if ($id) {
-                // An investment that already has drawings keeps them consistent.
-                $w = bf_q('SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS s, MIN(drawingdate) AS first FROM investmentdrawings WHERE investmentid = :i',
-                    ['i' => $id])->fetch(PDO::FETCH_ASSOC);
-                if ((int)$w['n'] > 0) {
-                    if ((int)$row['debitaccountid'] !== $d['debitaccountid']) { throw new BfFail('The invested-in account cannot change after drawings were made.'); }
-                    if (bf_cents($d['amount']) < bf_cents($w['s'])) { throw new BfFail('The amount cannot be below the drawings already made ($' . number_format((float)$w['s'], 2) . ').'); }
-                    if ($d['investmentdate'] > $w['first']) { throw new BfFail('The date cannot be after the first drawing (' . $w['first'] . ').'); }
+                // An investment that already has drawings, gains or losses keeps them consistent.
+                $w = bf_q('SELECT COUNT(*) AS n, MIN(drawingdate) AS first FROM investmentdrawings WHERE investmentid = :i', ['i' => $id])->fetch(PDO::FETCH_ASSOC);
+                $g = bf_q('SELECT COUNT(*) AS n, MIN(resultdate) AS first FROM investmentresults WHERE investmentid = :i', ['i' => $id])->fetch(PDO::FETCH_ASSOC);
+                if ((int)$w['n'] + (int)$g['n'] > 0) {
+                    if ((int)$row['debitaccountid'] !== $d['debitaccountid']) { throw new BfFail('The invested-in account cannot change after drawings, gains or losses were recorded.'); }
+                    $t = bf_totals($id);
+                    if (bf_cents($d['amount']) + $t['gain'] - $t['loss'] < $t['drawn']) {
+                        throw new BfFail('The amount is too low: the drawings already made ($' . number_format($t['drawn'] / 100, 2) . ') would be more than the amount plus gains minus losses.');
+                    }
+                    foreach ([$w['first'], $g['first']] as $first) {
+                        if ($first !== null && $d['investmentdate'] > $first) { throw new BfFail('The date cannot be after the first drawing, gain or loss (' . $first . ').'); }
+                    }
                 }
             }
 
@@ -188,19 +236,14 @@ function bf_save(): array
             if ($id) {
                 $set = implode(', ', array_map(static fn ($c) => "$c = :$c", $cols));
                 bf_q("UPDATE investments SET $set WHERE investmentid = :id", $d + ['id' => $id]);
-                bf_unpost($id);
+                bf_unpost_src('investment', $id);
             } else {
                 bf_q('INSERT INTO investments (' . implode(', ', $cols) . ') VALUES (:' . implode(', :', $cols) . ')', $d);
             }
             $investment = $id ?: (int)dt_pdo()->lastInsertId();
 
-            bf_q("INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, 'investment', :s, :x, :a)",
-                ['d' => $d['investmentdate'], 's' => $investment, 'x' => mb_substr("Investment #$investment in $name", 0, 255), 'a' => $d['amount']]);
-            $entry = (int)dt_pdo()->lastInsertId();
-            foreach ([[$d['debitaccountid'], $d['amount'], '0'], [$d['accountid'], '0', $d['amount']]] as [$account, $debit, $credit]) {
-                bf_q('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)',
-                    ['j' => $entry, 'a' => $account, 'dr' => $debit, 'cr' => $credit]);
-            }
+            bf_post($d['investmentdate'], 'investment', $investment, "Investment #$investment in $name", $d['amount'],
+                [[$d['debitaccountid'], $d['amount'], '0'], [$d['accountid'], '0', $d['amount']]]);
 
             // Only a change that takes more money out of an account is checked.
             $takesMore = !$row || (int)$row['accountid'] !== $d['accountid'] || (float)$d['amount'] > (float)$row['amount'];
@@ -225,7 +268,9 @@ function bf_delete(): array
         $row   = bf_row($id);
         $draws = (int)bf_q('SELECT COUNT(*) FROM investmentdrawings WHERE investmentid = :id', ['id' => $id])->fetchColumn();
         if ($draws) { throw new BfFail("Cannot delete investment #$id: it has $draws drawing(s). Delete them first."); }
-        bf_unpost($id);
+        $res = (int)bf_q('SELECT COUNT(*) FROM investmentresults WHERE investmentid = :id', ['id' => $id])->fetchColumn();
+        if ($res) { throw new BfFail("Cannot delete investment #$id: it has $res gain/loss record(s). Delete them first."); }
+        bf_unpost_src('investment', $id);
         bf_q('DELETE FROM investments WHERE investmentid = :id', ['id' => $id]);
         bf_log('Delete', "Investment deleted: #$id");
         $file = $row['documentfile'];
@@ -237,25 +282,11 @@ function bf_delete(): array
 
 /* ---------- Drawings ---------- */
 
-/** Total drawn from an investment in cents, ignoring one drawing (the one being edited). */
-function bf_drawn(int $investment, int $except = 0): int
-{
-    return bf_cents(bf_q('SELECT COALESCE(SUM(amount), 0) FROM investmentdrawings WHERE investmentid = :i AND drawingid <> :d',
-        ['i' => $investment, 'd' => $except])->fetchColumn());
-}
-
 function bf_drawing_row(int $id): array
 {
     $row = bf_q('SELECT * FROM investmentdrawings WHERE drawingid = :id FOR UPDATE', ['id' => $id])->fetch(PDO::FETCH_ASSOC);
     if (!$row) { throw new BfFail('Drawing not found.'); }
     return $row;
-}
-
-function bf_drawing_unpost(int $id): void
-{
-    bf_q("DELETE l FROM journallines l JOIN journalentries e ON e.journalentryid = l.journalentryid
-        WHERE e.sourcetype = 'investmentdrawing' AND e.sourceid = :id", ['id' => $id]);
-    bf_q("DELETE FROM journalentries WHERE sourcetype = 'investmentdrawing' AND sourceid = :id", ['id' => $id]);
 }
 
 function bf_drawing_save(): array
@@ -284,7 +315,8 @@ function bf_drawing_save(): array
             $accounts = bf_accounts();
             if (!isset($accounts['from'][$d['accountid']])) { throw new BfFail('Select the cash or bank account the money goes into.'); }
             if ($d['drawingdate'] < $inv['investmentdate']) { throw new BfFail('The drawing date cannot be before the investment date (' . $inv['investmentdate'] . ').'); }
-            $left = bf_cents($inv['amount']) - bf_drawn($d['investmentid'], $id);
+            $t    = bf_totals($d['investmentid'], $id);
+            $left = bf_cents($inv['amount']) + $t['gain'] - $t['loss'] - $t['drawn'];
             if (bf_cents($d['amount']) > $left) { throw new BfFail('The drawing is more than the remaining invested balance ($' . number_format($left / 100, 2) . ').'); }
 
             $d['creditaccountid'] = (int)$inv['debitaccountid'];
@@ -299,20 +331,14 @@ function bf_drawing_save(): array
             if ($id) {
                 $set = implode(', ', array_map(static fn ($c) => "$c = :$c", $cols));
                 bf_q("UPDATE investmentdrawings SET $set WHERE drawingid = :id", $d + ['id' => $id]);
-                bf_drawing_unpost($id);
+                bf_unpost_src('investmentdrawing', $id);
             } else {
                 bf_q('INSERT INTO investmentdrawings (' . implode(', ', $cols) . ') VALUES (:' . implode(', :', $cols) . ')', $d);
             }
             $drawing = $id ?: (int)dt_pdo()->lastInsertId();
 
-            bf_q("INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, 'investmentdrawing', :s, :x, :a)",
-                ['d' => $d['drawingdate'], 's' => $drawing,
-                    'x' => mb_substr("Drawing #$drawing from investment #{$d['investmentid']} in $name", 0, 255), 'a' => $d['amount']]);
-            $entry = (int)dt_pdo()->lastInsertId();
-            foreach ([[$d['accountid'], $d['amount'], '0'], [$d['creditaccountid'], '0', $d['amount']]] as [$account, $debit, $credit]) {
-                bf_q('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)',
-                    ['j' => $entry, 'a' => $account, 'dr' => $debit, 'cr' => $credit]);
-            }
+            bf_post($d['drawingdate'], 'investmentdrawing', $drawing, "Drawing #$drawing from investment #{$d['investmentid']} in $name", $d['amount'],
+                [[$d['accountid'], $d['amount'], '0'], [$d['creditaccountid'], '0', $d['amount']]]);
 
             // Editing can take money back out of the account the drawing first went into.
             if ($row && ((int)$row['accountid'] !== $d['accountid'] || (float)$d['amount'] < (float)$row['amount'])
@@ -338,7 +364,7 @@ function bf_drawing_delete(): array
     dt_transaction(static function () use ($id, &$file): void {
         $row = bf_drawing_row($id);
         bf_row((int)$row['investmentid']); // same lock order as saving
-        bf_drawing_unpost($id);
+        bf_unpost_src('investmentdrawing', $id);
         bf_q('DELETE FROM investmentdrawings WHERE drawingid = :id', ['id' => $id]);
         if (bf_balance((int)$row['accountid']) < 0) { throw new BfFail('Not enough money in the account to undo this drawing.'); }
         bf_log('Delete', "Drawing deleted: #$id from investment #{$row['investmentid']}");
@@ -347,6 +373,116 @@ function bf_drawing_delete(): array
     bf_unlink($file);
 
     return ['success' => true, 'message' => 'Drawing deleted.'];
+}
+
+/* ---------- Gains and losses ---------- */
+
+function bf_result_row(int $id): array
+{
+    $row = bf_q('SELECT * FROM investmentresults WHERE resultid = :id FOR UPDATE', ['id' => $id])->fetch(PDO::FETCH_ASSOC);
+    if (!$row) { throw new BfFail('Gain/loss record not found.'); }
+    return $row;
+}
+
+function bf_result_save(): array
+{
+    $id     = max(0, (int)($_POST['resultid'] ?? 0));
+    $amount = trim((string)($_POST['amount'] ?? ''));
+    $date   = trim((string)($_POST['resultdate'] ?? ''));
+    $note   = trim((string)($_POST['note'] ?? ''));
+    $d = ['investmentid' => (int)($_POST['investmentid'] ?? 0), 'resulttype' => (string)($_POST['resulttype'] ?? ''),
+        'accountid' => (int)($_POST['accountid'] ?? 0), 'amount' => $amount, 'resultdate' => $date, 'note' => $note ?: null];
+
+    if (!in_array($d['resulttype'], BF_RESULTS, true)) { throw new BfFail('Select the type: Gain or Loss.'); }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $amount) || (float)$amount <= 0) { throw new BfFail('Enter an amount above 0 with up to 2 decimals.'); }
+    $parsed = DateTime::createFromFormat('Y-m-d', $date);
+    if (!$parsed || $parsed->format('Y-m-d') !== $date) { throw new BfFail('A valid date is required.'); }
+    if (mb_strlen($note) > 255) { throw new BfFail('The note is too long.'); }
+
+    $new = bf_upload('documentfile');
+    $old = null;
+    try {
+        dt_transaction(static function () use ($id, $d, $new, &$old): void {
+            $row = $id ? bf_result_row($id) : [];
+            if ($id && (int)$row['investmentid'] !== $d['investmentid']) { throw new BfFail('The investment of a gain/loss record cannot change.'); }
+            $inv  = bf_row($d['investmentid']); // locks the investment: same lock order as drawings
+            $name = bf_q('SELECT name FROM investees WHERE investeeid = :id', ['id' => $inv['investeeid']])->fetchColumn();
+
+            $isGain   = $d['resulttype'] === 'Gain';
+            $accounts = bf_result_accounts();
+            if (!isset($accounts[$d['resulttype']][$d['accountid']])) {
+                throw new BfFail($isGain ? 'Select a gain account (Revenue).' : 'Select a loss account (Expense).');
+            }
+            if ($d['resultdate'] < $inv['investmentdate']) { throw new BfFail('The date cannot be before the investment date (' . $inv['investmentdate'] . ').'); }
+
+            // The remaining invested balance must never go below 0 after this change.
+            $t     = bf_totals($d['investmentid'], 0, $id);
+            $cents = bf_cents($d['amount']);
+            $left  = bf_cents($inv['amount']) + $t['gain'] + ($isGain ? $cents : 0) - $t['loss'] - ($isGain ? 0 : $cents) - $t['drawn'];
+            if ($left < 0) {
+                throw new BfFail($isGain
+                    ? 'This change would leave the investment with less than the drawings already made.'
+                    : 'The loss is more than the remaining invested balance ($' . number_format(($left + $cents) / 100, 2) . ').');
+            }
+
+            $investAccount = (int)$inv['debitaccountid'];
+            bf_q('SELECT accountid FROM accounts WHERE accountid IN (:a, :b) ORDER BY accountid FOR UPDATE',
+                ['a' => $d['accountid'], 'b' => $investAccount])->fetchAll();
+
+            $keep = empty($_POST['remove_documentfile']) ? ($row['documentfile'] ?? null) : null;
+            $d['documentfile'] = $new ?? $keep;
+            if (($row['documentfile'] ?? null) !== $d['documentfile']) { $old = $row['documentfile'] ?? null; }
+
+            $cols = array_keys($d);
+            if ($id) {
+                $set = implode(', ', array_map(static fn ($c) => "$c = :$c", $cols));
+                bf_q("UPDATE investmentresults SET $set WHERE resultid = :id", $d + ['id' => $id]);
+                bf_unpost_src('investmentresult', $id);
+            } else {
+                bf_q('INSERT INTO investmentresults (' . implode(', ', $cols) . ') VALUES (:' . implode(', :', $cols) . ')', $d);
+            }
+            $result = $id ?: (int)dt_pdo()->lastInsertId();
+
+            // Gain: Debit investments account, Credit gain account. Loss: Debit loss account, Credit investments account.
+            $lines = $isGain
+                ? [[$investAccount, $d['amount'], '0'], [$d['accountid'], '0', $d['amount']]]
+                : [[$d['accountid'], $d['amount'], '0'], [$investAccount, '0', $d['amount']]];
+            bf_post($d['resultdate'], 'investmentresult', $result,
+                "{$d['resulttype']} #$result on investment #{$d['investmentid']} in $name", $d['amount'], $lines);
+
+            bf_log($id ? 'Update' : 'Add', "Investment {$d['resulttype']} " . ($id ? 'updated' : 'added') . ": #$result on investment #{$d['investmentid']} in $name");
+        });
+    } catch (Throwable $e) {
+        bf_unlink($new);
+        throw $e;
+    }
+    bf_unlink($old); // only after commit
+
+    return ['success' => true, 'message' => $id ? 'Gain/loss updated.' : 'Gain/loss added.'];
+}
+
+function bf_result_delete(): array
+{
+    $id   = max(0, (int)($_POST['resultid'] ?? 0));
+    $file = null;
+    dt_transaction(static function () use ($id, &$file): void {
+        $row = bf_result_row($id);
+        $inv = bf_row((int)$row['investmentid']); // same lock order as saving
+        if ($row['resulttype'] === 'Gain') {
+            // Removing a gain lowers the investment: it must still cover the drawings.
+            $t = bf_totals((int)$row['investmentid'], 0, $id);
+            if (bf_cents($inv['amount']) + $t['gain'] - $t['loss'] - $t['drawn'] < 0) {
+                throw new BfFail('Cannot delete this gain: the drawings already made would be more than what is left in the investment.');
+            }
+        }
+        bf_unpost_src('investmentresult', $id);
+        bf_q('DELETE FROM investmentresults WHERE resultid = :id', ['id' => $id]);
+        bf_log('Delete', "Investment {$row['resulttype']} deleted: #$id from investment #{$row['investmentid']}");
+        $file = $row['documentfile'];
+    });
+    bf_unlink($file);
+
+    return ['success' => true, 'message' => 'Gain/loss deleted.'];
 }
 
 dt_security_headers();
@@ -359,6 +495,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
         bf_json(match ((string)($_POST['action'] ?? '')) {
             'list'          => ['success' => true, 'data' => bf_q("SELECT i.*, p.name AS investee,
                     CONCAT(a.code, ' ', a.accountname) AS paidfrom, CONCAT(b.code, ' ', b.accountname) AS investedin,
+                    COALESCE((SELECT SUM(r.amount) FROM investmentresults r WHERE r.investmentid = i.investmentid AND r.resulttype = 'Gain'), 0) AS gain,
+                    COALESCE((SELECT SUM(r.amount) FROM investmentresults r WHERE r.investmentid = i.investmentid AND r.resulttype = 'Loss'), 0) AS loss,
                     COALESCE((SELECT SUM(w.amount) FROM investmentdrawings w WHERE w.investmentid = i.investmentid), 0) AS drawn
                 FROM investments i JOIN investees p ON p.investeeid = i.investeeid
                 JOIN accounts a ON a.accountid = i.accountid JOIN accounts b ON b.accountid = i.debitaccountid
@@ -373,6 +511,14 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
                 ORDER BY w.drawingid DESC")->fetchAll(PDO::FETCH_ASSOC)],
             'drawingsave'   => bf_drawing_save(),
             'drawingdelete' => bf_drawing_delete(),
+            'resultlist'    => ['success' => true, 'data' => bf_q("SELECT r.*, p.name AS investee,
+                    CONCAT(c.code, ' ', c.accountname) AS resultaccount, CONCAT(b.code, ' ', b.accountname) AS investedin
+                FROM investmentresults r JOIN investments i ON i.investmentid = r.investmentid
+                JOIN investees p ON p.investeeid = i.investeeid
+                JOIN accounts c ON c.accountid = r.accountid JOIN accounts b ON b.accountid = i.debitaccountid
+                ORDER BY r.resultid DESC")->fetchAll(PDO::FETCH_ASSOC)],
+            'resultsave'    => bf_result_save(),
+            'resultdelete'  => bf_result_delete(),
             default         => throw new BfFail('Unknown action.'),
         });
     } catch (BfFail $e) {
@@ -383,12 +529,15 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     }
 }
 
-/* Protected document viewers: investments.php?doc=1 (agreement) and investments.php?drawdoc=1 (drawing document) */
+/* Protected document viewers: ?doc= (agreement), ?drawdoc= (drawing document), ?resdoc= (gain/loss document) */
 if (isset($_GET['doc'])) {
     bf_view(bf_q('SELECT documentfile FROM investments WHERE investmentid = :id', ['id' => (int)$_GET['doc']])->fetchColumn());
 }
 if (isset($_GET['drawdoc'])) {
     bf_view(bf_q('SELECT documentfile FROM investmentdrawings WHERE drawingid = :id', ['id' => (int)$_GET['drawdoc']])->fetchColumn());
+}
+if (isset($_GET['resdoc'])) {
+    bf_view(bf_q('SELECT documentfile FROM investmentresults WHERE resultid = :id', ['id' => (int)$_GET['resdoc']])->fetchColumn());
 }
 
 $csrf      = dt_csrf_token();
@@ -400,6 +549,28 @@ $logo = '';
 foreach (['uploads', 'assets', 'images'] as $folder) {
     $found = glob(__DIR__ . "/../$folder/*logo*.{png,jpg,jpeg,webp,svg}", defined('GLOB_BRACE') ? GLOB_BRACE : 0);
     if ($found) { $logo = "../$folder/" . rawurlencode(basename($found[0])); break; }
+}
+
+/* Thin-line icons, the same ones dashboard.php draws (no icon font). */
+const BF_ICONS = ['home' => 'home', 'paw' => 'livestock', 'tractor' => 'farms', 'tag' => 'products', 'users' => 'people', 'th-large' => 'workspace',
+    'chart-bar' => 'accounting', 'file-alt' => 'reports', 'cog' => 'settings'];
+function bf_icon(string $name): string
+{
+    static $paths = [
+        'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+        'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'products'   => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
+        'people'     => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+        'accounting' => '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
+        'reports'    => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+        'settings'   => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+        'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
+    ];
+    return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+        . ($paths[$name] ?? '') . '</svg>';
 }
 
 /* Sidebar (same order and ids as dashboard.php). Group entries: submenu => [page, label]. */
@@ -427,7 +598,7 @@ $nav = [
 $can = ['users' => dt_has_permission(10, 1), 'activities' => dt_has_permission(10, 2)];
 ob_start();
 foreach ($nav as [$label, $icon, $menu, $target]) {
-    $head = '<i class="fas fa-fw fa-' . $icon . '"></i> <span>' . dt_e($label) . '</span>';
+    $head = bf_icon(BF_ICONS[$icon] ?? 'home') . ' <span>' . dt_e($label) . '</span>';
     if (is_string($target)) {
         if (dt_has_permission($menu, 1)) { echo '<a href="' . $target . '">' . $head . '</a>'; }
         continue;
@@ -439,24 +610,37 @@ foreach ($nav as [$label, $icon, $menu, $target]) {
         }
     }
     if ($links !== '') {
-        echo '<button type="button" data-toggle="collapse" data-target="#m' . $menu . '">' . $head . ' <i class="fas fa-angle-down ml-auto"></i></button>'
+        echo '<button type="button" data-toggle="collapse" data-target="#m' . $menu . '">' . $head . bf_icon('caret') . '</button>'
             . '<div class="collapse sub' . ($menu === 7 ? ' show' : '') . '" id="m' . $menu . '" data-parent="#side">' . $links . '</div>';
     }
 }
 $sidebar = ob_get_clean();
 session_write_close();
 
-$accounts  = bf_accounts();
-$investees = bf_q('SELECT investeeid, name FROM investees ORDER BY name')->fetchAll(PDO::FETCH_KEY_PAIR);
-$from      = [];
+$accounts   = bf_accounts();
+$resultAccs = bf_result_accounts();
+$investees  = bf_q('SELECT investeeid, name FROM investees ORDER BY name')->fetchAll(PDO::FETCH_KEY_PAIR);
+$from       = [];
 foreach ($accounts['from'] as $id => $label) { $from[$id] = $label . ' ($' . number_format(bf_balance($id) / 100, 2) . ')'; }
 
-/* Investments a drawing can be taken from, with what is left in each. */
+/* Default gain/loss accounts: the first one whose name mentions "invest" (4200 Investment gain, 5300 Investment loss). */
+$defaultResult = ['Gain' => 0, 'Loss' => 0];
+foreach ($resultAccs as $type => $list) {
+    foreach ($list as $id => $label) { if (stripos($label, 'invest') !== false) { $defaultResult[$type] = $id; break; } }
+}
+
+/* Investments a drawing or a gain/loss can be recorded on, with what is left in each, and the account each one is invested in. */
 $drawable = [];
-foreach (bf_q("SELECT i.investmentid, i.investmentdate, p.name,
-        i.amount - COALESCE((SELECT SUM(w.amount) FROM investmentdrawings w WHERE w.investmentid = i.investmentid), 0) AS remaining
-    FROM investments i JOIN investees p ON p.investeeid = i.investeeid ORDER BY i.investmentid DESC")->fetchAll(PDO::FETCH_ASSOC) as $r) {
+$creditOf = [];
+foreach (bf_q("SELECT i.investmentid, i.investmentdate, p.name, CONCAT(b.code, ' ', b.accountname) AS investedin,
+        i.amount
+          + COALESCE((SELECT SUM(r.amount) FROM investmentresults r WHERE r.investmentid = i.investmentid AND r.resulttype = 'Gain'), 0)
+          - COALESCE((SELECT SUM(r.amount) FROM investmentresults r WHERE r.investmentid = i.investmentid AND r.resulttype = 'Loss'), 0)
+          - COALESCE((SELECT SUM(w.amount) FROM investmentdrawings w WHERE w.investmentid = i.investmentid), 0) AS remaining
+    FROM investments i JOIN investees p ON p.investeeid = i.investeeid JOIN accounts b ON b.accountid = i.debitaccountid
+    ORDER BY i.investmentid DESC")->fetchAll(PDO::FETCH_ASSOC) as $r) {
     $drawable[(int)$r['investmentid']] = '#' . $r['investmentid'] . ' ' . $r['name'] . ' (' . $r['investmentdate'] . ') - remaining $' . number_format((float)$r['remaining'], 2);
+    $creditOf[(int)$r['investmentid']] = $r['investedin'];
 }
 
 function bf_select(string $name, string $label, array $options, string $prefix = ''): void
@@ -482,14 +666,17 @@ function bf_select(string $name, string $label, array $options, string $prefix =
 <link rel="stylesheet" href="https://cdn.datatables.net/buttons/2.4.2/css/buttons.bootstrap4.min.css">
 <style nonce="<?= $n ?>">
 :root{--p:#9d1d22;--a:#0f7a37;--line:#e9ecef;--bg:#f6f4f4}
-body{font-family:Poppins,system-ui,sans-serif;font-size:14px;background:var(--bg);color:#4a4f57}
-.top{position:fixed;inset:0 0 auto;height:70px;background:#fff;display:flex;align-items:center;z-index:100;box-shadow:0 1px 4px rgba(0,0,0,.12)}
-.brand{width:240px;text-align:center;font-weight:600;color:var(--p)}.brand img{height:46px;max-width:100%}
-#toggle{border:0;background:none;color:var(--p);font-size:20px;padding:0 20px}
-#side{position:fixed;top:70px;bottom:0;left:0;width:240px;overflow-y:auto;background:#fff;border-right:1px solid var(--line);z-index:90}
-#side a,#side button{display:flex;align-items:center;gap:12px;width:100%;padding:12px 20px;border:0;background:none;color:#4a4f57;text-align:left;text-decoration:none}
-#side i{color:var(--p)}#side a:hover,#side button:hover,#side a.active{color:var(--p);background:var(--bg)}#side a.active{font-weight:600}
-#side .sub{background:var(--bg)}#side .sub a{padding-left:52px}
+body{font-family:Poppins,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;font-size:15px;line-height:1.5;background:var(--bg);color:#4a4f57}
+main h1{font-size:24px;line-height:34px;font-weight:500;color:#2a1213;margin:0}
+.text-muted{color:#6b727b!important}
+.card{box-shadow:0 -3px 31px 0 rgba(0,0,0,.04),0 6px 20px 0 rgba(0,0,0,.03)!important}
+.top{position:fixed;inset:0 0 auto;height:70px;background:#fff;display:flex;align-items:center;z-index:100;box-shadow:0 2px 3px -2px rgba(0,0,0,.18)}
+.brand{display:flex;align-items:center;justify-content:center;width:240px;height:70px;border-right:1px solid var(--line);text-align:center;font-weight:600;font-size:14px;line-height:1.2;color:var(--p);text-decoration:none}.brand img{height:46px;max-width:100%}
+#toggle{border:0;background:none;color:var(--p);font-size:24px;height:70px;width:60px;padding:0}#toggle:hover{background:var(--bg)}
+#side{position:fixed;top:70px;bottom:0;left:0;width:240px;overflow-y:auto;padding:10px 0 30px;background:#fff;border-right:1px solid var(--line);z-index:90}
+#side a,#side button{display:flex;align-items:center;gap:12px;width:100%;padding:13px 20px;border:0;border-left:4px solid transparent;background:none;color:#4a4f57;font-size:15px;text-align:left;text-decoration:none}
+.ico{width:18px;height:18px;flex:none;display:inline-block;vertical-align:middle}#side .ico{color:var(--p)}#side button .ico:last-child{margin-left:auto;width:14px;height:14px;color:#6b727b}#toggle .ico{width:24px;height:24px}#side a:hover,#side button:hover{color:var(--p);background:var(--bg)}#side a.active{color:var(--p);background:rgba(157,29,34,.08);font-weight:600}
+#side .sub{background:var(--bg)}#side .sub a{padding:11px 20px 11px 56px}
 main{margin-left:240px;padding:92px 20px 20px}
 body.closed #side{display:none}body.closed main{margin-left:0}
 @media(max-width:768px){#side{display:none}main{margin-left:0;padding-left:12px;padding-right:12px}.brand{width:130px}body.closed #side{display:block}}
@@ -499,12 +686,13 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 .btn-success{background:var(--a);border-color:var(--a)}
 .dt-buttons .btn{background:#545b64;border-color:#545b64;color:#fff;border-radius:0}.dt-buttons .btn:hover{background:#3f454c}
 .modal-header{background:var(--p);color:#fff}.modal-header .close{color:#fff}
+.t-gain{color:var(--a);font-weight:600}.t-loss{color:#c82333;font-weight:600}
 </style>
 </head>
 <body>
 <header class="top">
   <a class="brand" href="dashboard.php"><?php if ($logo): ?><img src="<?= dt_e($logo) ?>" alt="Bushra Farming and Livestock"><?php else: ?>Bushra Farming<br>&amp; Livestock<?php endif; ?></a>
-  <button type="button" id="toggle" aria-label="Toggle menu"><i class="fas fa-bars"></i></button>
+  <button type="button" id="toggle" aria-label="Toggle menu"><?= bf_icon('menu') ?></button>
   <div class="dropdown ml-auto mr-3">
     <button type="button" class="btn dropdown-toggle" data-toggle="dropdown"><?= dt_e($userName) ?></button>
     <div class="dropdown-menu dropdown-menu-right">
@@ -517,9 +705,10 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 
 <main>
   <h1 class="h4">Investments</h1>
-  <p class="text-muted">Record the money we invest in investees and the money drawn back.</p>
+  <p class="text-muted">Record the money we invest in investees, the gains and losses on it, and the money drawn back.</p>
   <ul class="nav nav-pills mb-3">
     <li class="nav-item"><a class="nav-link py-1 active" data-toggle="pill" data-tab="t-investments" href="#pane-inv">Investments</a></li>
+    <li class="nav-item"><a class="nav-link py-1" data-toggle="pill" data-tab="t-results" href="#pane-res">Gains &amp; Losses</a></li>
     <li class="nav-item"><a class="nav-link py-1" data-toggle="pill" data-tab="t-drawings" href="#pane-draw">Drawings</a></li>
   </ul>
   <div class="tab-content">
@@ -527,14 +716,21 @@ body.closed #side{display:none}body.closed main{margin-left:0}
       <div class="d-flex justify-content-between mb-3"><h2>Investment List</h2>
         <button type="button" class="btn btn-primary btn-sm" id="add"><i class="fas fa-plus"></i> New Investment</button></div>
       <div class="table-responsive"><table id="tbl" class="table table-hover table-bordered w-100">
-        <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Investment Term</th><th>Duration</th><th>Paid From</th><th>Invested In</th><th>Amount</th><th>Drawn</th><th>Balance</th><th>Note</th><th>Agreement</th><th>Action</th></tr></thead>
+        <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Investment Term</th><th>Duration</th><th>Paid From (Credit)</th><th>Invested In (Debit)</th><th>Amount</th><th>Gain</th><th>Loss</th><th>Drawn</th><th>Balance</th><th>Note</th><th>Agreement</th><th>Action</th></tr></thead>
+      </table></div>
+    </div></div></div>
+    <div class="tab-pane fade" id="pane-res"><div class="card shadow-sm"><div class="card-body">
+      <div class="d-flex justify-content-between mb-3"><h2>Gain &amp; Loss List</h2>
+        <button type="button" class="btn btn-primary btn-sm" id="addres"><i class="fas fa-plus"></i> New Gain / Loss</button></div>
+      <div class="table-responsive"><table id="rtbl" class="table table-hover table-bordered w-100">
+        <thead><tr><th>#</th><th>Date</th><th>Investment</th><th>Type</th><th>Gain / Loss Account</th><th>Invested In</th><th>Amount</th><th>Note</th><th>Document</th><th>Action</th></tr></thead>
       </table></div>
     </div></div></div>
     <div class="tab-pane fade" id="pane-draw"><div class="card shadow-sm"><div class="card-body">
       <div class="d-flex justify-content-between mb-3"><h2>Drawing List</h2>
         <button type="button" class="btn btn-primary btn-sm" id="adddraw"><i class="fas fa-plus"></i> New Drawing</button></div>
       <div class="table-responsive"><table id="dtbl" class="table table-hover table-bordered w-100">
-        <thead><tr><th>#</th><th>Date</th><th>Investment</th><th>Paid Into</th><th>Invested In</th><th>Amount</th><th>Note</th><th>Document</th><th>Action</th></tr></thead>
+        <thead><tr><th>#</th><th>Date</th><th>Investment</th><th>Paid Into (Debit)</th><th>Invested In (Credit)</th><th>Amount</th><th>Note</th><th>Document</th><th>Action</th></tr></thead>
       </table></div>
     </div></div></div>
   </div>
@@ -566,16 +762,44 @@ body.closed #side{display:none}body.closed main{margin-left:0}
   </form>
 </div></div>
 
+<div class="modal fade" id="rmodal" tabindex="-1"><div class="modal-dialog modal-lg">
+  <form class="modal-content" id="rform" autocomplete="off">
+    <div class="modal-header"><h5 class="modal-title" id="rtitle"></h5><button type="button" class="close" data-dismiss="modal">&times;</button></div>
+    <div class="modal-body"><div class="form-row">
+      <input type="hidden" name="resultid" id="resultid">
+      <?php bf_select('investmentid', 'Investment *', $drawable, 'r_'); ?>
+      <div class="form-group col-md-6"><label for="r_resulttype">Type *</label>
+        <select class="form-control" id="r_resulttype" name="resulttype" required>
+          <option value="">Select</option>
+          <?php foreach (BF_RESULTS as $t): ?><option value="<?= $t ?>"><?= $t ?></option><?php endforeach; ?>
+        </select></div>
+      <div class="form-group col-md-6"><label for="r_accountid">Gain / Loss account *</label>
+        <select class="form-control" id="r_accountid" name="accountid" required><option value="">Select the type first</option></select></div>
+      <div class="form-group col-md-6"><label for="r_credit">Invested in (investment account)</label>
+        <input class="form-control" id="r_credit" readonly tabindex="-1" placeholder="Filled in when you select an investment"></div>
+      <div class="form-group col-md-6"><label for="r_amount">Amount *</label><input type="number" step="0.01" min="0.01" class="form-control" id="r_amount" name="amount" required></div>
+      <div class="form-group col-md-6"><label for="r_resultdate">Date *</label><input type="date" class="form-control" id="r_resultdate" name="resultdate" required></div>
+      <div class="form-group col-md-6"><label for="r_note">Note</label><input class="form-control" id="r_note" name="note" maxlength="255"></div>
+      <div class="form-group col-md-6"><label for="r_documentfile">Proof of Gain or Loss (PDF or image, 5 MB)</label>
+        <input type="file" class="form-control-file" id="r_documentfile" name="documentfile" accept=".pdf,.jpg,.jpeg,.png,.webp">
+        <label class="small d-none" id="r_rm"><input type="checkbox" name="remove_documentfile" value="1"> Remove current file</label></div>
+    </div></div>
+    <div class="modal-footer"><button class="btn btn-success btn-sm" id="rsave">Save gain / loss</button><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button></div>
+  </form>
+</div></div>
+
 <div class="modal fade" id="dmodal" tabindex="-1"><div class="modal-dialog modal-lg">
   <form class="modal-content" id="dform" autocomplete="off">
     <div class="modal-header"><h5 class="modal-title" id="dtitle"></h5><button type="button" class="close" data-dismiss="modal">&times;</button></div>
     <div class="modal-body"><div class="form-row">
       <input type="hidden" name="drawingid" id="drawingid">
       <?php bf_select('investmentid', 'Investment *', $drawable, 'd_'); bf_select('accountid', 'Paid into (Debit) *', $from, 'd_'); ?>
+      <div class="form-group col-md-6"><label for="d_credit">Invested in (Credit)</label>
+        <input class="form-control" id="d_credit" readonly tabindex="-1" placeholder="Filled in when you select an investment"></div>
       <div class="form-group col-md-6"><label for="d_amount">Amount *</label><input type="number" step="0.01" min="0.01" class="form-control" id="d_amount" name="amount" required></div>
       <div class="form-group col-md-6"><label for="d_drawingdate">Date *</label><input type="date" class="form-control" id="d_drawingdate" name="drawingdate" required></div>
       <div class="form-group col-md-6"><label for="d_note">Note</label><input class="form-control" id="d_note" name="note" maxlength="255"></div>
-      <div class="form-group col-md-6"><label for="d_documentfile">Supporting document (PDF or image, 5 MB)</label>
+      <div class="form-group col-md-6"><label for="d_documentfile">Proof of Drawings (PDF or image, 5 MB)</label>
         <input type="file" class="form-control-file" id="d_documentfile" name="documentfile" accept=".pdf,.jpg,.jpeg,.png,.webp">
         <label class="small d-none" id="d_rm"><input type="checkbox" name="remove_documentfile" value="1"> Remove current file</label></div>
     </div></div>
@@ -598,6 +822,9 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 <script nonce="<?= $n ?>">
 $(function () {
   var CSRF = <?= json_encode($csrf, JSON_HEX_TAG) ?>, TODAY = '<?= date('Y-m-d') ?>';
+  var CREDIT = <?= json_encode($creditOf, JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_UNICODE) ?>; // investment id => account it is invested in
+  var RACCS = <?= json_encode($resultAccs, JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_UNICODE) ?>; // Gain / Loss => {account id: label}
+  var RDEFAULT = <?= json_encode($defaultResult, JSON_HEX_TAG) ?>; // Gain / Loss => default account id
   function esc(s) { return $('<div>').text(s == null ? '' : s).html(); }
   function money(d) { return Number(d || 0).toFixed(2); }
   function duration(m, t) {
@@ -623,19 +850,43 @@ $(function () {
     ajax: { url: 'investments.php', type: 'POST', data: { action: 'list', csrf_token: CSRF }, error: onAjaxError },
     order: [[0, 'desc']],
     dom: "<'d-flex flex-wrap justify-content-between mb-2'lBf>rtip",
-    buttons: buttonsFor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+    buttons: buttonsFor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
     language: { emptyTable: 'No investments yet' },
     columns: [
       { data: 'investmentid' }, { data: 'investmentdate', render: esc }, { data: 'investee', render: esc }, { data: 'investmentterm', render: esc },
       { data: 'durationmonths', render: duration }, { data: 'paidfrom', render: esc }, { data: 'investedin', render: esc },
-      { data: 'amount', render: money }, { data: 'drawn', render: money },
-      { data: null, render: function (d, t, r) { return ((Math.round(r.amount * 100) - Math.round(r.drawn * 100)) / 100).toFixed(2); } },
+      { data: 'amount', render: money },
+      { data: 'gain', render: function (d) { return '<span class="t-gain">' + money(d) + '</span>'; } },
+      { data: 'loss', render: function (d) { return '<span class="t-loss">' + money(d) + '</span>'; } },
+      { data: 'drawn', render: money },
+      { data: null, render: function (d, t, r) {
+        return ((Math.round(r.amount * 100) + Math.round(r.gain * 100) - Math.round(r.loss * 100) - Math.round(r.drawn * 100)) / 100).toFixed(2); } },
       { data: 'note', render: esc },
       { data: 'documentfile', orderable: false, render: function (d, t, r) { return viewLink('doc', r.investmentid, d); } },
       { data: null, orderable: false, render: function () {
-        return '<button class="btn btn-success btn-sm draw" aria-label="Draw money back" title="Draw money back"><i class="fas fa-hand-holding-usd"></i></button> '
+        return '<button class="btn btn-info btn-sm res" aria-label="Record gain or loss" title="Record gain or loss"><i class="fas fa-chart-line"></i></button> '
+          + '<button class="btn btn-success btn-sm draw" aria-label="Draw money back" title="Draw money back"><i class="fas fa-hand-holding-usd"></i></button> '
           + '<button class="btn btn-primary btn-sm edit" aria-label="Edit"><i class="fas fa-edit"></i></button> '
           + '<button class="btn btn-danger btn-sm del" aria-label="Delete"><i class="fas fa-trash"></i></button>'; } }
+    ]
+  });
+
+  /* ----- Gains and losses ----- */
+  var rtable = $('#rtbl').DataTable({
+    ajax: { url: 'investments.php', type: 'POST', data: { action: 'resultlist', csrf_token: CSRF }, error: onAjaxError },
+    order: [[0, 'desc']],
+    dom: "<'d-flex flex-wrap justify-content-between mb-2'lBf>rtip",
+    buttons: buttonsFor([0, 1, 2, 3, 4, 5, 6, 7]),
+    language: { emptyTable: 'No gains or losses yet' },
+    columns: [
+      { data: 'resultid' }, { data: 'resultdate', render: esc },
+      { data: null, render: function (d, t, r) { return esc('#' + r.investmentid + ' ' + r.investee); } },
+      { data: 'resulttype', render: function (d) { return '<span class="' + (d === 'Gain' ? 't-gain' : 't-loss') + '">' + esc(d) + '</span>'; } },
+      { data: 'resultaccount', render: esc }, { data: 'investedin', render: esc }, { data: 'amount', render: money }, { data: 'note', render: esc },
+      { data: 'documentfile', orderable: false, render: function (d, t, r) { return viewLink('resdoc', r.resultid, d); } },
+      { data: null, orderable: false, render: function () {
+        return '<button class="btn btn-primary btn-sm redit" aria-label="Edit"><i class="fas fa-edit"></i></button> '
+          + '<button class="btn btn-danger btn-sm rdel" aria-label="Delete"><i class="fas fa-trash"></i></button>'; } }
     ]
   });
 
@@ -663,6 +914,7 @@ $(function () {
     $.fn.dataTable.tables({ visible: true, api: true }).columns.adjust();
   });
   if (location.hash === '#t-drawings') { $('[data-tab="t-drawings"]').tab('show'); }
+  if (location.hash === '#t-results') { $('[data-tab="t-results"]').tab('show'); }
 
   function send(data) {
     data.append('csrf_token', CSRF);
@@ -706,7 +958,69 @@ $(function () {
     send(data).always(function () { $('#save').prop('disabled', false); });
   });
 
+  /* ----- Gain / loss form ----- */
+  // The account list depends on the type: Gain = Revenue accounts, Loss = Expense accounts.
+  function fillResultAccounts(type, selected) {
+    var $s = $('#r_accountid').empty(), list = RACCS[type];
+    if (!list) { $s.append($('<option>').val('').text('Select the type first')); return; }
+    $s.append($('<option>').val('').text('Select'));
+    $.each(list, function (id, label) { $s.append($('<option>').val(id).text(label)); });
+    var pick = selected || RDEFAULT[type];
+    if (pick && list[pick]) $s.val(String(pick));
+  }
+  function syncResultCredit() { $('#r_credit').val(CREDIT[$('#r_investmentid').val()] || ''); }
+  $('#r_investmentid').on('change', syncResultCredit);
+  $('#r_resulttype').on('change', function () { fillResultAccounts(this.value, 0); });
+
+  function openResult(row, investmentId) {
+    $('#rform')[0].reset();
+    $('#resultid').val(row ? row.resultid : 0);
+    fillResultAccounts(row ? row.resulttype : '', row ? row.accountid : 0);
+    $('#rform .form-control').each(function () {
+      if (this.name === 'accountid') return; // already filled above
+      this.value = row && row[this.name] != null ? row[this.name] : '';
+    });
+    if (row) { $('#r_accountid').val(String(row.accountid)); }
+    if (!row) {
+      $('#r_resultdate').val(TODAY);
+      if (investmentId) $('#r_investmentid').val(investmentId);
+    }
+    $('#r_investmentid').prop('disabled', !!row); // the investment of a record cannot change
+    syncResultCredit();
+    if (row && row.investedin) { $('#r_credit').val(row.investedin); }
+    $('#r_rm').toggleClass('d-none', !(row && row.documentfile));
+    $('#rtitle').text(row ? 'Edit Gain / Loss' : 'Add Gain / Loss');
+    $('#rmodal').modal('show');
+  }
+  $('#addres').on('click', function () { openResult(null, 0); });
+  $('#tbl').on('click', '.res', function () {
+    var row = rowOf(table, this);
+    $('[data-tab="t-results"]').tab('show');
+    openResult(null, row.investmentid);
+  });
+  $('#rtbl').on('click', '.redit', function () { openResult(rowOf(rtable, this), 0); });
+  $('#rtbl').on('click', '.rdel', function () {
+    var row = rowOf(rtable, this);
+    if (!confirm('Delete ' + row.resulttype.toLowerCase() + ' #' + row.resultid + '? Its journal entry is removed too.')) return;
+    var data = new FormData();
+    data.append('action', 'resultdelete');
+    data.append('resultid', row.resultid);
+    send(data);
+  });
+  $('#rform').on('submit', function (e) {
+    e.preventDefault();
+    $('#r_investmentid').prop('disabled', false); // a disabled select would not be sent
+    var data = new FormData(this);
+    data.append('action', 'resultsave');
+    $('#rsave').prop('disabled', true);
+    send(data).always(function () { $('#rsave').prop('disabled', false); });
+  });
+
   /* ----- Drawing form ----- */
+  // The Credit side of a drawing is the account the chosen investment is invested in (read-only, set by the investment).
+  function syncCredit() { $('#d_credit').val(CREDIT[$('#d_investmentid').val()] || ''); }
+  $('#d_investmentid').on('change', syncCredit);
+
   function openDraw(row, investmentId) {
     $('#dform')[0].reset();
     $('#drawingid').val(row ? row.drawingid : 0);
@@ -716,6 +1030,8 @@ $(function () {
       if (investmentId) $('#d_investmentid').val(investmentId);
     }
     $('#d_investmentid').prop('disabled', !!row); // the investment of a drawing cannot change
+    syncCredit();
+    if (row && row.investedin) { $('#d_credit').val(row.investedin); } // an edited drawing keeps the account it was posted to
     $('#d_rm').toggleClass('d-none', !(row && row.documentfile));
     $('#dtitle').text(row ? 'Edit Drawing' : 'Add Drawing');
     $('#dmodal').modal('show');
