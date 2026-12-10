@@ -1,0 +1,244 @@
+<?php
+declare(strict_types=1);
+/** pages/investmentsreport.php: Reports > Investments Report (permission 8-24). Read-only. */
+
+if (!defined('DT_ALLOW_CDN')) { define('DT_ALLOW_CDN', true); }
+require_once __DIR__ . '/../db.php';
+
+function bf_q(string $sql, array $p = []): PDOStatement
+{
+    $s = dt_pdo()->prepare($sql);
+    $s->execute($p);
+    return $s;
+}
+
+dt_security_headers();
+dt_require_login();
+dt_require_permission(8, 24);
+
+/* Filters (GET). An invalid value is ignored. */
+$date = static function (string $key): string {
+    $v = (string)($_GET[$key] ?? '');
+    $d = DateTime::createFromFormat('Y-m-d', $v);
+    return $d && $d->format('Y-m-d') === $v ? $v : '';
+};
+$f = ['from' => $date('from'), 'to' => $date('to'),
+    'type' => in_array($_GET['type'] ?? '', ['Individual', 'Corporate'], true) ? $_GET['type'] : '',
+    'investee' => max(0, (int)($_GET['investee'] ?? 0)), 'account' => max(0, (int)($_GET['account'] ?? 0))];
+
+$where  = [];
+$params = [];
+foreach (['from' => 'i.investmentdate >= :from', 'to' => 'i.investmentdate <= :to', 'type' => 'p.investeetype = :type',
+    'investee' => 'i.investeeid = :investee', 'account' => 'i.accountid = :account'] as $key => $sql) {
+    if ($f[$key]) {
+        $where[]      = $sql;
+        $params[$key] = $f[$key];
+    }
+}
+
+$rows      = [];
+$investees = [];
+$accounts  = [];
+$failed    = false;
+try {
+    $rows = bf_q("SELECT i.investmentid, i.investmentdate, i.amount, i.note, p.name AS investee, p.investeetype,
+            CONCAT(a.code, ' ', a.accountname) AS paidfrom, CONCAT(b.code, ' ', b.accountname) AS investedin
+        FROM investments i JOIN investees p ON p.investeeid = i.investeeid
+        JOIN accounts a ON a.accountid = i.accountid JOIN accounts b ON b.accountid = i.debitaccountid"
+        . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY i.investmentdate, i.investmentid', $params)->fetchAll(PDO::FETCH_ASSOC);
+    $investees = bf_q('SELECT investeeid, name FROM investees ORDER BY name')->fetchAll(PDO::FETCH_KEY_PAIR);
+    $accounts  = bf_q("SELECT DISTINCT a.accountid, CONCAT(a.code, ' ', a.accountname) FROM investments i
+        JOIN accounts a ON a.accountid = i.accountid ORDER BY 2")->fetchAll(PDO::FETCH_KEY_PAIR);
+} catch (Throwable $e) {
+    dt_log_error('[investmentsreport] ' . $e->getMessage());
+    $failed = true;
+}
+
+$cents  = 0;
+$people = [];
+foreach ($rows as $r) {
+    $cents += (int)round((float)$r['amount'] * 100);
+    $people[$r['investee']] = true;
+}
+$total  = number_format($cents / 100, 2);
+$period = ($f['from'] || $f['to']) ? 'From ' . ($f['from'] ?: 'the start') . ' to ' . ($f['to'] ?: 'today') : 'All dates';
+
+$csrf      = dt_csrf_token();
+$csrfField = dt_csrf_field();
+$userName  = trim((string)($_SESSION['name'] ?? '')) ?: (string)($_SESSION['username'] ?? 'User');
+$n         = dt_e(dt_nonce());
+
+$logo = '';
+foreach (['uploads', 'assets', 'images'] as $folder) {
+    $found = glob(__DIR__ . "/../$folder/*logo*.{png,jpg,jpeg,webp,svg}", defined('GLOB_BRACE') ? GLOB_BRACE : 0);
+    if ($found) { $logo = "../$folder/" . rawurlencode(basename($found[0])); break; }
+}
+
+/* Sidebar (same order and ids as dashboard.php). Group entries: submenu => [page, label]. */
+$nav = [
+    ['Dashboard', 'home', 1, 'dashboard.php'],
+    ['Livestock', 'paw', 3, 'livestock.php'],
+    ['Farms', 'tractor', 13, 'farms.php'],
+    ['Products', 'tag', 4, 'products.php'],
+    ['People', 'users', 6, [1 => ['customers', 'Customers'], 2 => ['suppliers', 'Suppliers'], 3 => ['shareholders', 'Shareholders'],
+        4 => ['employees', 'Employees'], 5 => ['lenders', 'Lenders'], 6 => ['investees', 'Investees']]],
+    ['Workspace', 'th-large', 14, 'workspace.php'],
+    ['Accounting', 'chart-bar', 7, [1 => ['chartofaccounts', 'Chart of Accounts'], 2 => ['receipts', 'Receipts'], 9 => ['customerdeposit', 'Customer Deposit'],
+        3 => ['payments', 'Payments'], 4 => ['expenses', 'Expenses'], 5 => ['accounttransfer', 'Account Transfer'], 6 => ['equity', "Owner's Equity"],
+        7 => ['payrolls', 'Payrolls'], 8 => ['assets', 'Assets'], 10 => ['generaljournal', 'General Journal'], 11 => ['investments', 'Investments']]],
+    ['Reports', 'file-alt', 8, [1 => ['salesreport', 'Sales Report'], 2 => ['purchasesreport', 'Purchase Report'], 23 => ['productsreport', 'Products Report'],
+        3 => ['livestockreport', 'Livestock'], 4 => ['customersreport', 'Customers'], 5 => ['suppliersreport', 'Suppliers'], 6 => ['employeesreport', 'Employees'],
+        7 => ['shareholdersreport', 'Shareholders'], 8 => ['usersreport', 'Users'], 9 => ['chartofaccountsreport', 'Chart of Accounts'],
+        10 => ['receiptsreport', 'Receipts'], 21 => ['depositreport', 'Deposit Report'], 11 => ['paymentsreport', 'Payments'], 12 => ['cashreport', 'Cash Report'],
+        13 => ['expensesreport', 'Expenses'], 14 => ['accounttransferreport', 'Account Transfer'], 15 => ['payrollsreport', 'Payrolls'],
+        16 => ['assetsreport', 'Assets'], 24 => ['investmentsreport', 'Investments Report'], 25 => ['farmsreport', 'Farms Report'],
+        22 => ['trialbalance', 'Trial Balance'], 17 => ['incomestatement', 'Income Statement'], 18 => ['equitystatement', 'Equity Statement'],
+        19 => ['balancesheet', 'Balance Sheet'], 20 => ['cashflow', 'Cash Flow']]],
+    ['Settings', 'cog', 9, 'settings.php'],
+];
+$can = ['users' => dt_has_permission(10, 1), 'activities' => dt_has_permission(10, 2)];
+ob_start();
+foreach ($nav as [$label, $icon, $menu, $target]) {
+    $head = '<i class="fas fa-fw fa-' . $icon . '"></i> <span>' . dt_e($label) . '</span>';
+    if (is_string($target)) {
+        if (dt_has_permission($menu, 1)) { echo '<a href="' . $target . '">' . $head . '</a>'; }
+        continue;
+    }
+    $links = '';
+    foreach ($target as $sub => [$page, $text]) {
+        if (dt_has_permission($menu, $sub)) {
+            $links .= '<a href="' . $page . '.php"' . ($page === 'investmentsreport' ? ' class="active"' : '') . '>' . dt_e($text) . '</a>';
+        }
+    }
+    if ($links !== '') {
+        echo '<button type="button" data-toggle="collapse" data-target="#m' . $menu . '">' . $head . ' <i class="fas fa-angle-down ml-auto"></i></button>'
+            . '<div class="collapse sub' . ($menu === 8 ? ' show' : '') . '" id="m' . $menu . '" data-parent="#side">' . $links . '</div>';
+    }
+}
+$sidebar = ob_get_clean();
+session_write_close();
+
+function bf_options(array $options, int|string $selected): void
+{
+    echo '<option value="">All</option>';
+    foreach ($options as $value => $text) {
+        echo '<option value="' . dt_e($value) . '"' . ((string)$value === (string)$selected ? ' selected' : '') . '>' . dt_e($text) . '</option>';
+    }
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Investments Report | Bushra Farming and Livestock</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&amp;display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/css/bootstrap.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.4/css/all.min.css">
+<link rel="stylesheet" href="https://cdn.datatables.net/1.13.6/css/dataTables.bootstrap4.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.css">
+<link rel="stylesheet" href="https://cdn.datatables.net/buttons/2.4.2/css/buttons.bootstrap4.min.css">
+<style nonce="<?= $n ?>">
+:root{--p:#9d1d22;--a:#0f7a37;--line:#e9ecef;--bg:#f6f4f4}
+body{font-family:Poppins,system-ui,sans-serif;font-size:14px;background:var(--bg);color:#4a4f57}
+.top{position:fixed;inset:0 0 auto;height:70px;background:#fff;display:flex;align-items:center;z-index:100;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.brand{width:240px;text-align:center;font-weight:600;color:var(--p)}.brand img{height:46px;max-width:100%}
+#toggle{border:0;background:none;color:var(--p);font-size:20px;padding:0 20px}
+#side{position:fixed;top:70px;bottom:0;left:0;width:240px;overflow-y:auto;background:#fff;border-right:1px solid var(--line);z-index:90}
+#side a,#side button{display:flex;align-items:center;gap:12px;width:100%;padding:12px 20px;border:0;background:none;color:#4a4f57;text-align:left;text-decoration:none}
+#side i{color:var(--p)}#side a:hover,#side button:hover,#side a.active{color:var(--p);background:var(--bg)}#side a.active{font-weight:600}
+#side .sub{background:var(--bg)}#side .sub a{padding-left:52px}
+main{margin-left:240px;padding:92px 20px 20px}
+body.closed #side{display:none}body.closed main{margin-left:0}
+@media(max-width:768px){#side{display:none}main{margin-left:0;padding-left:12px;padding-right:12px}.brand{width:130px}body.closed #side{display:block}}
+.card,.btn,.form-control,.modal-content,.modal-header,.page-link{border-radius:0}.card{border:0}
+.btn-primary,.page-item.active .page-link,.nav-pills .nav-link.active{background:var(--p);border-color:var(--p);border-radius:0}
+.nav-link,.page-link,h2{color:var(--p)}h2{font-size:17px;font-weight:600;margin:0}
+.btn-success{background:var(--a);border-color:var(--a)}
+.dt-buttons .btn{background:#545b64;border-color:#545b64;color:#fff;border-radius:0}.dt-buttons .btn:hover{background:#3f454c}
+.modal-header{background:var(--p);color:#fff}.modal-header .close{color:#fff}
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="dashboard.php"><?php if ($logo): ?><img src="<?= dt_e($logo) ?>" alt="Bushra Farming and Livestock"><?php else: ?>Bushra Farming<br>&amp; Livestock<?php endif; ?></a>
+  <button type="button" id="toggle" aria-label="Toggle menu"><i class="fas fa-bars"></i></button>
+  <div class="dropdown ml-auto mr-3">
+    <button type="button" class="btn dropdown-toggle" data-toggle="dropdown"><?= dt_e($userName) ?></button>
+    <div class="dropdown-menu dropdown-menu-right">
+      <?php foreach (array_keys(array_filter($can)) as $page): ?><a class="dropdown-item" href="<?= $page ?>.php"><?= ucfirst($page) ?></a><?php endforeach; ?>
+      <form id="logout" method="post" action="../index.php"><?= $csrfField ?><input type="hidden" name="action" value="logout"><button class="dropdown-item">Logout</button></form>
+    </div>
+  </div>
+</header>
+<nav id="side"><?= $sidebar ?></nav>
+
+<main>
+  <h1 class="h4">Investments Report</h1>
+  <p class="text-muted"><?= dt_e($period) ?></p>
+  <?php if ($failed): ?><div class="alert alert-danger">The report could not be loaded. Refresh the page.</div><?php endif; ?>
+
+  <div class="card shadow-sm mb-3"><div class="card-body">
+    <form method="get" action="investmentsreport.php" class="form-row align-items-end">
+      <div class="form-group col-md-2"><label for="from">From</label><input type="date" class="form-control" id="from" name="from" value="<?= dt_e($f['from']) ?>"></div>
+      <div class="form-group col-md-2"><label for="to">To</label><input type="date" class="form-control" id="to" name="to" value="<?= dt_e($f['to']) ?>"></div>
+      <div class="form-group col-md-2"><label for="type">Investee type</label><select class="form-control" id="type" name="type"><?php bf_options(['Individual' => 'Individual', 'Corporate' => 'Corporate'], $f['type']); ?></select></div>
+      <div class="form-group col-md-2"><label for="investee">Investee</label><select class="form-control" id="investee" name="investee"><?php bf_options($investees, $f['investee']); ?></select></div>
+      <div class="form-group col-md-2"><label for="account">Paid from</label><select class="form-control" id="account" name="account"><?php bf_options($accounts, $f['account']); ?></select></div>
+      <div class="form-group col-md-2"><button class="btn btn-primary">Filter</button> <a class="btn btn-secondary" href="investmentsreport.php">Reset</a></div>
+    </form>
+  </div></div>
+
+  <div class="row">
+    <?php foreach (['Total invested' => '$' . $total, 'Investments' => count($rows), 'Investees' => count($people)] as $label => $value): ?>
+      <div class="col-md-4 mb-3"><div class="card shadow-sm"><div class="card-body py-3"><div class="text-muted"><?= $label ?></div><div class="h4 mb-0"><?= dt_e($value) ?></div></div></div></div>
+    <?php endforeach; ?>
+  </div>
+
+  <div class="card shadow-sm"><div class="card-body">
+    <div class="table-responsive"><table id="tbl" class="table table-hover table-bordered w-100">
+      <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Type</th><th>Paid From</th><th>Invested In</th><th>Note</th><th class="text-right">Amount</th></tr></thead>
+      <tbody>
+        <?php foreach ($rows as $r): ?>
+          <tr><?php foreach (['investmentid', 'investmentdate', 'investee', 'investeetype', 'paidfrom', 'investedin', 'note'] as $k): ?><td><?= dt_e($r[$k] ?? '') ?></td><?php endforeach; ?>
+            <td class="text-right"><?= number_format((float)$r['amount'], 2) ?></td></tr>
+        <?php endforeach; ?>
+      </tbody>
+      <tfoot><tr><th></th><th></th><th></th><th></th><th></th><th></th><th>Total</th><th class="text-right"><?= $total ?></th></tr></tfoot>
+    </table></div>
+  </div></div>
+  <footer class="text-center text-muted pt-4">&copy; <?= date('Y') ?> Bushra Farming and Livestock. All rights reserved.</footer>
+</main>
+
+<script nonce="<?= $n ?>" src="https://code.jquery.com/jquery-3.5.1.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/js/bootstrap.bundle.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/dataTables.bootstrap4.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/dataTables.buttons.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.bootstrap4.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/pdfmake.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/vfs_fonts.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.html5.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.print.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.js"></script>
+<script nonce="<?= $n ?>">
+$(function () {
+  var PERIOD = <?= json_encode($period, JSON_HEX_TAG | JSON_HEX_AMP) ?>;
+  $('#tbl').DataTable({
+    paging: false,
+    order: [[1, 'asc']],
+    dom: "<'d-flex flex-wrap justify-content-between mb-2'Bf>rt",
+    buttons: [['copyHtml5', 'copy', 'Copy'], ['csvHtml5', 'file-csv', 'CSV'], ['excelHtml5', 'file-excel', 'Excel'], ['pdfHtml5', 'file-pdf', 'PDF'], ['print', 'print', 'Print']].map(function (b) {
+      return { extend: b[0], text: '<i class="fas fa-' + b[1] + '"></i> ' + b[2], className: 'btn-sm', orientation: 'landscape', pageSize: 'A4',
+        title: 'Bushra Farming and Livestock - Investments Report', messageTop: PERIOD, footer: true };
+    }),
+    language: { emptyTable: 'No investments for these filters' }
+  });
+  $('#toggle').on('click', function () { $('body').toggleClass('closed'); });
+  $('#logout').on('submit', function () { return confirm('Are you sure you want to log out?'); });
+});
+</script>
+</body>
+</html>

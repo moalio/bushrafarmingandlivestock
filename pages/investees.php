@@ -1,0 +1,429 @@
+<?php
+declare(strict_types=1);
+/** pages/investees.php: People > Investees (permission 6-6). Tabs: Individual, Corporate. */
+
+if (!defined('DT_ALLOW_CDN')) { define('DT_ALLOW_CDN', true); }
+require_once __DIR__ . '/../db.php';
+
+const BF_TYPES    = ['Individual', 'Corporate'];
+const BF_FIELDS   = ['name' => 150, 'contact' => 50, 'address' => 255, 'licensenumber' => 100,
+    'representativename' => 150, 'representativecontact' => 50, 'guarantorname' => 150,
+    'guarantorcontact' => 50, 'guarantorrelationship' => 100, 'note' => 255];
+const BF_FILES    = ['representativeidentityfile', 'guarantoridentityfile'];
+const BF_MIMES    = ['application/pdf' => 'pdf', 'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
+const BF_DIR      = 'uploads/investees/';
+const BF_MAX_SIZE = 5242880; // 5 MB
+
+final class BfFail extends RuntimeException {}
+
+function bf_q(string $sql, array $p = []): PDOStatement
+{
+    $s = dt_pdo()->prepare($sql);
+    $s->execute($p);
+    return $s;
+}
+
+function bf_json(array $data, int $code = 200): never
+{
+    http_response_code($code);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
+function bf_row(int $id, bool $lock = false): array
+{
+    $row = bf_q('SELECT * FROM investees WHERE investeeid = :id' . ($lock ? ' FOR UPDATE' : ''), ['id' => $id])->fetch(PDO::FETCH_ASSOC);
+    if (!$row) { throw new BfFail('Investee not found.'); }
+    return $row;
+}
+
+function bf_log(string $action, string $text): void
+{
+    $user = (int)($_SESSION['userid'] ?? $_SESSION['user_id'] ?? 0);
+    bf_q('INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())',
+        ['u' => $user ?: null, 'a' => $action, 'd' => mb_substr($text, 0, 255)]);
+}
+
+function bf_unlink(?string $path): void
+{
+    if ($path && str_starts_with($path, BF_DIR)) {
+        $full = __DIR__ . '/../' . BF_DIR . basename($path);
+        if (is_file($full)) { @unlink($full); }
+    }
+}
+
+/** Save one posted identity file; null when none was chosen. */
+function bf_upload(string $field): ?string
+{
+    $f = $_FILES[$field] ?? null;
+    if (!$f || $f['error'] === UPLOAD_ERR_NO_FILE) { return null; }
+    if ($f['error'] !== UPLOAD_ERR_OK || $f['size'] > BF_MAX_SIZE) { throw new BfFail('File upload failed. Maximum size is 5 MB.'); }
+    $ext = BF_MIMES[(new finfo(FILEINFO_MIME_TYPE))->file($f['tmp_name'])] ?? null;
+    if ($ext === null) { throw new BfFail('Only PDF, JPG, PNG or WEBP files are allowed.'); }
+    $dir = __DIR__ . '/../' . BF_DIR;
+    if (!is_dir($dir) && !mkdir($dir, 0755, true)) { throw new BfFail('Upload folder cannot be created.'); }
+    // Identity documents are private: block direct URL access.
+    if (!is_file($dir . '.htaccess')) { file_put_contents($dir . '.htaccess', "Require all denied\n"); }
+    $name = bin2hex(random_bytes(16)) . '.' . $ext;
+    if (!move_uploaded_file($f['tmp_name'], $dir . $name)) { throw new BfFail('File could not be saved.'); }
+    return BF_DIR . $name;
+}
+
+function bf_save(): array
+{
+    $id = max(0, (int)($_POST['investeeid'] ?? 0));
+    $d  = [];
+    foreach (BF_FIELDS as $field => $max) {
+        $v = trim((string)($_POST[$field] ?? ''));
+        if (mb_strlen($v) > $max) { throw new BfFail("A field is too long: {$field}."); }
+        $d[$field] = $v === '' ? null : $v;
+    }
+    if ($d['name'] === null) { throw new BfFail('Name is required.'); }
+
+    $new = [];
+    $old = [];
+    try {
+        foreach (BF_FILES as $field) { $new[$field] = bf_upload($field); }
+
+        dt_transaction(static function () use ($id, $d, $new, &$old): void {
+            $row  = $id ? bf_row($id, true) : [];
+            $type = $id ? $row['investeetype'] : (string)($_POST['investeetype'] ?? '');
+            if (!in_array($type, BF_TYPES, true)) { throw new BfFail('Invalid investee type.'); }
+
+            foreach (BF_FILES as $field) {
+                $keep = empty($_POST['remove_' . $field]) ? ($row[$field] ?? null) : null;
+                $d[$field] = $new[$field] ?? $keep;
+            }
+            if ($type !== 'Corporate') {
+                $d['licensenumber'] = $d['representativename'] = $d['representativecontact'] = $d['representativeidentityfile'] = null;
+            }
+            if ($d['guarantorname'] === null) {
+                $d['guarantorcontact'] = $d['guarantorrelationship'] = $d['guarantoridentityfile'] = null;
+            }
+            foreach (BF_FILES as $field) {
+                // Old files that are replaced or cleared, plus new uploads that are not stored.
+                foreach ([$row[$field] ?? null, $new[$field]] as $path) {
+                    if ($path !== null && $path !== $d[$field]) { $old[] = $path; }
+                }
+            }
+
+            $cols = array_keys($d); // fixed names from BF_FIELDS and BF_FILES only
+            if ($id) {
+                $set = implode(', ', array_map(static fn ($c) => "$c = :$c", $cols));
+                bf_q("UPDATE investees SET $set WHERE investeeid = :id", $d + ['id' => $id]);
+            } else {
+                $d['investeetype'] = $type;
+                $cols[] = 'investeetype';
+                bf_q('INSERT INTO investees (' . implode(', ', $cols) . ') VALUES (:' . implode(', :', $cols) . ')', $d);
+            }
+            bf_log($id ? 'Update' : 'Add', 'Investee ' . ($id ? 'updated: ' : 'added: ') . $d['name'] . " ($type)");
+        });
+    } catch (Throwable $e) {
+        array_map('bf_unlink', array_filter($new));
+        throw $e;
+    }
+    array_map('bf_unlink', $old); // only after commit
+
+    return ['success' => true, 'message' => $id ? 'Investee updated.' : 'Investee added.'];
+}
+
+function bf_delete(): array
+{
+    $id    = max(0, (int)($_POST['investeeid'] ?? 0));
+    $files = [];
+    dt_transaction(static function () use ($id, &$files): void {
+        $row  = bf_row($id, true);
+        $used = (int)bf_q('SELECT COUNT(*) FROM investments WHERE investeeid = :id', ['id' => $id])->fetchColumn();
+        if ($used) { throw new BfFail("Cannot delete \"{$row['name']}\": it has $used investment(s)."); }
+        bf_q('DELETE FROM investees WHERE investeeid = :id', ['id' => $id]);
+        bf_log('Delete', 'Investee deleted: ' . $row['name']);
+        $files = [$row['representativeidentityfile'], $row['guarantoridentityfile']];
+    });
+    array_map('bf_unlink', $files);
+
+    return ['success' => true, 'message' => 'Investee deleted.'];
+}
+
+dt_security_headers();
+dt_require_login();
+dt_require_permission(6, 6);
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) { bf_json(['success' => false, 'message' => 'Invalid security token. Refresh the page.'], 403); }
+    try {
+        bf_json(match ((string)($_POST['action'] ?? '')) {
+            'list'   => ['success' => true, 'data' => bf_q('SELECT * FROM investees WHERE investeetype = :t ORDER BY investeeid',
+                ['t' => (string)($_POST['investeetype'] ?? '')])->fetchAll(PDO::FETCH_ASSOC)],
+            'save'   => bf_save(),
+            'delete' => bf_delete(),
+            default  => throw new BfFail('Unknown action.'),
+        });
+    } catch (BfFail $e) {
+        bf_json(['success' => false, 'message' => $e->getMessage()]);
+    } catch (Throwable $e) {
+        dt_log_error('[investees] ' . $e->getMessage());
+        bf_json(['success' => false, 'message' => 'Server error. Please try again.'], 500);
+    }
+}
+
+/* Protected document viewer: investees.php?id=1&doc=guarantoridentityfile */
+if (isset($_GET['doc'])) {
+    $doc  = in_array($_GET['doc'], BF_FILES, true) ? $_GET['doc'] : BF_FILES[0];
+    $path = (string)bf_q("SELECT $doc FROM investees WHERE investeeid = :id", ['id' => (int)($_GET['id'] ?? 0)])->fetchColumn();
+    $full = __DIR__ . '/../' . BF_DIR . basename($path);
+    if ($path === '' || !is_file($full)) { http_response_code(404); exit('File not found.'); }
+    header('Content-Type: ' . (new finfo(FILEINFO_MIME_TYPE))->file($full));
+    header('Content-Disposition: inline; filename="' . basename($full) . '"');
+    header_remove('Content-Security-Policy');
+    header('X-Content-Type-Options: nosniff');
+    readfile($full);
+    exit;
+}
+
+$csrf      = dt_csrf_token();
+$csrfField = dt_csrf_field();
+$userName  = trim((string)($_SESSION['name'] ?? '')) ?: (string)($_SESSION['username'] ?? 'User');
+$n         = dt_e(dt_nonce());
+
+$logo = '';
+foreach (['uploads', 'assets', 'images'] as $folder) {
+    $found = glob(__DIR__ . "/../$folder/*logo*.{png,jpg,jpeg,webp,svg}", defined('GLOB_BRACE') ? GLOB_BRACE : 0);
+    if ($found) { $logo = "../$folder/" . rawurlencode(basename($found[0])); break; }
+}
+
+/* Sidebar (same order and ids as dashboard.php). Group entries: submenu => [page, label]. */
+$nav = [
+    ['Dashboard', 'home', 1, 'dashboard.php'],
+    ['Livestock', 'paw', 3, 'livestock.php'],
+    ['Farms', 'tractor', 13, 'farms.php'],
+    ['Products', 'tag', 4, 'products.php'],
+    ['People', 'users', 6, [1 => ['customers', 'Customers'], 2 => ['suppliers', 'Suppliers'], 3 => ['shareholders', 'Shareholders'],
+        4 => ['employees', 'Employees'], 5 => ['lenders', 'Lenders'], 6 => ['investees', 'Investees']]],
+    ['Workspace', 'th-large', 14, 'workspace.php'],
+    ['Accounting', 'chart-bar', 7, [1 => ['chartofaccounts', 'Chart of Accounts'], 2 => ['receipts', 'Receipts'], 9 => ['customerdeposit', 'Customer Deposit'],
+        3 => ['payments', 'Payments'], 4 => ['expenses', 'Expenses'], 5 => ['accounttransfer', 'Account Transfer'], 6 => ['equity', "Owner's Equity"],
+        7 => ['payrolls', 'Payrolls'], 8 => ['assets', 'Assets'], 10 => ['generaljournal', 'General Journal'], 11 => ['investments', 'Investments']]],
+    ['Reports', 'file-alt', 8, [1 => ['salesreport', 'Sales Report'], 2 => ['purchasesreport', 'Purchase Report'], 23 => ['productsreport', 'Products Report'],
+        3 => ['livestockreport', 'Livestock'], 4 => ['customersreport', 'Customers'], 5 => ['suppliersreport', 'Suppliers'], 6 => ['employeesreport', 'Employees'],
+        7 => ['shareholdersreport', 'Shareholders'], 8 => ['usersreport', 'Users'], 9 => ['chartofaccountsreport', 'Chart of Accounts'],
+        10 => ['receiptsreport', 'Receipts'], 21 => ['depositreport', 'Deposit Report'], 11 => ['paymentsreport', 'Payments'], 12 => ['cashreport', 'Cash Report'],
+        13 => ['expensesreport', 'Expenses'], 14 => ['accounttransferreport', 'Account Transfer'], 15 => ['payrollsreport', 'Payrolls'],
+        16 => ['assetsreport', 'Assets'], 24 => ['investmentsreport', 'Investments Report'], 25 => ['farmsreport', 'Farms Report'],
+        22 => ['trialbalance', 'Trial Balance'], 17 => ['incomestatement', 'Income Statement'], 18 => ['equitystatement', 'Equity Statement'],
+        19 => ['balancesheet', 'Balance Sheet'], 20 => ['cashflow', 'Cash Flow']]],
+    ['Settings', 'cog', 9, 'settings.php'],
+];
+$can = ['users' => dt_has_permission(10, 1), 'activities' => dt_has_permission(10, 2)];
+ob_start();
+foreach ($nav as [$label, $icon, $menu, $target]) {
+    $head = '<i class="fas fa-fw fa-' . $icon . '"></i> <span>' . dt_e($label) . '</span>';
+    if (is_string($target)) {
+        if (dt_has_permission($menu, 1)) { echo '<a href="' . $target . '">' . $head . '</a>'; }
+        continue;
+    }
+    $links = '';
+    foreach ($target as $sub => [$page, $text]) {
+        if (dt_has_permission($menu, $sub)) {
+            $links .= '<a href="' . $page . '.php"' . ($page === 'investees' ? ' class="active"' : '') . '>' . dt_e($text) . '</a>';
+        }
+    }
+    if ($links !== '') {
+        echo '<button type="button" data-toggle="collapse" data-target="#m' . $menu . '">' . $head . ' <i class="fas fa-angle-down ml-auto"></i></button>'
+            . '<div class="collapse sub' . ($menu === 6 ? ' show' : '') . '" id="m' . $menu . '" data-parent="#side">' . $links . '</div>';
+    }
+}
+$sidebar = ob_get_clean();
+session_write_close();
+
+function bf_input(string $name, string $label, string $class = ''): void
+{
+    echo '<div class="form-group col-md-6 ' . $class . '"><label for="' . $name . '">' . $label . '</label>'
+        . '<input class="form-control" id="' . $name . '" name="' . $name . '" maxlength="' . BF_FIELDS[$name] . '"></div>';
+}
+function bf_file(string $name, string $label, string $class): void
+{
+    echo '<div class="form-group col-md-6 ' . $class . '"><label for="' . $name . '">' . $label . '</label>'
+        . '<input type="file" class="form-control-file" id="' . $name . '" name="' . $name . '" accept=".pdf,.jpg,.jpeg,.png,.webp">'
+        . '<label class="small d-none" id="rm_' . $name . '"><input type="checkbox" name="remove_' . $name . '" value="1"> Remove current file</label></div>';
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Investees | Bushra Farming and Livestock</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&amp;display=swap">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/css/bootstrap.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.4/css/all.min.css">
+<link rel="stylesheet" href="https://cdn.datatables.net/1.13.6/css/dataTables.bootstrap4.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.css">
+<link rel="stylesheet" href="https://cdn.datatables.net/buttons/2.4.2/css/buttons.bootstrap4.min.css">
+<style nonce="<?= $n ?>">
+:root{--p:#9d1d22;--a:#0f7a37;--line:#e9ecef;--bg:#f6f4f4}
+body{font-family:Poppins,system-ui,sans-serif;font-size:14px;background:var(--bg);color:#4a4f57}
+.top{position:fixed;inset:0 0 auto;height:70px;background:#fff;display:flex;align-items:center;z-index:100;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.brand{width:240px;text-align:center;font-weight:600;color:var(--p)}.brand img{height:46px;max-width:100%}
+#toggle{border:0;background:none;color:var(--p);font-size:20px;padding:0 20px}
+#side{position:fixed;top:70px;bottom:0;left:0;width:240px;overflow-y:auto;background:#fff;border-right:1px solid var(--line);z-index:90}
+#side a,#side button{display:flex;align-items:center;gap:12px;width:100%;padding:12px 20px;border:0;background:none;color:#4a4f57;text-align:left;text-decoration:none}
+#side i{color:var(--p)}#side a:hover,#side button:hover,#side a.active{color:var(--p);background:var(--bg)}#side a.active{font-weight:600}
+#side .sub{background:var(--bg)}#side .sub a{padding-left:52px}
+main{margin-left:240px;padding:92px 20px 20px}
+body.closed #side{display:none}body.closed main{margin-left:0}
+@media(max-width:768px){#side{display:none}main{margin-left:0;padding-left:12px;padding-right:12px}.brand{width:130px}body.closed #side{display:block}}
+.card,.btn,.form-control,.modal-content,.modal-header,.page-link{border-radius:0}.card{border:0}
+.btn-primary,.page-item.active .page-link,.nav-pills .nav-link.active{background:var(--p);border-color:var(--p);border-radius:0}
+.nav-link,.page-link,h2{color:var(--p)}h2{font-size:17px;font-weight:600;margin:0}
+.btn-success{background:var(--a);border-color:var(--a)}
+.dt-buttons .btn{background:#545b64;border-color:#545b64;color:#fff;border-radius:0}.dt-buttons .btn:hover{background:#3f454c}
+.modal-header{background:var(--p);color:#fff}.modal-header .close{color:#fff}
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="dashboard.php"><?php if ($logo): ?><img src="<?= dt_e($logo) ?>" alt="Bushra Farming and Livestock"><?php else: ?>Bushra Farming<br>&amp; Livestock<?php endif; ?></a>
+  <button type="button" id="toggle" aria-label="Toggle menu"><i class="fas fa-bars"></i></button>
+  <div class="dropdown ml-auto mr-3">
+    <button type="button" class="btn dropdown-toggle" data-toggle="dropdown"><?= dt_e($userName) ?></button>
+    <div class="dropdown-menu dropdown-menu-right">
+      <?php foreach (array_keys(array_filter($can)) as $page): ?><a class="dropdown-item" href="<?= $page ?>.php"><?= ucfirst($page) ?></a><?php endforeach; ?>
+      <form id="logout" method="post" action="../index.php"><?= $csrfField ?><input type="hidden" name="action" value="logout"><button class="dropdown-item">Logout</button></form>
+    </div>
+  </div>
+</header>
+<nav id="side"><?= $sidebar ?></nav>
+
+<main>
+  <h1 class="h4">Investees</h1>
+  <p class="text-muted">Manage the people and companies we invest in.</p>
+  <div class="card shadow-sm"><div class="card-body">
+    <div class="d-flex justify-content-between mb-3"><h2>Investee List</h2>
+      <button type="button" class="btn btn-primary btn-sm" id="add"><i class="fas fa-plus"></i> New Investee</button></div>
+    <ul class="nav nav-pills mb-3">
+      <?php foreach (BF_TYPES as $i => $t): ?><li class="nav-item"><a class="nav-link py-1<?= $i ? '' : ' active' ?>" data-toggle="pill" data-type="<?= $t ?>" href="#"><?= $t ?></a></li><?php endforeach; ?>
+    </ul>
+    <div class="table-responsive"><table id="tbl" class="table table-hover table-bordered w-100">
+      <thead><tr><th>#</th><th>Name</th><th>Contact</th><th>Address</th><th>License</th><th>Representative</th><th>Guarantor</th><th>Note</th><th>Action</th></tr></thead>
+    </table></div>
+  </div></div>
+  <footer class="text-center text-muted pt-4">&copy; <?= date('Y') ?> Bushra Farming and Livestock. All rights reserved.</footer>
+</main>
+
+<div class="modal fade" id="modal" tabindex="-1"><div class="modal-dialog modal-lg">
+  <form class="modal-content" id="form" autocomplete="off">
+    <div class="modal-header"><h5 class="modal-title" id="title"></h5><button type="button" class="close" data-dismiss="modal">&times;</button></div>
+    <div class="modal-body"><div class="form-row">
+      <input type="hidden" name="investeeid" id="investeeid"><input type="hidden" name="investeetype" id="investeetype">
+      <?php
+      bf_input('name', 'Name *'); bf_input('contact', 'Contact'); bf_input('address', 'Address');
+      bf_input('licensenumber', 'License number', 'corp');
+      bf_input('representativename', 'Representative name', 'corp'); bf_input('representativecontact', 'Representative contact', 'corp');
+      bf_file('representativeidentityfile', 'Representative ID (PDF or image)', 'corp');
+      echo '<div class="col-12"><hr></div>';
+      bf_input('guarantorname', 'Guarantor name'); bf_input('guarantorcontact', 'Guarantor contact');
+      bf_input('guarantorrelationship', 'Guarantor relationship'); bf_file('guarantoridentityfile', '<span class="sr-only">Guarantor ID</span>&nbsp;', '');
+      bf_input('note', 'Note');
+      ?>
+    </div></div>
+    <div class="modal-footer"><button class="btn btn-success btn-sm" id="save">Save investee</button><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button></div>
+  </form>
+</div></div>
+
+<script nonce="<?= $n ?>" src="https://code.jquery.com/jquery-3.5.1.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/js/bootstrap.bundle.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/dataTables.bootstrap4.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/dataTables.buttons.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.bootstrap4.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/pdfmake.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/pdfmake/0.2.7/vfs_fonts.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.html5.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.print.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.js"></script>
+<script nonce="<?= $n ?>">
+$(function () {
+  var CSRF = <?= json_encode($csrf, JSON_HEX_TAG) ?>, type = 'Individual';
+  var FILES = <?= json_encode(BF_FILES) ?>;
+  function esc(s) { return $('<div>').text(s == null ? '' : s).html().replace(/"/g, '&quot;'); }
+  function text(d) { return esc(d); }
+  function person(row, key, extra) {
+    var out = [row[key + 'name'], row[key + 'contact'], extra].filter(Boolean).map(esc);
+    if (row[key + 'identityfile']) out.push('<a target="_blank" href="investees.php?id=' + row.investeeid + '&doc=' + key + 'identityfile">View ID</a>');
+    return out.join('<br>');
+  }
+  var cols = { columns: ':visible:not(:last-child)' };
+  var table = $('#tbl').DataTable({
+    ajax: { url: 'investees.php', type: 'POST', data: function (d) { d.action = 'list'; d.investeetype = type; d.csrf_token = CSRF; },
+      error: function (x) { if (x.status === 401) location.href = 'login.php'; else toastr.error('Could not load investees.'); } },
+    dom: "<'d-flex flex-wrap justify-content-between mb-2'lBf>rtip",
+    buttons: [['copyHtml5', 'copy', 'Copy'], ['csvHtml5', 'file-csv', 'CSV'], ['excelHtml5', 'file-excel', 'Excel'], ['pdfHtml5', 'file-pdf', 'PDF'], ['print', 'print', 'Print']].map(function (b) {
+      var clean = function (d) { return $('<div>').html(String(d == null ? '' : d).replace(/<br>/g, ', ').replace(/(, )?<a [^>]*>.*?<\/a>/g, '')).text(); };
+      return { extend: b[0], text: '<i class="fas fa-' + b[1] + '"></i> ' + b[2], className: 'btn-sm', orientation: 'landscape', pageSize: 'A4',
+        exportOptions: $.extend({ format: { body: clean } }, cols) };
+    }),
+    language: { emptyTable: 'No investees yet' },
+    columns: [
+      { data: 'investeeid' }, { data: 'name', render: text }, { data: 'contact', render: text }, { data: 'address', render: text },
+      { data: 'licensenumber', render: text, visible: false },
+      { data: null, visible: false, render: function (d, t, r) { return person(r, 'representative'); } },
+      { data: null, render: function (d, t, r) { return person(r, 'guarantor', r.guarantorrelationship); } },
+      { data: 'note', render: text },
+      { data: null, orderable: false, render: function () {
+        return '<button class="btn btn-primary btn-sm edit" aria-label="Edit"><i class="fas fa-edit"></i></button> <button class="btn btn-danger btn-sm del" aria-label="Delete"><i class="fas fa-trash"></i></button>'; } }
+    ]
+  });
+
+  $('[data-toggle="pill"]').on('shown.bs.tab', function () {
+    type = $(this).data('type');
+    table.columns([4, 5]).visible(type === 'Corporate');
+    table.clear().draw();
+    table.ajax.reload();
+  });
+
+  function openModal(row) {
+    var kind = row ? row.investeetype : type;
+    $('#form')[0].reset();
+    $('#investeeid').val(row ? row.investeeid : 0);
+    $('#investeetype').val(kind);
+    $('#form .form-control').each(function () { this.value = row && row[this.name] ? row[this.name] : ''; });
+    $('.corp').toggleClass('d-none', kind !== 'Corporate');
+    FILES.forEach(function (f) { $('#rm_' + f).toggleClass('d-none', !(row && row[f])); });
+    $('#title').text((row ? 'Edit ' : 'Add ') + kind + ' Investee');
+    $('#modal').modal('show');
+  }
+  function rowOf(el) { return table.row($(el).closest('tr')).data(); }
+  function send(data) {
+    data.append('csrf_token', CSRF);
+    return $.ajax({ url: 'investees.php', type: 'POST', data: data, processData: false, contentType: false, dataType: 'json' })
+      .done(function (r) { toastr[r.success ? 'success' : 'error'](r.message); if (r.success) { $('#modal').modal('hide'); table.ajax.reload(null, false); } })
+      .fail(function (x) { if (x.status === 401) location.href = 'login.php'; else toastr.error((x.responseJSON && x.responseJSON.message) || 'Request failed.'); });
+  }
+
+  $('#add').on('click', function () { openModal(null); });
+  $('#tbl').on('click', '.edit', function () { openModal(rowOf(this)); });
+  $('#tbl').on('click', '.del', function () {
+    var row = rowOf(this);
+    if (!confirm('Delete ' + row.name + '? This cannot be undone.')) return;
+    var data = new FormData();
+    data.append('action', 'delete');
+    data.append('investeeid', row.investeeid);
+    send(data);
+  });
+  $('#form').on('submit', function (e) {
+    e.preventDefault();
+    if (!$.trim($('#name').val())) { toastr.error('Name is required.'); $('#name').focus(); return; }
+    var data = new FormData(this);
+    data.append('action', 'save');
+    $('#save').prop('disabled', true);
+    send(data).always(function () { $('#save').prop('disabled', false); });
+  });
+  $('#toggle').on('click', function () { $('body').toggleClass('closed'); });
+  $('#logout').on('submit', function () { return confirm('Are you sure you want to log out?'); });
+});
+</script>
+</body>
+</html>
