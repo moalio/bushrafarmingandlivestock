@@ -311,12 +311,58 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 .btn-success{background:var(--a);border-color:var(--a)}
 .dt-buttons .btn{background:#545b64;border-color:#545b64;color:#fff;border-radius:0}.dt-buttons .btn:hover{background:#3f454c}
 .modal-header{background:var(--p);color:#fff}.modal-header .close{color:#fff}
+/* User menu (same as dashboard.php) */
+.nav-user{position:relative;margin-right:12px}
+.nav-user-btn{display:flex;align-items:center;gap:10px;border:1px solid transparent;background:none;padding:4px 8px;cursor:pointer;color:inherit;text-align:left;transition:background-color .15s ease,border-color .15s ease}
+.nav-user-btn:hover{background:var(--bg);border-color:var(--line)}
+.nav-user-btn:focus-visible,.nav-user .dropdown-item:focus-visible{outline:3px solid #16a04a;outline-offset:2px}
+.nav-user .avatar{width:36px;height:36px;background:var(--p);color:#fff;display:grid;place-items:center;font-weight:600;font-size:14px;flex:none}
+.nav-user .user-name{max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:#2a1213}
+.nav-user .chev{width:14px;height:14px;color:#6b727b;transition:transform .15s ease}
+.nav-user-btn[aria-expanded="true"] .chev{transform:rotate(180deg)}
+.nav-user .dropdown-menu{left:auto;right:0;top:calc(100% + 10px);float:none;margin:0;min-width:230px;padding:6px 0;font-size:15px;color:#4a4f57;background:#fff;border:1px solid rgba(0,0,0,.08);border-top:3px solid #16a04a;border-radius:0;box-shadow:0 8px 24px rgba(0,0,0,.14)}
+.nav-user .dropdown-head{padding:8px 20px 10px;font-weight:500;color:#2a1213}
+.nav-user .dropdown-agency{font-size:13.5px;font-weight:400;color:#6b727b}
+.nav-user .dropdown-divider{height:1px;margin:6px 0;background:var(--line);border:0}
+.nav-user .dropdown-item{display:flex;align-items:center;gap:10px;width:100%;padding:9px 20px;color:#4a4f57;background:none;border:0;text-align:left;cursor:pointer}
+.nav-user .dropdown-item:hover,.nav-user .dropdown-item:active{background:var(--bg);color:var(--p)}
+.nav-user .dropdown-item.danger{color:var(--p)}
+.nav-user .dropdown-item:disabled{opacity:.7;cursor:wait}
+.nav-user form{margin:0}
+@media(max-width:575px){.nav-user .user-name,.nav-user .chev{display:none}}
 </style>
 </head>
 <body>
 <header class="top">
   <a class="brand" href="dashboard.php"><?php if ($logo): ?><img src="<?= dt_e($logo) ?>" alt="Bushra Farming and Livestock"><?php else: ?>Bushra Farming<br>&amp; Livestock<?php endif; ?></a>
   <button type="button" id="toggle" aria-label="Toggle menu"><?= bf_icon('menu') ?></button>
+  <div class="nav-user ml-auto">
+    <button type="button" class="nav-user-btn" id="userToggle" aria-haspopup="true" aria-expanded="false" aria-controls="userMenu">
+      <span class="avatar" aria-hidden="true"><?= dt_e(mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U') ?></span>
+      <span class="user-name"><?= dt_e($userName) ?></span>
+      <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="6 9 12 15 18 9"/></svg>
+    </button>
+    <div class="dropdown-menu" id="userMenu" role="menu" aria-labelledby="userToggle">
+      <div class="dropdown-head"><?= dt_e($userName) ?><div class="dropdown-agency">Bushra Farming and Livestock</div></div>
+      <div class="dropdown-divider"></div>
+      <?php if ($can['users']): ?>
+        <a class="dropdown-item" role="menuitem" href="users.php"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/></svg> Users</a>
+      <?php endif; ?>
+      <?php if ($can['activities']): ?>
+        <a class="dropdown-item" role="menuitem" href="activities.php"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> Activities</a>
+      <?php endif; ?>
+      <?php if (array_filter($can)): ?><div class="dropdown-divider"></div><?php endif; ?>
+      <form id="logout" method="post" action="../index.php">
+        <?= $csrfField ?>
+        <input type="hidden" name="action" value="logout">
+        <button type="submit" class="dropdown-item danger" role="menuitem" id="logoutBtn">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span id="logoutLabel">Logout</span>
+        </button>
+      </form>
+    </div>
+  </div>
+  <?php if (false): /* OLD user menu: never printed */ ?>
   <div class="dropdown ml-auto mr-3">
     <button type="button" class="btn dropdown-toggle" data-toggle="dropdown"><?= dt_e($userName) ?></button>
     <div class="dropdown-menu dropdown-menu-right">
@@ -324,6 +370,7 @@ body.closed #side{display:none}body.closed main{margin-left:0}
       <form id="logout" method="post" action="../index.php"><?= $csrfField ?><input type="hidden" name="action" value="logout"><button class="dropdown-item">Logout</button></form>
     </div>
   </div>
+  <?php endif; ?>
 </header>
 <nav id="side"><?= $sidebar ?></nav>
 
@@ -478,7 +525,33 @@ $(function () {
     send(data).always(function () { $('#save').prop('disabled', false); });
   });
   $('#toggle').on('click', function () { $('body').toggleClass('closed'); });
-  $('#logout').on('submit', function () { return confirm('Are you sure you want to log out?'); });
+  /* User menu (same behavior as dashboard.php) */
+  (function () {
+    var userBtn     = document.getElementById('userToggle');
+    var userMenu    = document.getElementById('userMenu');
+    var logoutBtn   = document.getElementById('logoutBtn');
+    var logoutLabel = document.getElementById('logoutLabel');
+
+    function setMenu(open) {
+      userMenu.classList.toggle('show', open);
+      userBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    userBtn.addEventListener('click', function (e) { e.stopPropagation(); setMenu(!userMenu.classList.contains('show')); });
+    document.addEventListener('click', function (e) { if (!userMenu.contains(e.target)) setMenu(false); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && userMenu.classList.contains('show')) { setMenu(false); userBtn.focus(); }
+    });
+
+    document.getElementById('logout').addEventListener('submit', function (e) {
+      if (!window.confirm('Are you sure you want to log out?')) { e.preventDefault(); return; }
+      logoutBtn.disabled = true;
+      logoutLabel.textContent = 'Logging out\u2026';
+    });
+    window.addEventListener('pageshow', function () {
+      logoutBtn.disabled = false;
+      logoutLabel.textContent = 'Logout';
+    });
+  })();
 });
 </script>
 </body>
