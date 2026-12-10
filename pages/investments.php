@@ -11,6 +11,7 @@ require_once __DIR__ . '/../db.php';
 const BF_MIMES    = ['application/pdf' => 'pdf', 'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
 const BF_DIR      = 'uploads/investments/';
 const BF_MAX_SIZE = 5242880; // 5 MB
+const BF_TERMS    = ['Monthly', 'Yearly'];
 
 final class BfFail extends RuntimeException {}
 
@@ -115,13 +116,22 @@ function bf_save(): array
     $amount = trim((string)($_POST['amount'] ?? ''));
     $date   = trim((string)($_POST['investmentdate'] ?? ''));
     $note   = trim((string)($_POST['note'] ?? ''));
-    $d = ['investeeid' => (int)($_POST['investeeid'] ?? 0), 'accountid' => (int)($_POST['accountid'] ?? 0),
+    $d = ['investeeid' => (int)($_POST['investeeid'] ?? 0), 'investmentterm' => (string)($_POST['investmentterm'] ?? ''),
+        'accountid' => (int)($_POST['accountid'] ?? 0),
         'debitaccountid' => (int)($_POST['debitaccountid'] ?? 0), 'amount' => $amount, 'investmentdate' => $date, 'note' => $note ?: null];
 
     if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $amount) || (float)$amount <= 0) { throw new BfFail('Enter an amount above 0 with up to 2 decimals.'); }
     $parsed = DateTime::createFromFormat('Y-m-d', $date);
     if (!$parsed || $parsed->format('Y-m-d') !== $date) { throw new BfFail('A valid date is required.'); }
     if (mb_strlen($note) > 255) { throw new BfFail('The note is too long.'); }
+    if (!in_array($d['investmentterm'], BF_TERMS, true)) { throw new BfFail('Select the investment term: Monthly or Yearly.'); }
+    $years  = trim((string)($_POST['durationyears'] ?? ''));
+    $months = trim((string)($_POST['durationmonths'] ?? ''));
+    if (!preg_match('/^\d{0,2}$/D', $years) || !preg_match('/^\d{0,2}$/D', $months) || (int)$months > 11) {
+        throw new BfFail('Enter years from 0 to 99 and months from 0 to 11.');
+    }
+    $d['durationmonths'] = (int)$years * 12 + (int)$months;
+    if ($d['durationmonths'] === 0) { throw new BfFail('Enter the duration in years, months or both.'); }
 
     $new = bf_upload('documentfile');
     $old = null;
@@ -349,7 +359,7 @@ body.closed #side{display:none}body.closed main{margin-left:0}
     <div class="d-flex justify-content-between mb-3"><h2>Investment List</h2>
       <button type="button" class="btn btn-primary btn-sm" id="add"><i class="fas fa-plus"></i> New Investment</button></div>
     <div class="table-responsive"><table id="tbl" class="table table-hover table-bordered w-100">
-      <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Paid From</th><th>Invested In</th><th>Amount</th><th>Note</th><th>Agreement</th><th>Action</th></tr></thead>
+      <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Investment Term</th><th>Duration</th><th>Paid From</th><th>Invested In</th><th>Amount</th><th>Note</th><th>Agreement</th><th>Action</th></tr></thead>
     </table></div>
   </div></div>
   <footer class="text-center text-muted pt-4">&copy; <?= date('Y') ?> Bushra Farming and Livestock. All rights reserved.</footer>
@@ -362,6 +372,13 @@ body.closed #side{display:none}body.closed main{margin-left:0}
       <input type="hidden" name="investmentid" id="investmentid">
       <?php bf_select('investeeid', 'Investee *', $investees); bf_select('accountid', 'Paid from (Credit) *', $from);
       bf_select('debitaccountid', 'Invested in (Debit) *', $accounts['to']); ?>
+      <div class="form-group col-md-6"><label for="investmentterm">Investment Term *</label>
+        <select class="form-control" id="investmentterm" name="investmentterm" required>
+          <option value="">Select</option>
+          <?php foreach (BF_TERMS as $t): ?><option value="<?= $t ?>"><?= $t ?></option><?php endforeach; ?>
+        </select></div>
+      <div class="form-group col-md-3"><label for="durationyears">Years</label><input type="number" min="0" max="99" step="1" class="form-control" id="durationyears" name="durationyears" placeholder="0"></div>
+      <div class="form-group col-md-3"><label for="durationmonths">Months</label><input type="number" min="0" max="11" step="1" class="form-control" id="durationmonths" name="durationmonths" placeholder="0"></div>
       <div class="form-group col-md-6"><label for="amount">Amount *</label><input type="number" step="0.01" min="0.01" class="form-control" id="amount" name="amount" required></div>
       <div class="form-group col-md-6"><label for="investmentdate">Date *</label><input type="date" class="form-control" id="investmentdate" name="investmentdate" required></div>
       <div class="form-group col-md-6"><label for="note">Note</label><input class="form-control" id="note" name="note" maxlength="255"></div>
@@ -389,7 +406,15 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 $(function () {
   var CSRF = <?= json_encode($csrf, JSON_HEX_TAG) ?>, TODAY = '<?= date('Y-m-d') ?>';
   function esc(s) { return $('<div>').text(s == null ? '' : s).html(); }
-  var cols = { columns: [0, 1, 2, 3, 4, 5, 6] };
+  var cols = { columns: [0, 1, 2, 3, 4, 5, 6, 7, 8] };
+  function duration(m, t) {
+    m = Number(m);
+    if (t === 'sort' || t === 'type') return m;
+    var y = Math.floor(m / 12), r = m % 12, out = [];
+    if (y) out.push(y + (y === 1 ? ' Year' : ' Years'));
+    if (r) out.push(r + (r === 1 ? ' Month' : ' Months'));
+    return out.join(' ');
+  }
   var table = $('#tbl').DataTable({
     ajax: { url: 'investments.php', type: 'POST', data: { action: 'list', csrf_token: CSRF },
       error: function (x) { if (x.status === 401) location.href = 'login.php'; else toastr.error('Could not load investments.'); } },
@@ -401,8 +426,8 @@ $(function () {
         exportOptions: $.extend({ format: { body: clean } }, cols) };
     }),
     language: { emptyTable: 'No investments yet' },
-    columns: ['investmentid', 'investmentdate', 'investee', 'paidfrom', 'investedin', 'amount', 'note'].map(function (k) {
-      return { data: k, render: esc };
+    columns: ['investmentid', 'investmentdate', 'investee', 'investmentterm', 'durationmonths', 'paidfrom', 'investedin', 'amount', 'note'].map(function (k) {
+      return { data: k, render: k === 'durationmonths' ? duration : esc };
     }).concat([
       { data: 'documentfile', orderable: false, render: function (d, t, r) { return d ? '<a target="_blank" href="investments.php?doc=' + Number(r.investmentid) + '">View</a>' : ''; } },
       { data: null, orderable: false, render: function () {
@@ -415,6 +440,8 @@ $(function () {
     $('#investmentid').val(row ? row.investmentid : 0);
     $('#form .form-control').each(function () { this.value = row && row[this.name] != null ? row[this.name] : ''; });
     if (!row) $('#investmentdate').val(TODAY);
+    $('#durationyears').val(row ? Math.floor(row.durationmonths / 12) : '');
+    $('#durationmonths').val(row ? row.durationmonths % 12 : '');
     $('#rm').toggleClass('d-none', !(row && row.documentfile));
     $('#title').text(row ? 'Edit Investment' : 'Add Investment');
     $('#modal').modal('show');

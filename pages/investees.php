@@ -7,7 +7,7 @@ require_once __DIR__ . '/../db.php';
 
 const BF_TYPES    = ['Individual', 'Corporate'];
 const BF_FIELDS   = ['name' => 150, 'contact' => 50, 'address' => 255, 'licensenumber' => 100,
-    'representativename' => 150, 'representativecontact' => 50, 'guarantorname' => 150,
+    'representativename' => 150, 'representativetitle' => 100, 'representativecontact' => 50, 'guarantorname' => 150,
     'guarantorcontact' => 50, 'guarantorrelationship' => 100, 'note' => 255];
 const BF_FILES    = ['representativeidentityfile', 'guarantoridentityfile'];
 const BF_MIMES    = ['application/pdf' => 'pdf', 'image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
@@ -96,7 +96,10 @@ function bf_save(): array
                 $d[$field] = $new[$field] ?? $keep;
             }
             if ($type !== 'Corporate') {
-                $d['licensenumber'] = $d['representativename'] = $d['representativecontact'] = $d['representativeidentityfile'] = null;
+                $d['licensenumber'] = $d['representativename'] = $d['representativetitle'] = $d['representativecontact'] = $d['representativeidentityfile'] = null;
+            }
+            if ($type === 'Corporate' && $d['representativename'] !== null && $d['representativetitle'] === null) {
+                throw new BfFail('Representative title is required.');
             }
             if ($d['guarantorname'] === null) {
                 $d['guarantorcontact'] = $d['guarantorrelationship'] = $d['guarantoridentityfile'] = null;
@@ -320,11 +323,12 @@ body.closed #side{display:none}body.closed main{margin-left:0}
       <?php
       bf_input('name', 'Name *'); bf_input('contact', 'Contact'); bf_input('address', 'Address');
       bf_input('licensenumber', 'License number', 'corp');
-      bf_input('representativename', 'Representative name', 'corp'); bf_input('representativecontact', 'Representative contact', 'corp');
+      bf_input('representativename', 'Representative name', 'corp'); bf_input('representativetitle', 'Representative title', 'corp');
+      bf_input('representativecontact', 'Representative contact', 'corp');
       bf_file('representativeidentityfile', 'Representative ID (PDF or image)', 'corp');
       echo '<div class="col-12"><hr></div>';
       bf_input('guarantorname', 'Guarantor name'); bf_input('guarantorcontact', 'Guarantor contact');
-      bf_input('guarantorrelationship', 'Guarantor relationship'); bf_file('guarantoridentityfile', '<span class="sr-only">Guarantor ID</span>&nbsp;', '');
+      bf_input('guarantorrelationship', 'Guarantor relationship'); bf_file('guarantoridentityfile', 'Guarantor ID (PDF or image)', '');
       bf_input('note', 'Note');
       ?>
     </div></div>
@@ -369,7 +373,7 @@ $(function () {
     columns: [
       { data: 'investeeid' }, { data: 'name', render: text }, { data: 'contact', render: text }, { data: 'address', render: text },
       { data: 'licensenumber', render: text, visible: false },
-      { data: null, visible: false, render: function (d, t, r) { return person(r, 'representative'); } },
+      { data: null, visible: false, render: function (d, t, r) { return person(r, 'representative', r.representativetitle); } },
       { data: null, render: function (d, t, r) { return person(r, 'guarantor', r.guarantorrelationship); } },
       { data: 'note', render: text },
       { data: null, orderable: false, render: function () {
