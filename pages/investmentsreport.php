@@ -55,11 +55,17 @@ foreach (['from' => 'i.investmentdate >= :from', 'to' => 'i.investmentdate <= :t
     }
 }
 
-/* Drawn = drawings of the investment, up to the "To" date when one is chosen. */
+/* Drawn, gains and losses = records of the investment, up to the "To" date when one is chosen. */
 $drawnWhere = '';
+$gainWhere  = '';
+$lossWhere  = '';
 if ($f['to']) {
     $drawnWhere         = ' AND w.drawingdate <= :drawto';
+    $gainWhere          = ' AND r.resultdate <= :gainto';
+    $lossWhere          = ' AND r.resultdate <= :lossto';
     $params['drawto']   = $f['to'];
+    $params['gainto']   = $f['to'];
+    $params['lossto']   = $f['to'];
 }
 
 $rows      = [];
@@ -69,6 +75,8 @@ $failed    = false;
 try {
     $rows = bf_q("SELECT i.investmentid, i.investmentdate, i.investmentterm, i.durationmonths, i.amount, i.note, p.name AS investee, p.investeetype,
             CONCAT(a.code, ' ', a.accountname) AS paidfrom, CONCAT(b.code, ' ', b.accountname) AS investedin,
+            COALESCE((SELECT SUM(r.amount) FROM investmentresults r WHERE r.investmentid = i.investmentid AND r.resulttype = 'Gain'$gainWhere), 0) AS gain,
+            COALESCE((SELECT SUM(r.amount) FROM investmentresults r WHERE r.investmentid = i.investmentid AND r.resulttype = 'Loss'$lossWhere), 0) AS loss,
             COALESCE((SELECT SUM(w.amount) FROM investmentdrawings w WHERE w.investmentid = i.investmentid$drawnWhere), 0) AS drawn
         FROM investments i JOIN investees p ON p.investeeid = i.investeeid
         JOIN accounts a ON a.accountid = i.accountid JOIN accounts b ON b.accountid = i.debitaccountid"
@@ -82,16 +90,22 @@ try {
 }
 
 $cents      = 0;
+$gainCents  = 0;
+$lossCents  = 0;
 $drawnCents = 0;
 $people     = [];
 foreach ($rows as $r) {
     $cents      += bf_cents($r['amount']);
+    $gainCents  += bf_cents($r['gain']);
+    $lossCents  += bf_cents($r['loss']);
     $drawnCents += bf_cents($r['drawn']);
     $people[$r['investee']] = true;
 }
 $total   = bf_money($cents);
+$gain    = bf_money($gainCents);
+$loss    = bf_money($lossCents);
 $drawn   = bf_money($drawnCents);
-$balance = bf_money($cents - $drawnCents);
+$balance = bf_money($cents + $gainCents - $lossCents - $drawnCents);
 $period  = ($f['from'] || $f['to']) ? 'From ' . ($f['from'] ?: 'the start') . ' to ' . ($f['to'] ?: 'today') : 'All dates';
 
 $csrf      = dt_csrf_token();
@@ -214,6 +228,7 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 .btn-success{background:var(--a);border-color:var(--a)}
 .dt-buttons .btn{background:#545b64;border-color:#545b64;color:#fff;border-radius:0}.dt-buttons .btn:hover{background:#3f454c}
 .modal-header{background:var(--p);color:#fff}.modal-header .close{color:#fff}
+.t-gain{color:var(--a);font-weight:600}.t-loss{color:#c82333;font-weight:600}
 </style>
 </head>
 <body>
@@ -248,23 +263,25 @@ body.closed #side{display:none}body.closed main{margin-left:0}
   </div></div>
 
   <div class="row">
-    <?php foreach (['Total invested' => '$' . $total, 'Total drawn' => '$' . $drawn, 'Balance' => '$' . $balance, 'Investments' => count($rows), 'Investees' => count($people)] as $label => $value): ?>
+    <?php foreach (['Total invested' => '$' . $total, 'Total gain' => '$' . $gain, 'Total loss' => '$' . $loss, 'Total drawn' => '$' . $drawn, 'Balance' => '$' . $balance, 'Investments' => count($rows), 'Investees' => count($people)] as $label => $value): ?>
       <div class="col-md mb-3"><div class="card shadow-sm"><div class="card-body py-3"><div class="text-muted"><?= $label ?></div><div class="h4 mb-0"><?= dt_e($value) ?></div></div></div></div>
     <?php endforeach; ?>
   </div>
 
   <div class="card shadow-sm"><div class="card-body">
     <div class="table-responsive"><table id="tbl" class="table table-hover table-bordered w-100">
-      <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Investee Type</th><th>Investment Term</th><th>Duration</th><th>Paid From</th><th>Invested In</th><th>Note</th><th class="text-right">Amount</th><th class="text-right">Drawn</th><th class="text-right">Balance</th></tr></thead>
+      <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Investee Type</th><th>Investment Term</th><th>Duration</th><th>Paid From</th><th>Invested In</th><th>Note</th><th class="text-right">Amount</th><th class="text-right">Gain</th><th class="text-right">Loss</th><th class="text-right">Drawn</th><th class="text-right">Balance</th></tr></thead>
       <tbody>
         <?php foreach ($rows as $r): ?>
           <tr><?php foreach (['investmentid', 'investmentdate', 'investee', 'investeetype', 'investmentterm', 'durationmonths', 'paidfrom', 'investedin', 'note'] as $k): ?><td<?= $k === 'durationmonths' ? ' data-order="' . (int)$r[$k] . '"' : '' ?>><?= dt_e($k === 'durationmonths' ? bf_duration((int)$r[$k]) : ($r[$k] ?? '')) ?></td><?php endforeach; ?>
             <td class="text-right"><?= number_format((float)$r['amount'], 2) ?></td>
+            <td class="text-right t-gain"><?= number_format((float)$r['gain'], 2) ?></td>
+            <td class="text-right t-loss"><?= number_format((float)$r['loss'], 2) ?></td>
             <td class="text-right"><?= number_format((float)$r['drawn'], 2) ?></td>
-            <td class="text-right"><?= bf_money(bf_cents($r['amount']) - bf_cents($r['drawn'])) ?></td></tr>
+            <td class="text-right"><?= bf_money(bf_cents($r['amount']) + bf_cents($r['gain']) - bf_cents($r['loss']) - bf_cents($r['drawn'])) ?></td></tr>
         <?php endforeach; ?>
       </tbody>
-      <tfoot><tr><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th>Total</th><th class="text-right"><?= $total ?></th><th class="text-right"><?= $drawn ?></th><th class="text-right"><?= $balance ?></th></tr></tfoot>
+      <tfoot><tr><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th>Total</th><th class="text-right"><?= $total ?></th><th class="text-right"><?= $gain ?></th><th class="text-right"><?= $loss ?></th><th class="text-right"><?= $drawn ?></th><th class="text-right"><?= $balance ?></th></tr></tfoot>
     </table></div>
   </div></div>
   <footer class="text-center text-muted pt-4">&copy; <?= date('Y') ?> Bushra Farming and Livestock. All rights reserved.</footer>
