@@ -326,8 +326,8 @@ body.closed #side{display:none}body.closed main{margin-left:0}
       <?php
       bf_input('name', 'Name *'); bf_input('contact', 'Contact'); bf_input('address', 'Address');
       bf_file('identityfile', 'Identity document (PDF or image)', 'ind');
-      bf_file('licensefile', 'License file (PDF or image)', 'corp');
       bf_file('constitutionfile', 'Constitution file (PDF or image)', 'corp');
+      bf_file('licensefile', 'License file (PDF or image)', 'corp');
       bf_input('representativename', 'Representative name', 'corp'); bf_input('representativetitle', 'Representative title', 'corp');
       bf_input('representativecontact', 'Representative contact', 'corp');
       bf_file('representativeidentityfile', 'Representative ID (PDF or image)', 'corp');
@@ -357,6 +357,16 @@ body.closed #side{display:none}body.closed main{margin-left:0}
 $(function () {
   var CSRF = <?= json_encode($csrf, JSON_HEX_TAG) ?>, type = 'Individual';
   var FILES = <?= json_encode(BF_FILES) ?>;
+  var TYPES = <?= json_encode(BF_TYPES) ?>;
+  var TAB_KEY = 'inv_tab';
+
+  // Restore the tab that was open before the refresh (Individual or Corporate).
+  try {
+    var saved = sessionStorage.getItem(TAB_KEY);
+    if (saved && TYPES.indexOf(saved) !== -1) { type = saved; }
+  } catch (e) {}
+  $('.nav-pills .nav-link').removeClass('active').filter(function () { return $(this).data('type') === type; }).addClass('active');
+
   function esc(s) { return $('<div>').text(s == null ? '' : s).html().replace(/"/g, '&quot;'); }
   function text(d) { return esc(d); }
   function link(row, field, label) {
@@ -388,7 +398,7 @@ $(function () {
     columns: [
       { data: 'investeeid' }, { data: 'name', render: text }, { data: 'contact', render: text }, { data: 'address', render: text },
       { data: null, orderable: false, render: function (d, t, r) { return docs(r); } },
-      { data: null, visible: false, render: function (d, t, r) { return person(r, 'representative', r.representativetitle); } },
+      { data: null, visible: type === 'Corporate', render: function (d, t, r) { return person(r, 'representative', r.representativetitle); } },
       { data: null, render: function (d, t, r) { return person(r, 'guarantor', r.guarantorrelationship); } },
       { data: 'note', render: text },
       { data: null, orderable: false, render: function () {
@@ -398,6 +408,7 @@ $(function () {
 
   $('[data-toggle="pill"]').on('shown.bs.tab', function () {
     type = $(this).data('type');
+    try { sessionStorage.setItem(TAB_KEY, type); } catch (e) {}
     table.columns([5]).visible(type === 'Corporate');
     table.clear().draw();
     table.ajax.reload();

@@ -19,6 +19,16 @@ function bf_duration(int $m): string
     return trim(($y ? $y . ($y === 1 ? ' Year ' : ' Years ') : '') . ($r ? $r . ($r === 1 ? ' Month' : ' Months') : ''));
 }
 
+function bf_cents(string|int|float|null $v): int
+{
+    return (int)round((float)$v * 100);
+}
+
+function bf_money(int $cents): string
+{
+    return number_format($cents / 100, 2);
+}
+
 dt_security_headers();
 dt_require_login();
 dt_require_permission(8, 24);
@@ -45,13 +55,21 @@ foreach (['from' => 'i.investmentdate >= :from', 'to' => 'i.investmentdate <= :t
     }
 }
 
+/* Drawn = drawings of the investment, up to the "To" date when one is chosen. */
+$drawnWhere = '';
+if ($f['to']) {
+    $drawnWhere         = ' AND w.drawingdate <= :drawto';
+    $params['drawto']   = $f['to'];
+}
+
 $rows      = [];
 $investees = [];
 $accounts  = [];
 $failed    = false;
 try {
     $rows = bf_q("SELECT i.investmentid, i.investmentdate, i.investmentterm, i.durationmonths, i.amount, i.note, p.name AS investee, p.investeetype,
-            CONCAT(a.code, ' ', a.accountname) AS paidfrom, CONCAT(b.code, ' ', b.accountname) AS investedin
+            CONCAT(a.code, ' ', a.accountname) AS paidfrom, CONCAT(b.code, ' ', b.accountname) AS investedin,
+            COALESCE((SELECT SUM(w.amount) FROM investmentdrawings w WHERE w.investmentid = i.investmentid$drawnWhere), 0) AS drawn
         FROM investments i JOIN investees p ON p.investeeid = i.investeeid
         JOIN accounts a ON a.accountid = i.accountid JOIN accounts b ON b.accountid = i.debitaccountid"
         . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY i.investmentdate, i.investmentid', $params)->fetchAll(PDO::FETCH_ASSOC);
@@ -63,14 +81,18 @@ try {
     $failed = true;
 }
 
-$cents  = 0;
-$people = [];
+$cents      = 0;
+$drawnCents = 0;
+$people     = [];
 foreach ($rows as $r) {
-    $cents += (int)round((float)$r['amount'] * 100);
+    $cents      += bf_cents($r['amount']);
+    $drawnCents += bf_cents($r['drawn']);
     $people[$r['investee']] = true;
 }
-$total  = number_format($cents / 100, 2);
-$period = ($f['from'] || $f['to']) ? 'From ' . ($f['from'] ?: 'the start') . ' to ' . ($f['to'] ?: 'today') : 'All dates';
+$total   = bf_money($cents);
+$drawn   = bf_money($drawnCents);
+$balance = bf_money($cents - $drawnCents);
+$period  = ($f['from'] || $f['to']) ? 'From ' . ($f['from'] ?: 'the start') . ' to ' . ($f['to'] ?: 'today') : 'All dates';
 
 $csrf      = dt_csrf_token();
 $csrfField = dt_csrf_field();
@@ -201,21 +223,23 @@ body.closed #side{display:none}body.closed main{margin-left:0}
   </div></div>
 
   <div class="row">
-    <?php foreach (['Total invested' => '$' . $total, 'Investments' => count($rows), 'Investees' => count($people)] as $label => $value): ?>
-      <div class="col-md-4 mb-3"><div class="card shadow-sm"><div class="card-body py-3"><div class="text-muted"><?= $label ?></div><div class="h4 mb-0"><?= dt_e($value) ?></div></div></div></div>
+    <?php foreach (['Total invested' => '$' . $total, 'Total drawn' => '$' . $drawn, 'Balance' => '$' . $balance, 'Investments' => count($rows), 'Investees' => count($people)] as $label => $value): ?>
+      <div class="col-md mb-3"><div class="card shadow-sm"><div class="card-body py-3"><div class="text-muted"><?= $label ?></div><div class="h4 mb-0"><?= dt_e($value) ?></div></div></div></div>
     <?php endforeach; ?>
   </div>
 
   <div class="card shadow-sm"><div class="card-body">
     <div class="table-responsive"><table id="tbl" class="table table-hover table-bordered w-100">
-            <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Investee Type</th><th>Investment Term</th><th>Duration</th><th>Paid From</th><th>Invested In</th><th>Note</th><th class="text-right">Amount</th></tr></thead>
+      <thead><tr><th>#</th><th>Date</th><th>Investee</th><th>Investee Type</th><th>Investment Term</th><th>Duration</th><th>Paid From</th><th>Invested In</th><th>Note</th><th class="text-right">Amount</th><th class="text-right">Drawn</th><th class="text-right">Balance</th></tr></thead>
       <tbody>
         <?php foreach ($rows as $r): ?>
-                    <tr><?php foreach (['investmentid', 'investmentdate', 'investee', 'investeetype', 'investmentterm', 'durationmonths', 'paidfrom', 'investedin', 'note'] as $k): ?><td<?= $k === 'durationmonths' ? ' data-order="' . (int)$r[$k] . '"' : '' ?>><?= dt_e($k === 'durationmonths' ? bf_duration((int)$r[$k]) : ($r[$k] ?? '')) ?></td><?php endforeach; ?>
-            <td class="text-right"><?= number_format((float)$r['amount'], 2) ?></td></tr>
+          <tr><?php foreach (['investmentid', 'investmentdate', 'investee', 'investeetype', 'investmentterm', 'durationmonths', 'paidfrom', 'investedin', 'note'] as $k): ?><td<?= $k === 'durationmonths' ? ' data-order="' . (int)$r[$k] . '"' : '' ?>><?= dt_e($k === 'durationmonths' ? bf_duration((int)$r[$k]) : ($r[$k] ?? '')) ?></td><?php endforeach; ?>
+            <td class="text-right"><?= number_format((float)$r['amount'], 2) ?></td>
+            <td class="text-right"><?= number_format((float)$r['drawn'], 2) ?></td>
+            <td class="text-right"><?= bf_money(bf_cents($r['amount']) - bf_cents($r['drawn'])) ?></td></tr>
         <?php endforeach; ?>
       </tbody>
-            <tfoot><tr><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th>Total</th><th class="text-right"><?= $total ?></th></tr></tfoot>
+      <tfoot><tr><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th></th><th>Total</th><th class="text-right"><?= $total ?></th><th class="text-right"><?= $drawn ?></th><th class="text-right"><?= $balance ?></th></tr></tfoot>
     </table></div>
   </div></div>
   <footer class="text-center text-muted pt-4">&copy; <?= date('Y') ?> Bushra Farming and Livestock. All rights reserved.</footer>
