@@ -136,6 +136,11 @@ function dt_icon(string $name): string
 $farmTabs = [
     'rm' => [
         'label' => 'Raw Materials', 'icon' => 'fa-seedling', 'title' => 'Raw Materials List', 'add' => 'Add Raw Material', 'noun' => 'Raw Material',
+        'buttons' => [
+            ['rmPurchase',    'btn-success',   'fa-shopping-cart', 'Purchase Raw Materials'],
+            ['rmPurchases',   'btn-success',   'fa-list',          'Purchases'],
+            ['rmAdjustments', 'btn-secondary', 'fa-sliders-h',     'Adjustments'],
+        ],
         'fields' => [
             ['name',     'Name',          'text',   [], true],
             ['category', 'Category',      'select', ['Feed', 'Seed', 'Fertilizer', 'Medicine', 'Packaging', 'Fuel'], true],
@@ -160,6 +165,15 @@ $farmTabs = [
     ],
     'fg' => [
         'label' => 'Finished Goods', 'icon' => 'fa-box-open', 'title' => 'Finished Goods List', 'add' => 'Add Finished Good', 'noun' => 'Finished Good',
+        'buttons' => [
+            ['fgPurchase',    'btn-success',   'fa-shopping-cart',       'Purchase Finished Goods'],
+            ['fgPurchases',   'btn-success',   'fa-list',                'Purchases'],
+            ['fgSale',        'btn-info',      'fa-cash-register',       'Add New Sale'],
+            ['fgSales',       'btn-info',      'fa-file-invoice-dollar', 'Sales'],
+            ['fgQuotation',   'btn-secondary', 'fa-file-alt',            'Make Quotation'],
+            ['fgQuotations',  'btn-secondary', 'fa-list-alt',            'Quotations'],
+            ['fgAdjustments', 'btn-secondary', 'fa-sliders-h',           'Adjustments'],
+        ],
         'fields' => [
             ['name',     'Name',           'text',   [], true],
             ['unit',     'Unit',           'select', ['kg', 'bag', 'litre', 'ton', 'piece', 'tray'], true],
@@ -634,6 +648,9 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                       <div class="card-head">
                         <h2 class="header-title"><?= dt_e($t['title']) ?></h2>
                         <div class="card-actions">
+<?php foreach ($t['buttons'] ?? [] as [$btnId, $btnClass, $btnIcon, $btnText]): ?>
+                            <button type="button" class="btn <?= $btnClass ?> btn-sm" id="<?= $btnId ?>"><i class="fas <?= $btnIcon ?> mr-1" aria-hidden="true"></i> <?= dt_e($btnText) ?></button>
+                          <?php endforeach; ?>
                           <button type="button" class="btn btn-primary btn-sm btn-add" data-p="<?= $p ?>"><i class="fas fa-plus mr-1" aria-hidden="true"></i> <?= dt_e($t['add']) ?></button>
                         </div>
                       </div>
