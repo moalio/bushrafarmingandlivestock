@@ -14,6 +14,7 @@ declare(strict_types=1);
  *                               add, edit, delete + Purchase Raw Materials
  *                               (tables `rawmaterialpurchases`, `rawmaterialpurchaseitems`, journal entry)
  *                               + Purchases (list, view / print / export, edit, delete), same as livestock.php Purchases
+ *                               + Adjustments (table `rawmaterialadjustments`, journal entry): list, add, edit, delete
  *   Work in Process (prefix wp)   tab only, its Add button does not open yet
  *   Finished Goods (prefix fg)    tab only, its Add button does not open yet
  *
@@ -21,6 +22,12 @@ declare(strict_types=1);
  *   Debit  each line's inventory account (grouped), Credit the paid-from account (paid part),
  *   Credit the payable account (unpaid part). All lines skipbalance = 0.
  *   Edit replaces the journal entry, Delete removes it.
+ *
+ * Raw material adjustment journal (sourcetype 'rawmaterialadjust'):
+ *   Increase: Debit the inventory account, Credit the gain account (Revenue).
+ *   Decrease: Debit the loss account (Expense), Credit the inventory account.
+ *   A Decrease uses the current average cost and can never be above the available quantity.
+ *   Edit replaces the journal entry, Delete removes it. No entry is written when the total is 0.
  *
  * LOGIN REQUIRED: signed-in user with the Farms permission (menu 13, submenu 1).
  * ---------------------------------------------------------------
@@ -227,6 +234,14 @@ function dt_qty(string|float|int $v): string
     return $t === '' ? '0' : $t;
 }
 
+/** Same as dt_qty but without the thousands separator, safe to put in a number input: 1200, 12.5, 0.25. */
+function farm_qty_plain(string|float|int $v): string
+{
+    $t = rtrim(rtrim(number_format((float)$v, 4, '.', ''), '0'), '.');
+
+    return $t === '' ? '0' : $t;
+}
+
 /** Display text of a cell by field type. */
 function dt_cell(array $f, string $v): string
 {
@@ -424,12 +439,13 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .farm-table th.px-act { width: 80px !important; }
 
 /* Purchases list modal (same look as livestock.php) */
-#purchasesTable, #pvLinesTable { width: 100% !important; font-size: 14px; }
-#purchasesTable thead th, #pvLinesTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: normal; font-weight: 600; }
-#purchasesTable td, #pvLinesTable td { vertical-align: middle; padding: .5rem .4rem; }
-#purchasesTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
-#purchasesTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
+#purchasesTable, #pvLinesTable, #adjustmentsTable { width: 100% !important; font-size: 14px; }
+#purchasesTable thead th, #pvLinesTable thead th, #adjustmentsTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: normal; font-weight: 600; }
+#purchasesTable td, #pvLinesTable td, #adjustmentsTable td { vertical-align: middle; padding: .5rem .4rem; }
+#purchasesTable td:last-child, #adjustmentsTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#purchasesTable td:last-child .act-btn, #adjustmentsTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
 #purchasesTable th.px220 { width: 100px !important; }
+#adjustmentsTable th.px-adj-act { width: 80px !important; }
 
 /* Purchase view modal (also printed on A4) */
 .lines-title { font-size: 15px; font-weight: 600; color: var(--brand-primary); }
@@ -510,6 +526,15 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .rmp-panel-title { font-size: 14px; font-weight: 600; color: var(--brand-primary); margin-bottom: 8px; }
 .rmp-balbox { background: var(--surface); border: 1px solid var(--line); padding: 6px 10px; margin-top: 6px; font-size: 13px; }
 .rmp-balbox .rmp-balline { display: block; }
+
+/* Adjustments modal */
+.badge.adj-inc { background: var(--brand-accent-dark); }
+.badge.adj-dec { background: var(--danger); }
+#adj-total, #adj-cost[readonly] { background: var(--surface); font-weight: 600; }
+#adj-quantity, #adj-cost, #adj-total { text-align: right; }
+#modal-adj .rmp-unit { min-width: 64px; justify-content: center; font-size: 13px; font-weight: 600; background: var(--surface); color: var(--brand-primary); border-radius: 0; }
+#adjInfo { margin: 0 0 1rem; }
+
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
 
 /* Print: only the open purchase (A4), without the shell, sidebar, buttons or other modals */
@@ -542,7 +567,7 @@ dt_security_headers();
 dt_require_login();
 dt_require_permission(13, 1);
 
-/* ===== Backend: raw materials, raw material purchases, quick add supplier, supplier balance ===== */
+/* ===== Backend: raw materials, raw material purchases, adjustments, quick add supplier, supplier balance ===== */
 if (!function_exists('dt_pdo')) {
     function dt_pdo(): PDO
     {
@@ -685,16 +710,17 @@ function farm_balance(PDO $pdo, int $id): int
 }
 
 /**
- * Accounts the purchase form can use (ON, no sub-accounts):
- * inventory = Assets with "inventory" in the name, paidfrom = other Assets (cash and bank), payable = Liability accounts.
- * An account whose dropdownroles lists inventory / paidfrom / payable is also accepted.
+ * Accounts the forms can use (ON, no sub-accounts):
+ * inventory = Assets with "inventory" in the name, paidfrom = other Assets (cash and bank), payable = Liability accounts,
+ * loss = Expense accounts (raw material Decrease adjustment), gain = Revenue accounts except receivables (Increase adjustment).
+ * An account whose dropdownroles lists inventory / paidfrom / payable / loss / gain is also accepted.
  */
 function farm_accounts(PDO $pdo): array
 {
     $rows = $pdo->query("SELECT a.accountid, a.accountname, a.accounttype, a.accountrole, a.dropdownroles FROM accounts a
-        WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability')
+        WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Expense', 'Revenue')
           AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
-    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => []];
+    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => [], 'loss' => [], 'gain' => []];
     foreach ($rows as $r) {
         $id    = (int)$r['accountid'];
         $name  = (string)$r['accountname'];
@@ -705,8 +731,18 @@ function farm_accounts(PDO $pdo): array
             } elseif (in_array('paidfrom', $roles, true) || (!$r['accountrole'] && !preg_match('/receivable|invest/i', $name))) {
                 $out['paidfrom'][$id] = $name;
             }
-        } elseif (in_array('payable', $roles, true) || !preg_match('/deposit/i', $name)) {
-            $out['payable'][$id] = $name;
+        } elseif ($r['accounttype'] === 'Liability') {
+            if (in_array('payable', $roles, true) || !preg_match('/deposit/i', $name)) {
+                $out['payable'][$id] = $name;
+            }
+        } elseif ($r['accounttype'] === 'Expense') {
+            if (in_array('loss', $roles, true) || !$r['accountrole']) {
+                $out['loss'][$id] = $name;
+            }
+        } else {
+            if (in_array('gain', $roles, true) || (!$r['accountrole'] && !preg_match('/receivable/i', $name))) {
+                $out['gain'][$id] = $name;
+            }
         }
     }
 
@@ -862,6 +898,12 @@ function farm_material_delete(PDO $pdo): array
             if ($used > 0) {
                 throw new FarmFail('Cannot delete "' . $name . '": it is used in ' . $used . ' purchase line(s).');
             }
+            $st = $pdo->prepare('SELECT COUNT(*) FROM rawmaterialadjustments WHERE rawmaterialid = :i');
+            $st->execute(['i' => $id]);
+            $adjusted = (int)$st->fetchColumn();
+            if ($adjusted > 0) {
+                throw new FarmFail('Cannot delete "' . $name . '": it has ' . $adjusted . ' stock adjustment(s).');
+            }
             $pdo->prepare('DELETE FROM rawmaterials WHERE rawmaterialid = :i')->execute(['i' => $id]);
             farm_log($pdo, 'Delete', 'Raw material deleted: ' . $name);
         });
@@ -873,6 +915,58 @@ function farm_material_delete(PDO $pdo): array
     }
 
     return ['success' => true, 'message' => 'Raw material deleted successfully.'];
+}
+
+/**
+ * Stock of one raw material from the view rawmaterialstock: unit, available quantity, stock value, average cost.
+ * $excludeAdj = adjustment of this raw material that is ignored (the one being edited or deleted), 0 for none.
+ * $lock = lock the raw material row first (inside a transaction).
+ */
+function farm_stock(PDO $pdo, int $materialId, int $excludeAdj = 0, bool $lock = false): array
+{
+    if ($lock) {
+        $st = $pdo->prepare('SELECT rawmaterialid FROM rawmaterials WHERE rawmaterialid = :i FOR UPDATE');
+        $st->execute(['i' => $materialId]);
+        if ($st->fetchColumn() === false) {
+            throw new FarmFail('The selected raw material does not exist.', 'adj-material');
+        }
+    }
+    $st = $pdo->prepare('SELECT unit, availablequantity, purchasecost FROM rawmaterialstock WHERE rawmaterialid = :i');
+    $st->execute(['i' => $materialId]);
+    $row = $st->fetch(PDO::FETCH_ASSOC);
+    if ($row === false) {
+        throw new FarmFail('The selected raw material does not exist.', 'adj-material');
+    }
+    $qty  = (float)$row['availablequantity'];
+    $cost = (float)$row['purchasecost'];
+
+    if ($excludeAdj > 0) {
+        $st = $pdo->prepare('SELECT adjustmenttype, quantity, totalcost FROM rawmaterialadjustments WHERE rawmaterialadjustmentid = :a AND rawmaterialid = :m');
+        $st->execute(['a' => $excludeAdj, 'm' => $materialId]);
+        $old = $st->fetch(PDO::FETCH_ASSOC);
+        if ($old !== false) {
+            $sign  = $old['adjustmenttype'] === 'Increase' ? 1 : -1;
+            $qty  -= $sign * (float)$old['quantity'];
+            $cost -= $sign * (float)$old['totalcost'];
+        }
+    }
+    $qty  = round($qty, 4);
+    $cost = round($cost, 2);
+
+    return ['unit' => (string)$row['unit'], 'qty' => $qty, 'cost' => $cost, 'avg' => $qty > 0 ? round($cost / $qty, 2) : 0.0];
+}
+
+/** After a change inside a transaction: none of these raw materials may be left with negative stock (the change is rolled back if so). */
+function farm_check_stock(PDO $pdo, array $materialIds): void
+{
+    foreach (array_unique(array_filter(array_map('intval', $materialIds))) as $m) {
+        $st = $pdo->prepare('SELECT rawmaterialname, unit, availablequantity FROM rawmaterialstock WHERE rawmaterialid = :i');
+        $st->execute(['i' => $m]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if ($row !== false && (float)$row['availablequantity'] < -0.00005) {
+            throw new FarmFail('This change would leave "' . $row['rawmaterialname'] . '" with negative stock (' . dt_qty($row['availablequantity']) . ' ' . $row['unit'] . '). Other records already use this stock.', '');
+        }
+    }
 }
 
 /** Read and validate the posted raw material purchase (new or edit). Totals are computed here, never trusted from the browser. */
@@ -975,12 +1069,12 @@ function farm_purchase_input(PDO $pdo): array
     ];
 }
 
-/** Remove the journal entry (and its lines) of one raw material purchase. */
-function farm_journal_delete(PDO $pdo, int $purchaseId): void
+/** Remove the journal entry (and its lines) of one source record ($type = sourcetype: purchase or adjustment). */
+function farm_journal_delete(PDO $pdo, int $sourceId, string $type = 'rawmaterialpurchase'): void
 {
-    $pdo->prepare("DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
-        WHERE e.sourcetype = 'rawmaterialpurchase' AND e.sourceid = :s")->execute(['s' => $purchaseId]);
-    $pdo->prepare("DELETE FROM journalentries WHERE sourcetype = 'rawmaterialpurchase' AND sourceid = :s")->execute(['s' => $purchaseId]);
+    $pdo->prepare('DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+        WHERE e.sourcetype = :t AND e.sourceid = :s')->execute(['t' => $type, 's' => $sourceId]);
+    $pdo->prepare('DELETE FROM journalentries WHERE sourcetype = :t AND sourceid = :s')->execute(['t' => $type, 's' => $sourceId]);
 }
 
 /**
@@ -1002,12 +1096,16 @@ function farm_purchase_write(PDO $pdo, array $d, int $editId): int
             'p' => farm_money($d['paidCents']), 'f' => $d['paidFromId'], 'y' => $d['payableId'], 'n' => $d['note'] === '' ? null : $d['note'],
         ];
 
+        $oldMaterials = [];
         if ($editId > 0) {
             $st = $pdo->prepare('SELECT rawmaterialpurchaseid FROM rawmaterialpurchases WHERE rawmaterialpurchaseid = :i FOR UPDATE');
             $st->execute(['i' => $editId]);
             if ($st->fetchColumn() === false) {
                 throw new FarmFail('Purchase not found. Refresh the page.', '');
             }
+            $st = $pdo->prepare('SELECT DISTINCT rawmaterialid FROM rawmaterialpurchaseitems WHERE rawmaterialpurchaseid = :i');
+            $st->execute(['i' => $editId]);
+            $oldMaterials = $st->fetchAll(PDO::FETCH_COLUMN);
             $pdo->prepare('UPDATE rawmaterialpurchases SET supplierid = :s, purchasedate = :d, reference = :r, totalamount = :t, paidamount = :p,
                 paidfromaccountid = :f, payableaccountid = :y, note = :n WHERE rawmaterialpurchaseid = :i')->execute($header + ['i' => $editId]);
             $pdo->prepare('DELETE FROM rawmaterialpurchaseitems WHERE rawmaterialpurchaseid = :i')->execute(['i' => $editId]);
@@ -1048,6 +1146,9 @@ function farm_purchase_write(PDO $pdo, array $d, int $editId): int
                 throw new FarmFail('Not enough money in the paid-from account.', 'rmp-paidfrom');
             }
         }
+
+        // An edit that lowers or moves a quantity must not leave stock below what later adjustments already removed
+        farm_check_stock($pdo, array_merge($oldMaterials, array_column($d['lines'], 'mat')));
 
         farm_log($pdo, $editId > 0 ? 'Update' : 'Add', ($editId > 0 ? 'Raw material purchase updated' : 'Raw material purchase added') . ": #$id from $supplier");
 
@@ -1179,7 +1280,7 @@ function farm_purchase_edit(PDO $pdo): array
     foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
         $items[] = [
             'rawmaterialid'  => (int)$l['rawmaterialid'],
-            'quantity'       => dt_qty($l['quantity']),
+            'quantity'       => farm_qty_plain($l['quantity']),
             'costeach'       => farm_dec($l['costeach']),
             'expiredate'     => (string)($l['expiredate'] ?? ''),
             'debitaccountid' => (int)$l['debitaccountid'],
@@ -1217,9 +1318,15 @@ function farm_purchase_delete(PDO $pdo): array
             $st->execute(['s' => $supplierId]);
             $name = (string)($st->fetchColumn() ?: '');
 
+            $st = $pdo->prepare('SELECT DISTINCT rawmaterialid FROM rawmaterialpurchaseitems WHERE rawmaterialpurchaseid = :i');
+            $st->execute(['i' => $id]);
+            $materials = $st->fetchAll(PDO::FETCH_COLUMN);
+
             farm_journal_delete($pdo, $id);
             $pdo->prepare('DELETE FROM rawmaterialpurchaseitems WHERE rawmaterialpurchaseid = :i')->execute(['i' => $id]);
             $pdo->prepare('DELETE FROM rawmaterialpurchases WHERE rawmaterialpurchaseid = :i')->execute(['i' => $id]);
+            // The stock it added may already be used by a Decrease adjustment: then the purchase cannot be deleted
+            farm_check_stock($pdo, $materials);
             farm_log($pdo, 'Delete', "Raw material purchase deleted: #$id $name");
         });
     } catch (PDOException $e) {
@@ -1230,6 +1337,230 @@ function farm_purchase_delete(PDO $pdo): array
     }
 
     return ['success' => true, 'message' => 'Raw material purchase #' . $id . ' deleted.'];
+}
+
+/* ---------- Raw material adjustments (sourcetype 'rawmaterialadjust') ---------- */
+
+/** Stock, unit and average cost of one raw material for the adjustment form ($_POST id = adjustment being edited, 0 for new). */
+function farm_adjustment_info(PDO $pdo): array
+{
+    $m = max(0, (int)($_POST['rawmaterialid'] ?? 0));
+    $s = farm_stock($pdo, $m, max(0, (int)($_POST['id'] ?? 0)));
+
+    return ['success' => true, 'data' => [
+        'unit'    => $s['unit'],
+        'qty'     => number_format($s['qty'], 4, '.', ''),
+        'qtytext' => dt_qty($s['qty']),
+        'cost'    => farm_dec($s['cost']),
+        'avg'     => farm_dec($s['avg']),
+    ]];
+}
+
+/** Adjustments list: every raw material adjustment, newest first. */
+function farm_adjustments_list(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT a.rawmaterialadjustmentid AS id, a.adjustmentdate, a.adjustmenttype, a.quantity, a.costeach, a.totalcost, a.reason,
+            COALESCE(m.rawmaterialname, \'\') AS name, COALESCE(m.unit, \'\') AS unit
+        FROM rawmaterialadjustments a LEFT JOIN rawmaterials m ON m.rawmaterialid = a.rawmaterialid
+        ORDER BY a.adjustmentdate DESC, a.rawmaterialadjustmentid DESC')->fetchAll(PDO::FETCH_ASSOC);
+
+    $out = [];
+    foreach ($rows as $r) {
+        $out[] = [
+            'id'             => (int)$r['id'],
+            'adjustmentdate' => (string)$r['adjustmentdate'],
+            'name'           => (string)$r['name'],
+            'adjustmenttype' => (string)$r['adjustmenttype'],
+            'quantity'       => dt_qty($r['quantity']),
+            'unit'           => (string)$r['unit'],
+            'costeach'       => farm_dec($r['costeach']),
+            'totalcost'      => farm_dec($r['totalcost']),
+            'reason'         => (string)$r['reason'],
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** One adjustment, to fill the adjustment modal in edit mode. */
+function farm_adjustment_get(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT rawmaterialadjustmentid, rawmaterialid, adjustmenttype, quantity, costeach, adjustmentdate, reason, inventoryaccountid, counteraccountid, note
+        FROM rawmaterialadjustments WHERE rawmaterialadjustmentid = :i');
+    $st->execute(['i' => $id]);
+    $a = $st->fetch(PDO::FETCH_ASSOC);
+    if ($a === false) {
+        throw new FarmFail('Adjustment not found. Refresh the page.', '');
+    }
+
+    return ['success' => true, 'data' => [
+        'id'                 => (int)$a['rawmaterialadjustmentid'],
+        'rawmaterialid'      => (int)$a['rawmaterialid'],
+        'adjustmenttype'     => (string)$a['adjustmenttype'],
+        'quantity'           => farm_qty_plain($a['quantity']),
+        'costeach'           => farm_dec($a['costeach']),
+        'adjustmentdate'     => (string)$a['adjustmentdate'],
+        'reason'             => (string)$a['reason'],
+        'inventoryaccountid' => (int)$a['inventoryaccountid'],
+        'counteraccountid'   => (int)$a['counteraccountid'],
+        'note'               => (string)($a['note'] ?? ''),
+    ]];
+}
+
+/**
+ * Save one raw material adjustment (id = 0 new, id > 0 edit) with its journal entry, in one transaction.
+ * Increase: cost each typed by the user. Decrease: average cost of the stock, never typed by the user.
+ */
+function farm_adjustment_save(PDO $pdo): array
+{
+    $id      = max(0, (int)($_POST['id'] ?? 0));
+    $mat     = max(0, (int)($_POST['rawmaterialid'] ?? 0));
+    $type    = trim((string)($_POST['adjustmenttype'] ?? ''));
+    $qty     = trim((string)($_POST['quantity'] ?? ''));
+    $cost    = trim((string)($_POST['costeach'] ?? ''));
+    $date    = trim((string)($_POST['adjustmentdate'] ?? ''));
+    $reason  = trim((string)($_POST['reason'] ?? ''));
+    $note    = trim((string)($_POST['note'] ?? ''));
+    $inv     = (int)($_POST['inventoryaccountid'] ?? 0);
+    $counter = (int)($_POST['counteraccountid'] ?? 0);
+
+    if ($mat === 0) {
+        throw new FarmFail('Raw material is required.', 'adj-material');
+    }
+    if (!in_array($type, ['Increase', 'Decrease'], true)) {
+        throw new FarmFail('Select the adjustment type.', 'adj-type');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid adjustment date is required.', 'adj-date');
+    }
+    if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+        throw new FarmFail('Quantity must be above 0 (up to 4 decimals).', 'adj-quantity');
+    }
+    if ($type === 'Increase') {
+        $cost = $cost === '' ? '0' : $cost;
+        if (!preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $cost)) {
+            throw new FarmFail('Unit Cost must be 0 or more (up to 2 decimals).', 'adj-cost');
+        }
+    }
+    if ($reason === '' || mb_strlen($reason) > 100) {
+        throw new FarmFail('Reason is required (maximum 100 characters).', 'adj-reason');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'adj-note');
+    }
+    $accounts = farm_accounts($pdo);
+    if (!isset($accounts['inventory'][$inv])) {
+        throw new FarmFail('Select an inventory account.', 'adj-inventory');
+    }
+    $counterList = $type === 'Increase' ? $accounts['gain'] : $accounts['loss'];
+    if (!isset($counterList[$counter])) {
+        throw new FarmFail($type === 'Increase' ? 'Select the gain account.' : 'Select the loss account.', 'adj-counter');
+    }
+
+    $newId = (int)farm_run($pdo, static function () use ($pdo, $id, $mat, $type, $qty, $cost, $date, $reason, $note, $inv, $counter): int {
+        $st = $pdo->prepare('SELECT rawmaterialname FROM rawmaterials WHERE rawmaterialid = :i FOR UPDATE');
+        $st->execute(['i' => $mat]);
+        $name = $st->fetchColumn();
+        if ($name === false) {
+            throw new FarmFail('The selected raw material does not exist.', 'adj-material');
+        }
+
+        $oldMat = 0;
+        if ($id > 0) {
+            $st = $pdo->prepare('SELECT rawmaterialid FROM rawmaterialadjustments WHERE rawmaterialadjustmentid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $oldMat = $st->fetchColumn();
+            if ($oldMat === false) {
+                throw new FarmFail('Adjustment not found. Refresh the page.', '');
+            }
+            $oldMat = (int)$oldMat;
+        }
+
+        $qtyF  = (float)$qty;
+        $stock = farm_stock($pdo, $mat, $id, true);
+        if ($type === 'Decrease') {
+            if ($qtyF - $stock['qty'] > 0.00005) {
+                throw new FarmFail('Not enough stock: only ' . dt_qty($stock['qty']) . ' ' . $stock['unit'] . ' available.', 'adj-quantity');
+            }
+            $stockCents = max(0, farm_cents($stock['cost']));
+            $totalCents = abs($qtyF - $stock['qty']) < 0.00005
+                ? $stockCents
+                : ($stock['qty'] > 0 ? (int)round($qtyF * $stockCents / $stock['qty']) : 0);
+            $eachCents  = (int)round($totalCents / $qtyF);
+        } else {
+            $eachCents  = farm_cents($cost);
+            $totalCents = (int)round(($qtyF * (float)$cost + 1e-9) * 100);
+        }
+        if ($totalCents > 99999999999) {
+            throw new FarmFail('The adjustment total is too large.', 'adj-quantity');
+        }
+
+        $row = [
+            'm' => $mat, 't' => $type, 'q' => $qty, 'c' => farm_money($eachCents), 'tc' => farm_money($totalCents), 'd' => $date,
+            'r' => $reason, 'i' => $inv, 'k' => $counter, 'n' => $note === '' ? null : $note,
+        ];
+        if ($id > 0) {
+            $pdo->prepare('UPDATE rawmaterialadjustments SET rawmaterialid = :m, adjustmenttype = :t, quantity = :q, costeach = :c, totalcost = :tc,
+                adjustmentdate = :d, reason = :r, inventoryaccountid = :i, counteraccountid = :k, note = :n WHERE rawmaterialadjustmentid = :id')->execute($row + ['id' => $id]);
+            farm_journal_delete($pdo, $id, 'rawmaterialadjust');
+            $adjId = $id;
+        } else {
+            $pdo->prepare('INSERT INTO rawmaterialadjustments (rawmaterialid, adjustmenttype, quantity, costeach, totalcost, adjustmentdate, reason, inventoryaccountid, counteraccountid, note)
+                VALUES (:m, :t, :q, :c, :tc, :d, :r, :i, :k, :n)')->execute($row);
+            $adjId = (int)$pdo->lastInsertId();
+        }
+
+        // Journal. Increase: Debit inventory, Credit gain. Decrease: Debit loss, Credit inventory. Nothing to post when the total is 0.
+        if ($totalCents > 0) {
+            $pdo->prepare('INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)')->execute([
+                'd' => $date, 't' => 'rawmaterialadjust', 's' => $adjId,
+                'x' => mb_substr("Raw material adjustment #$adjId $name ($type)", 0, 255), 'a' => farm_money($totalCents),
+            ]);
+            $entry = (int)$pdo->lastInsertId();
+            $line  = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)');
+            $money = farm_money($totalCents);
+            if ($type === 'Increase') {
+                $line->execute(['j' => $entry, 'a' => $inv, 'dr' => $money, 'cr' => '0.00']);
+                $line->execute(['j' => $entry, 'a' => $counter, 'dr' => '0.00', 'cr' => $money]);
+            } else {
+                $line->execute(['j' => $entry, 'a' => $counter, 'dr' => $money, 'cr' => '0.00']);
+                $line->execute(['j' => $entry, 'a' => $inv, 'dr' => '0.00', 'cr' => $money]);
+            }
+        }
+
+        // Moving or changing an Increase must not leave the old raw material with negative stock
+        farm_check_stock($pdo, [$mat, $oldMat]);
+
+        farm_log($pdo, $id > 0 ? 'Update' : 'Add', ($id > 0 ? 'Raw material adjustment updated' : 'Raw material adjustment added')
+            . ": #$adjId $name $type " . dt_qty($qty) . ' ' . $stock['unit']);
+
+        return $adjId;
+    });
+
+    return ['success' => true, 'message' => 'Raw material adjustment #' . $newId . ($id > 0 ? ' updated' : ' saved') . ' successfully.', 'id' => $newId];
+}
+
+/** Delete one adjustment and its journal entry. Refused when removing an Increase would leave negative stock. */
+function farm_adjustment_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    farm_run($pdo, static function () use ($pdo, $id): void {
+        $st = $pdo->prepare('SELECT a.rawmaterialid, a.adjustmenttype, a.quantity, COALESCE(m.rawmaterialname, \'\') AS name
+            FROM rawmaterialadjustments a LEFT JOIN rawmaterials m ON m.rawmaterialid = a.rawmaterialid
+            WHERE a.rawmaterialadjustmentid = :i FOR UPDATE');
+        $st->execute(['i' => $id]);
+        $a = $st->fetch(PDO::FETCH_ASSOC);
+        if ($a === false) {
+            throw new FarmFail('Adjustment not found. Refresh the page.', '');
+        }
+        farm_journal_delete($pdo, $id, 'rawmaterialadjust');
+        $pdo->prepare('DELETE FROM rawmaterialadjustments WHERE rawmaterialadjustmentid = :i')->execute(['i' => $id]);
+        farm_check_stock($pdo, [(int)$a['rawmaterialid']]);
+        farm_log($pdo, 'Delete', "Raw material adjustment deleted: #$id {$a['name']} {$a['adjustmenttype']} " . dt_qty($a['quantity']));
+    });
+
+    return ['success' => true, 'message' => 'Raw material adjustment #' . $id . ' deleted.'];
 }
 
 function farm_handle_post(): never
@@ -1252,6 +1583,11 @@ function farm_handle_post(): never
             'purchaseedit'     => farm_purchase_edit($pdo),
             'purchaseupdate'   => farm_purchase_update($pdo),
             'purchasedelete'   => farm_purchase_delete($pdo),
+            'adjustmentinfo'   => farm_adjustment_info($pdo),
+            'adjustmentslist'  => farm_adjustments_list($pdo),
+            'adjustmentget'    => farm_adjustment_get($pdo),
+            'adjustmentsave'   => farm_adjustment_save($pdo),
+            'adjustmentdelete' => farm_adjustment_delete($pdo),
             default            => ['success' => false, 'message' => 'Unknown action.'],
         });
     } catch (FarmFail $e) {
@@ -1303,6 +1639,14 @@ $rmpInventory = $farmAccounts['inventory'];
 $rmpPaidFrom  = $farmAccounts['paidfrom'];
 $rmpPayable   = $farmAccounts['payable'];
 $farmCsrf     = dt_csrf_token();
+
+// Adjustment form: counter accounts by type (arrays, so the browser keeps the order), Increase = gain (Revenue), Decrease = loss (Expense)
+$adjPairs = static fn (array $list): array => array_map(
+    static fn (int|string $id, string $name): array => ['id' => (int)$id, 'name' => $name],
+    array_keys($list),
+    array_values($list)
+);
+$adjCfg = ['accounts' => ['Increase' => $adjPairs($farmAccounts['gain']), 'Decrease' => $adjPairs($farmAccounts['loss'])]];
 
 // Raw Materials table rows (one value per field) and the id of each row
 $farmTabs['rm']['rows'] = array_map(static fn (array $r): array => [$r['rawmaterialname'], $r['unit']], $rmRows);
@@ -1939,6 +2283,171 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
   </div>
 </div>
 
+<!-- ===================== Adjustments list modal ===================== -->
+<div class="modal fade" id="adjustmentsModal" tabindex="-1" role="dialog" aria-labelledby="adjustmentsModalTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="adjustmentsModalTitle">Raw Material Adjustments</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-3">
+          <button type="button" class="btn btn-primary btn-sm" id="adjNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Adjustment</button>
+          <span class="design-note ml-2">Increase adds stock (found or counted extra). Decrease removes stock (damaged, expired, spilled).</span>
+        </div>
+        <table id="adjustmentsTable" class="table table-hover table-bordered">
+          <thead>
+            <tr>
+              <th class="px60">#</th>
+              <th class="px120">Date</th>
+              <th>Raw Material</th>
+              <th class="px120">Type</th>
+              <th class="px120">Quantity</th>
+              <th class="px120">Unit Cost</th>
+              <th class="px120">Total Cost</th>
+              <th>Reason</th>
+              <th class="px-adj-act text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Adjustment modal (new and edit) ===================== -->
+<div class="modal fade" id="modal-adj" tabindex="-1" role="dialog" aria-labelledby="modalTitle-adj" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-adj" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-adj">New Raw Material Adjustment</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="adj-material">Raw Material <span class="req">*</span></label>
+            <select class="form-control" id="adj-material" required><?= dt_rmp_mat_opts($rmpMaterials, $rmpUnits, 'Select raw material') ?></select>
+            <div class="invalid-feedback">Raw Material is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="adj-type">Type <span class="req">*</span></label>
+            <select class="form-control" id="adj-type" required>
+              <option value="">Select type</option>
+              <option value="Increase">Increase</option>
+              <option value="Decrease">Decrease</option>
+            </select>
+            <div class="invalid-feedback">Type is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="adj-date">Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="adj-date" required>
+            <div class="invalid-feedback">Date is required.</div>
+          </div>
+        </div>
+
+        <div class="rmp-balbox" id="adjInfo" aria-live="polite" hidden></div>
+
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="adj-quantity">Quantity <span class="req">*</span></label>
+            <div class="input-group">
+              <input type="number" class="form-control" id="adj-quantity" min="0" max="999999.9999" step="0.0001" inputmode="decimal">
+              <div class="input-group-append"><span class="input-group-text rmp-unit" id="adj-unit" aria-label="Unit">unit</span></div>
+            </div>
+            <div class="invalid-feedback">Quantity must be above 0.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="adj-cost">Unit Cost</label>
+            <input type="number" class="form-control" id="adj-cost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00">
+            <div class="invalid-feedback">Unit Cost must be 0 or more.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="adj-total">Total Cost</label>
+            <input type="text" class="form-control" id="adj-total" value="0.00" readonly tabindex="-1">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="adj-reason">Reason <span class="req">*</span></label>
+            <input type="text" class="form-control" id="adj-reason" maxlength="100" list="adjReasons" placeholder="e.g. Damaged, Expired, Spillage, Count correction" required>
+            <datalist id="adjReasons">
+              <option value="Damaged"></option>
+              <option value="Expired"></option>
+              <option value="Spillage"></option>
+              <option value="Theft or loss"></option>
+              <option value="Used on the farm"></option>
+              <option value="Count correction"></option>
+              <option value="Found stock"></option>
+            </datalist>
+            <div class="invalid-feedback">Reason is required.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="adj-note">Note</label>
+            <input type="text" class="form-control" id="adj-note" maxlength="255">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="adj-inventory">Inventory Account <span class="req">*</span> <span class="badge" id="adj-inv-badge" hidden></span></label>
+            <select class="form-control" id="adj-inventory" required><?= dt_rmp_opts($rmpInventory, 'Select account') ?></select>
+            <div class="invalid-feedback">Inventory Account is required.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="adj-counter"><span id="adj-counter-label">Gain / Loss Account</span> <span class="req">*</span> <span class="badge" id="adj-counter-badge" hidden></span></label>
+            <select class="form-control" id="adj-counter" required><option value="">Select type first</option></select>
+            <div class="invalid-feedback">This account is required.</div>
+          </div>
+        </div>
+
+        <h3 class="rmp-section">Journal Entry Preview</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-journal">
+            <thead>
+              <tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr>
+            </thead>
+            <tbody id="adjJournal"></tbody>
+            <tfoot>
+              <tr><th>Total</th><th class="text-right" id="adj-dr-total">0.00</th><th class="text-right" id="adj-cr-total">0.00</th></tr>
+            </tfoot>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="adjSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ===================== Delete adjustment confirmation modal ===================== -->
+<div class="modal fade" id="adjDeleteModal" tabindex="-1" role="dialog" aria-labelledby="adjDeleteTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="adjDeleteTitle">Delete Adjustment</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p>Delete adjustment <b id="adNo"></b> (<b id="adName"></b>)? This cannot be undone.</p>
+        <p class="helper-line mt-2">The stock goes back to what it was before this adjustment. Its journal entry is removed.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmADelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <a class="scroll-to-top" href="#main" aria-label="Back to top"><i class="fas fa-angle-up" aria-hidden="true"></i></a>
 
 <!-- CDN: jQuery, Bootstrap 4.6 bundle, DataTables + Buttons (export), Toastr -->
@@ -2047,6 +2556,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     ], $farmTabs), $jsonFlags) ?>;
     var CSRF = <?= json_encode($farmCsrf, $jsonFlags) ?>;
     var CFG  = <?= json_encode($cfg, $jsonFlags) ?>;
+    var ADJ  = <?= json_encode($adjCfg, $jsonFlags) ?>;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
@@ -2424,10 +2934,11 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     // A raw material added here is saved already: the Raw Materials table behind refreshes at once
     quickAdd('#rmpMatAdd', '#rmpMatPanel', 'materialsave', function (res) {
         farmRefreshStock();
-        // Future lines (template) and lines already on screen
+        // Future lines (template), lines already on screen and the Adjustments form
         function matOption() { var o = new Option(res.name, res.id); o.setAttribute('data-unit', res.unit || ''); return o; }
         document.getElementById('rmpLineTpl').content.querySelector('.rmp-mat').add(matOption());
         $('#rmpLines .rmp-mat').each(function () { this.add(matOption()); });
+        document.getElementById('adj-material').add(matOption());
         var $empty = $('#rmpLines .rmp-mat').filter(function () { return !this.value; }).first();
         if (!$empty.length) { $empty = rmpAddLine().find('.rmp-mat'); }
         $empty.val(String(res.id)).trigger('change').trigger('focus');
@@ -2549,13 +3060,15 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     var pvLoading = false;
     var pvDT = null;
     var purchasesDT = null;
+    var adjDT = null;
 
     function statusCls(s) { return s === 'Paid' ? 'st-active' : (s === 'Partial' ? 'st-soon' : 'st-expired'); }
 
-    // After a purchase is saved, updated or deleted: fresh stock table and fresh list
+    // After a purchase or an adjustment is saved, updated or deleted: fresh stock table and fresh lists
     function afterChange() {
       farmRefreshStock();
       if (purchasesDT) { purchasesDT.ajax.reload(null, false); }
+      if (adjDT) { adjDT.ajax.reload(null, false); }
     }
 
     /* ---------- Printing and PDF watermark ---------- */
@@ -2817,6 +3330,312 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
         $btn.prop('disabled', false);
       });
     });
+</script>
+
+<!-- ===================== Adjustments: list, new / edit, delete (Raw Materials tab) ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+
+    var adjEditId = 0, adjBack = '', adjOpening = false, adjSeq = 0;
+    var adjInfo = null;                       // { qty, cost, avg, unit } of the chosen raw material (the adjustment being edited is not counted)
+    var delAdj = { id: 0, back: '', busy: false };
+
+    function typeCls(t) { return t === 'Increase' ? 'adj-inc' : 'adj-dec'; }
+
+    /* ---------- List modal ---------- */
+    function adjActions(row) {
+      var n = Number(row.id);
+      return '<button type="button" class="btn btn-secondary act-btn btn-adj-edit" data-id="' + n + '" title="Edit adjustment" aria-label="Edit adjustment #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-adj-del" data-id="' + n + '" title="Delete adjustment" aria-label="Delete adjustment #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+
+    function initAdjTable() {
+      var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7], orthogonal: 'export' };
+      adjDT = $('#adjustmentsTable').DataTable({
+        ajax: {
+          url: 'farms.php', type: 'POST',
+          data: function (d) { d.action = 'adjustmentslist'; d.csrf_token = CSRF; },
+          cache: false,
+          dataSrc: 'data',
+          error: function (xhr) { toastr.error('The adjustments list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+        },
+        columns: [
+          { data: 'id' },
+          { data: 'adjustmentdate', className: 'text-nowrap' },
+          { data: 'name', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'adjustmenttype', render: function (d, type) { return type === 'display' ? '<span class="badge ' + typeCls(d) + '">' + esc(d) + '</span>' : d; } },
+          { data: 'quantity', className: 'text-right text-nowrap', render: function (d, type, row) { return type === 'display' ? esc(d + ' ' + row.unit) : d + ' ' + row.unit; } },
+          moneyCol('costeach'), moneyCol('totalcost'),
+          { data: 'reason', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return adjActions(row); } }
+        ],
+        order: [[0, 'desc']],
+        pageLength: 10,
+        lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" +
+             "<'table-scroll'tr>" +
+             "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        buttons: [
+          { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Raw Material Adjustments', exportOptions: exp },
+          { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Raw-Material-Adjustments', exportOptions: exp },
+          { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Raw Material Adjustments', filename: 'Raw-Material-Adjustments', exportOptions: exp },
+          { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Raw Material Adjustments', filename: 'Raw-Material-Adjustments', orientation: 'landscape', exportOptions: exp },
+          { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Raw Material Adjustments', exportOptions: exp }
+        ],
+        language: { search: 'Search:', searchPlaceholder: 'Search adjustments...', emptyTable: 'No adjustments found' }
+      });
+    }
+
+    $('#rmAdjustments').on('click', function () { $('#adjustmentsModal').modal('show'); });
+    $('#adjustmentsModal').on('shown.bs.modal', function () {
+      if (!adjDT) { initAdjTable(); return; }
+      adjDT.ajax.reload(null, false);
+      adjDT.columns.adjust();
+    });
+    $('#adjNew').on('click', function () { adjOpenNew('#adjustmentsModal'); });
+    $('#adjustmentsTable tbody').on('click', '.btn-adj-edit', function () { adjOpenEdit(Number($(this).attr('data-id')), '#adjustmentsModal'); });
+    $('#adjustmentsTable tbody').on('click', '.btn-adj-del', function () {
+      var d = adjDT.row($(this).closest('tr')).data();
+      askAdjDelete(Number(d.id), d.name + ' ' + d.adjustmenttype + ' ' + d.quantity + ' ' + d.unit, '#adjustmentsModal');
+    });
+
+    /* ---------- Form: accounts by type, stock info, totals, journal preview ---------- */
+    function adjSetCounter(keep) {
+      var t = $('#adj-type').val(), $s = $('#adj-counter'), cur = keep == null ? $s.val() : keep;
+      $s.empty().append(new Option(t === 'Decrease' ? 'Select loss account' : (t === 'Increase' ? 'Select gain account' : 'Select type first'), ''));
+      $.each(ADJ.accounts[t] || [], function (i, a) { $s.append(new Option(a.name, a.id)); });
+      $s.val(cur == null || cur === 0 || cur === '0' ? '' : String(cur));
+      if ($s.val() === null) { $s.val(''); }
+
+      $('#adj-counter-label').text(t === 'Decrease' ? 'Loss Account (Expense)' : (t === 'Increase' ? 'Gain Account (Revenue)' : 'Gain / Loss Account'));
+      // Increase: Debit inventory, Credit gain. Decrease: Debit loss, Credit inventory.
+      $('#adj-inv-badge').prop('hidden', !t).text(t === 'Increase' ? 'Debit' : 'Credit').toggleClass('rmp-dr', t === 'Increase').toggleClass('rmp-cr', t === 'Decrease');
+      $('#adj-counter-badge').prop('hidden', !t).text(t === 'Increase' ? 'Credit' : 'Debit').toggleClass('rmp-cr', t === 'Increase').toggleClass('rmp-dr', t === 'Decrease');
+    }
+
+    function adjRound2(v) { return Math.round((v + 1e-9) * 100) / 100; }
+
+    function adjRecalc() {
+      var t = $('#adj-type').val(), q = parseFloat($('#adj-quantity').val()) || 0, total = 0;
+      if (t === 'Decrease') {
+        if (adjInfo && adjInfo.qty > 0 && q > 0) {
+          // The last unit takes the whole remaining stock value, so nothing is left behind
+          total = Math.abs(q - adjInfo.qty) < 0.00005 ? adjInfo.cost : q * adjInfo.cost / adjInfo.qty;
+          total = adjRound2(Math.max(0, total));
+          $('#adj-cost').val(adjRound2(total / q).toFixed(2));
+        } else {
+          $('#adj-cost').val(adjInfo ? adjInfo.avg.toFixed(2) : '0.00');
+        }
+      } else {
+        total = adjRound2(q * (parseFloat($('#adj-cost').val()) || 0));
+      }
+      $('#adj-total').val(total.toFixed(2));
+      adjRender();
+    }
+
+    function adjRender() {
+      var t = $('#adj-type').val(), total = Math.round((parseFloat($('#adj-total').val()) || 0) * 100);
+      var inv = $('#adj-inventory')[0], ctr = $('#adj-counter')[0], $b = $('#adjJournal').empty(), dr = 0, cr = 0;
+      function nm(sel, ph) { return sel.value ? sel.options[sel.selectedIndex].text : ph; }
+      function row(name, d, c) {
+        $b.append($('<tr>').append(
+          $('<td>').toggleClass('rmp-credit-name', c > 0).text(name),
+          $('<td class="text-right">').text(d > 0 ? (d / 100).toFixed(2) : ''),
+          $('<td class="text-right">').text(c > 0 ? (c / 100).toFixed(2) : '')
+        ));
+        dr += d; cr += c;
+      }
+      if (!t || total <= 0) {
+        $b.append($('<tr>').append($('<td colspan="3">').text(!t ? 'Choose the type and enter the quantity to see the entry.' : 'No journal entry is written when the total cost is 0.')));
+      } else if (t === 'Increase') {
+        row(nm(inv, 'Inventory account not selected'), total, 0);
+        row(nm(ctr, 'Gain account not selected'), 0, total);
+      } else {
+        row(nm(ctr, 'Loss account not selected'), total, 0);
+        row(nm(inv, 'Inventory account not selected'), 0, total);
+      }
+      $('#adj-dr-total').text((dr / 100).toFixed(2));
+      $('#adj-cr-total').text((cr / 100).toFixed(2));
+    }
+
+    // Stock and average cost of the chosen raw material (the adjustment being edited is not counted)
+    function adjLoadInfo() {
+      var m = $('#adj-material').val(), my = ++adjSeq, $box = $('#adjInfo');
+      adjInfo = null;
+      if (!m) {
+        $box.prop('hidden', true).empty();
+        $('#adj-unit').text('unit');
+        adjRecalc();
+        return $.Deferred().resolve().promise();
+      }
+      return farmPost({ action: 'adjustmentinfo', rawmaterialid: m, id: adjEditId }).done(function (res) {
+        if (my !== adjSeq) { return; }
+        if (!res.success) { $box.prop('hidden', false).text(res.message); return; }
+        var d = res.data;
+        adjInfo = { qty: parseFloat(d.qty) || 0, cost: parseFloat(d.cost) || 0, avg: parseFloat(d.avg) || 0, unit: d.unit };
+        $('#adj-unit').text(d.unit || 'unit');
+        $box.prop('hidden', false).empty();
+        $.each([['Available quantity', d.qtytext + ' ' + d.unit], ['Average cost', fmMoney(d.avg) + ' per ' + d.unit], ['Stock value', fmMoney(d.cost)]], function (i, r) {
+          $box.append($('<span class="rmp-balline">').text(r[0] + ': ').append($('<strong>').text(r[1])));
+        });
+        adjRecalc();
+      });
+    }
+
+    function adjSyncCost() {
+      var dec = $('#adj-type').val() === 'Decrease';
+      $('#adj-cost').prop('readonly', dec);
+    }
+
+    $('#adj-material').on('change', adjLoadInfo);
+    $('#adj-type').on('change', function () {
+      var t = $(this).val();
+      if (t === 'Increase' && $('#adj-cost').prop('readonly')) { $('#adj-cost').val('0.00'); }   // leaving Decrease: the average cost was only shown
+      adjSyncCost();
+      adjSetCounter('');
+      adjRecalc();
+    });
+    $('#adj-quantity, #adj-cost').on('input change', adjRecalc);
+    $('#adj-inventory, #adj-counter').on('change', adjRender);
+    $('#form-adj').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+
+    /* ---------- Open: new and edit ---------- */
+    function adjResetForm() {
+      adjSeq++;
+      adjInfo = null;
+      $('#form-adj')[0].reset();
+      $('#form-adj .is-invalid').removeClass('is-invalid');
+      $('#adjInfo').prop('hidden', true).empty();
+      $('#adj-unit').text('unit');
+      $('#adj-cost').prop('readonly', false).val('0.00');
+      adjSetCounter('');
+    }
+
+    function adjOpenNew(back) {
+      adjEditId = 0; adjBack = back || '';
+      adjResetForm();
+      $('#modalTitle-adj').text('New Raw Material Adjustment');
+      $('#adj-date').val(rmpToday());
+      adjRecalc();
+      gotoModal('#modal-adj');
+    }
+
+    function adjOpenEdit(id, back) {
+      if (adjOpening) { return; }
+      adjOpening = true;
+      farmPost({ action: 'adjustmentget', id: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var a = res.data;
+        adjEditId = id; adjBack = back || '';
+        adjResetForm();
+        $('#modalTitle-adj').text('Edit Raw Material Adjustment #' + id);
+        rmpSet($('#adj-material'), a.rawmaterialid);
+        $('#adj-type').val(a.adjustmenttype);
+        adjSyncCost();
+        adjSetCounter(a.counteraccountid);
+        $('#adj-date').val(a.adjustmentdate);
+        $('#adj-quantity').val(a.quantity);
+        $('#adj-cost').val(a.costeach);
+        $('#adj-reason').val(a.reason);
+        $('#adj-note').val(a.note);
+        rmpSet($('#adj-inventory'), a.inventoryaccountid);
+        adjRecalc();
+        adjLoadInfo();
+        gotoModal('#modal-adj');
+      }).always(function () { adjOpening = false; });
+    }
+
+    // Closed or cancelled: back to the list it was opened from (moving to another modal is handled by gotoModal)
+    $('#modal-adj').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      var b = adjBack;
+      adjBack = '';
+      if (b) { $(b).modal('show'); }
+    });
+
+    /* ---------- Save ---------- */
+    $('#form-adj').on('submit', function (e) {
+      e.preventDefault();
+      var ok = true, first = null, t = $('#adj-type').val();
+      function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+      $(this).find('.is-invalid').removeClass('is-invalid');
+
+      if ($('#adj-material').val() === '') { bad($('#adj-material')); }
+      if (t === '')                        { bad($('#adj-type')); }
+      if ($('#adj-date').val() === '')     { bad($('#adj-date')); }
+      if (!(parseFloat($('#adj-quantity').val()) > 0)) { bad($('#adj-quantity')); }
+      if (t === 'Increase') {
+        var c = parseFloat($('#adj-cost').val());
+        if (isNaN(c) || c < 0) { bad($('#adj-cost')); }
+      }
+      if ($.trim($('#adj-reason').val()) === '') { bad($('#adj-reason')); }
+      if ($('#adj-inventory').val() === '')      { bad($('#adj-inventory')); }
+      if ($('#adj-counter').val() === '')        { bad($('#adj-counter')); }
+
+      if (t === 'Decrease' && adjInfo && (parseFloat($('#adj-quantity').val()) || 0) - adjInfo.qty > 0.00005) {
+        bad($('#adj-quantity'));
+        toastr.warning('Not enough stock: only ' + adjInfo.qty + ' ' + adjInfo.unit + ' available.');
+      }
+      if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+
+      var $btn = $('#adjSubmit');
+      $btn.prop('disabled', true);
+      farmPost({
+        action: 'adjustmentsave', id: adjEditId,
+        rawmaterialid: $('#adj-material').val(), adjustmenttype: t,
+        quantity: $('#adj-quantity').val(), costeach: $('#adj-cost').val(),
+        adjustmentdate: $('#adj-date').val(), reason: $.trim($('#adj-reason').val()), note: $.trim($('#adj-note').val()),
+        inventoryaccountid: $('#adj-inventory').val(), counteraccountid: $('#adj-counter').val()
+      }).done(function (res) {
+        if (!res.success) {
+          if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+          toastr.error(res.message);
+          return;
+        }
+        toastr.success(res.message);
+        afterChange();
+        $('#modal-adj').modal('hide');            // the hidden handler returns to the list
+      }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ---------- Delete ---------- */
+    function askAdjDelete(id, name, back) {
+      delAdj = { id: id, back: back || '', busy: false };
+      $('#adNo').text('#' + id);
+      $('#adName').text(name || '');
+      gotoModal('#adjDeleteModal');
+    }
+
+    $('#adjDeleteModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      var t = delAdj.back;
+      delAdj.id = 0;
+      if (t) { $(t).modal('show'); }
+    });
+
+    $('#btnConfirmADelete').on('click', function () {
+      if (delAdj.busy || !delAdj.id) { return; }
+      delAdj.busy = true;
+      var $btn = $(this).prop('disabled', true);
+      farmPost({ action: 'adjustmentdelete', id: delAdj.id }).done(function (res) {
+        if (res.success) {
+          toastr.success(res.message);
+          afterChange();
+        } else {
+          toastr.error(res.message);
+        }
+        $('#adjDeleteModal').modal('hide');
+      }).fail(function () {
+        $('#adjDeleteModal').modal('hide');
+      }).always(function () {
+        delAdj.busy = false;
+        $btn.prop('disabled', false);
+      });
+    });
+
+    adjRender();
+})();
 </script>
 </body>
 </html>
