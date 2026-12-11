@@ -7,14 +7,20 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Farms (sidebar > Farms).
  *
- * DESIGN ONLY: no backend, no database. Static rows, modals open and close,
- * nothing is saved. Same shell as pages/livestock.php (topbar, sidebar, footer, CSS, DataTable).
+ * Same shell as pages/livestock.php (topbar, sidebar, footer, CSS, DataTable).
  *
- * 3 tabs, each with its own card, Add button, static rows, Add/Edit modal and Delete modal:
- *   Raw Materials  (prefix rm)  fields match the `rawmaterials` table:
- *                               rawmaterialname, rawmaterialtype
+ * 3 tabs, each with its own card, Add button, rows, Add/Edit modal and Delete modal:
+ *   Raw Materials  (prefix rm)  SAVES to the database (table `rawmaterials`):
+ *                               add, edit, delete + Purchase Raw Materials
+ *                               (tables `rawmaterialpurchases`, `rawmaterialpurchaseitems`, journal entry)
+ *                               + Purchases (list, view / print / export, edit, delete), same as livestock.php Purchases
  *   Work in Process (prefix wp)   tab only, its Add button does not open yet
  *   Finished Goods (prefix fg)    tab only, its Add button does not open yet
+ *
+ * Raw material purchase journal (sourcetype 'rawmaterialpurchase'):
+ *   Debit  each line's inventory account (grouped), Credit the paid-from account (paid part),
+ *   Credit the payable account (unpaid part). All lines skipbalance = 0.
+ *   Edit replaces the journal entry, Delete removes it.
  *
  * LOGIN REQUIRED: signed-in user with the Farms permission (menu 13, submenu 1).
  * ---------------------------------------------------------------
@@ -28,6 +34,7 @@ if (!defined('DT_ALLOW_CDN')) {
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png';
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];
+const FARM_CO_LOGO_RE = '#^uploads/company/[0-9a-f]{16}\.(png|jpg|webp)$#';
 
 /* ================================================================
  * 1. HELPERS (same fallbacks as livestock.php)
@@ -129,7 +136,7 @@ function dt_icon(string $name): string
 }
 
 /* ================================================================
- * 2. DESIGN DATA: Raw Materials (fields, static rows). No database.
+ * 2. TAB DATA (fields). Raw Materials rows come from the database (section 4).
  * Field: [key (= rawmaterials column), label, type (text|number|money|date|select), options (select only), required, placeholder]
  * A row is a list of values in the same order as the fields.
  * ============================================================== */
@@ -144,9 +151,14 @@ $farmTabs = [
         ],
         'fields' => [
             ['rawmaterialname', 'Raw Material Name', 'text', [], true, ''],
-            ['rawmaterialtype', 'Raw Material Type', 'text', [], true, ''],
+            ['unit', 'Unit', 'text', [], true, 'e.g. kg, litre, bag', 30],
         ],
         'rows' => [],
+        'ids'  => [],
+        // Table-only columns (not in the Add/Edit form): stock on hand and its purchase cost, from the view rawmaterialstock
+        'hideCols'  => ['unit'],   // typed in the Add/Edit form, shown in the table beside the quantity (20 KG), not as its own column
+        'extraCols' => ['Available Quantity', 'Unit Cost', 'Total Cost'],
+        'extras'    => [],
     ],
     'wp' => [
         'label' => 'Work in Process', 'icon' => 'fa-tasks', 'title' => 'Work in Process List', 'add' => 'Add Work in Process', 'noun' => 'Work in Process',
@@ -159,6 +171,7 @@ $farmTabs = [
             ['stage',    'Stage',          'select', ['Planned', 'Planting', 'Growing', 'Harvesting', 'Processing'], true],
         ],
         'rows' => [],
+        'ids'  => [],
     ],
     'fg' => [
         'label' => 'Finished Goods', 'icon' => 'fa-box-open', 'title' => 'Finished Goods List', 'add' => 'Add Finished Good', 'noun' => 'Finished Good',
@@ -180,8 +193,39 @@ $farmTabs = [
             ['status',   'Status',         'select', ['Available', 'Reserved', 'Sold Out'], true],
         ],
         'rows' => [],
+        'ids'  => [],
     ],
 ];
+
+/** <option> list from an id => label array. */
+function dt_rmp_opts(array $list, string $placeholder): string
+{
+    $html = '<option value="">' . dt_e($placeholder) . '</option>';
+    foreach ($list as $id => $label) {
+        $html .= '<option value="' . (int)$id . '">' . dt_e($label) . '</option>';
+    }
+
+    return $html;
+}
+
+/** <option> list of raw materials; each option carries its unit in data-unit. */
+function dt_rmp_mat_opts(array $materials, array $units, string $placeholder): string
+{
+    $html = '<option value="">' . dt_e($placeholder) . '</option>';
+    foreach ($materials as $id => $label) {
+        $html .= '<option value="' . (int)$id . '" data-unit="' . dt_e($units[$id] ?? '') . '">' . dt_e($label) . '</option>';
+    }
+
+    return $html;
+}
+
+/** Quantity with up to 4 decimals, no trailing zeros: 20, 12.5, 0.25. */
+function dt_qty(string|float|int $v): string
+{
+    $t = rtrim(rtrim(number_format((float)$v, 4, '.', ','), '0'), '.');
+
+    return $t === '' ? '0' : $t;
+}
 
 /** Display text of a cell by field type. */
 function dt_cell(array $f, string $v): string
@@ -311,10 +355,12 @@ body.enlarged .brand-text { display: none; }
 .btn-success { background: var(--brand-accent-dark); border-color: var(--brand-accent-dark); color: #fff; }
 .btn-success:hover, .btn-success:focus { background: #0a5a28; border-color: #0a5a28; color: #fff; box-shadow: none; }
 .btn-info { background: var(--info); border-color: var(--info); color: #fff; }
+.btn-info:hover, .btn-info:focus { background: #174a78; border-color: #174a78; color: #fff; box-shadow: none; }
 .btn-danger { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn-danger:hover, .btn-danger:focus { background: var(--brand-primary-dark); border-color: var(--brand-primary-dark); color: #fff; box-shadow: none; }
 .btn-secondary { background: #545b64; border-color: #545b64; color: #fff; }
 .btn-secondary:hover, .btn-secondary:focus { background: #3f454c; border-color: #3f454c; color: #fff; box-shadow: none; }
+.btn:disabled { opacity: .6; }
 .act-btn { padding: 2px 8px; font-size: 13px; }
 .btn:focus-visible { outline: 3px solid var(--brand-accent); outline-offset: 2px; box-shadow: none; }
 
@@ -327,6 +373,7 @@ body.enlarged .brand-text { display: none; }
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .design-note { font-size: 13px; color: var(--muted); }
+.helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); }
 
 /* Badges */
 .badge { display: inline-block; padding: 2px 8px; font-size: 12.5px; font-weight: 600; line-height: 1.5; color: #fff; background: var(--muted); border-radius: 0; }
@@ -342,6 +389,7 @@ label .req { color: var(--danger); }
 .modal-header .close { color: #fff; opacity: .9; text-shadow: none; }
 .modal-header .close:hover { opacity: 1; color: #fff; }
 .modal-footer { border-top: 1px solid var(--line); padding: 10px 20px; }
+.modal-xl { max-width: min(1140px, 96vw); }
 
 /* DataTable */
 .farm-table { width: 100% !important; font-size: 14px; }
@@ -375,6 +423,35 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .farm-table th.px60 { width: 44px !important; }
 .farm-table th.px-act { width: 80px !important; }
 
+/* Purchases list modal (same look as livestock.php) */
+#purchasesTable, #pvLinesTable { width: 100% !important; font-size: 14px; }
+#purchasesTable thead th, #pvLinesTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: normal; font-weight: 600; }
+#purchasesTable td, #pvLinesTable td { vertical-align: middle; padding: .5rem .4rem; }
+#purchasesTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#purchasesTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
+#purchasesTable th.px220 { width: 100px !important; }
+
+/* Purchase view modal (also printed on A4) */
+.lines-title { font-size: 15px; font-weight: 600; color: var(--brand-primary); }
+.invoice-sheet { position: relative; overflow: hidden; background: #fff; color: var(--text); }
+.invoice-sheet > *:not(.inv-watermark) { position: relative; z-index: 1; }
+.inv-watermark { position: absolute; z-index: 0; top: 50%; left: 50%; width: 60%; height: auto; transform: translate(-50%, -50%); opacity: .08; pointer-events: none; user-select: none; }
+.inv-watermark-text { width: 90%; text-align: center; font-size: 56px; font-weight: 700; line-height: 1.1; color: var(--brand-primary); transform: translate(-50%, -50%) rotate(-30deg); }
+.inv-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; border-bottom: 3px solid var(--brand-primary); padding-bottom: 12px; margin-bottom: 14px; }
+.inv-brand { display: flex; align-items: center; gap: 12px; }
+.inv-brand img { height: 56px; width: auto; max-width: 160px; object-fit: contain; display: block; }
+.inv-farm { font-size: 18px; font-weight: 600; color: var(--brand-primary); }
+.inv-co { font-size: 13px; color: var(--muted); max-width: 360px; }
+.inv-title { text-align: right; }
+.inv-title h2 { font-size: 22px; font-weight: 600; color: var(--brand-primary); letter-spacing: .5px; }
+.inv-meta { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 24px; margin-bottom: 14px; font-size: 14px; }
+.inv-meta .lbl { color: var(--muted); font-size: 13px; }
+.inv-totals { margin-left: auto; width: 100%; max-width: 380px; font-size: 14px; }
+.inv-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+.inv-row.grand { font-weight: 600; color: var(--brand-primary); border-bottom: 2px solid var(--brand-primary); }
+.modal-footer .inv-btns { margin-right: auto; max-width: 100%; }
+.inv-btns .dt-buttons { flex-wrap: wrap; }
+
 /* Toastr */
 #toast-container > div { border-radius: 0; opacity: .97; box-shadow: 0 8px 24px rgba(0,0,0,.18); font-family: inherit; font-size: 14px; }
 #toast-container > div:hover { box-shadow: 0 8px 24px rgba(0,0,0,.28); opacity: 1; }
@@ -406,9 +483,53 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
     body.sidebar-open .side-menu { transform: translateX(0); box-shadow: 4px 0 24px rgba(0,0,0,.18); }
     body.sidebar-open .backdrop { display: block; position: fixed; top: var(--topbar-h); right: 0; bottom: 0; left: 0; background: rgba(42,18,19,.5); z-index: 9; }
 }
-@media (max-width: 575px) { .user-name, .chev { display: none; } }
+@media (max-width: 575px) { .user-name, .chev { display: none; } .inv-meta { grid-template-columns: 1fr; } .inv-title { text-align: left; } }
 @media (max-width: 419px) { .topbar-left { display: none; } }
+/* Purchase Raw Materials modal */
+.rmp-section { font-size: 15px; font-weight: 600; color: var(--brand-primary); margin: 6px 0 8px; }
+.rmp-lines { min-width: 980px; margin-bottom: 8px; }
+.rmp-lines thead th { background: var(--surface); color: var(--heading); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.rmp-lines td { padding: .35rem; vertical-align: middle; }
+.rmp-lines .rmp-mat, .rmp-lines .rmp-acc { min-width: 170px; }
+.rmp-lines .rmp-qty, .rmp-lines .rmp-cost, .rmp-lines .rmp-total { min-width: 100px; text-align: right; }
+.rmp-lines .rmp-exp { min-width: 140px; }
+.rmp-lines .rmp-unit { min-width: 64px; justify-content: center; font-size: 13px; font-weight: 600; background: var(--surface); color: var(--brand-primary); border-radius: 0; }
+.rmp-lines .rmp-qty { min-width: 90px; }
+.rmp-lines .rmp-total, #rmp-total, #rmp-balance { background: var(--surface); font-weight: 600; text-align: right; }
+.rmp-lines .act-btn { width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+#rmp-paid { text-align: right; }
+.badge.rmp-dr { background: var(--info); }
+.badge.rmp-cr { background: var(--warning); }
+.rmp-journal { font-size: 14px; }
+.rmp-journal thead th, .rmp-journal tfoot th { background: var(--surface); color: var(--heading); }
+.rmp-journal .rmp-credit-name { padding-left: 32px; }
+.input-group-append .btn { height: 38px; }
+.input-group:has(> .is-invalid) ~ .invalid-feedback { display: block; }
+.rmp-panel { background: var(--surface); border-left: 3px solid var(--brand-accent); padding: 12px 14px; margin-bottom: 1rem; }
+.rmp-panel .form-group { margin-bottom: 8px; }
+.rmp-panel-title { font-size: 14px; font-weight: 600; color: var(--brand-primary); margin-bottom: 8px; }
+.rmp-balbox { background: var(--surface); border: 1px solid var(--line); padding: 6px 10px; margin-top: 6px; font-size: 13px; }
+.rmp-balbox .rmp-balline { display: block; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+/* Print: only the open purchase (A4), without the shell, sidebar, buttons or other modals */
+@media print {
+    @page { size: A4; margin: 0; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    body.pview-open { background: #fff !important; overflow: visible !important; padding: 0 !important; display: block; }
+    body.pview-open > *:not(#purchaseViewModal) { display: none !important; }
+    body.pview-open #purchaseViewModal { position: static !important; display: block !important; overflow: visible !important; background: #fff; opacity: 1 !important; }
+    body.pview-open #purchaseViewModal .modal-dialog { max-width: none !important; width: 100% !important; margin: 0 !important; height: auto !important; max-height: none !important; transform: none !important; }
+    body.pview-open #purchaseViewModal .modal-content { border: 0; box-shadow: none; height: auto !important; max-height: none !important; overflow: visible !important; }
+    body.pview-open #purchaseViewModal .modal-body { overflow: visible !important; padding: 12mm !important; }
+    body.pview-open #purchaseViewModal .modal-header,
+    body.pview-open #purchaseViewModal .modal-footer,
+    body.pview-open #purchaseViewModal .no-print { display: none !important; }
+    body.pview-open #purchaseViewModal .table-scroll { overflow: visible !important; }
+    body.pview-open #purchaseViewModal tr { page-break-inside: avoid; }
+    body.pview-open #purchaseViewModal .invoice-sheet { overflow: visible; }
+    body.pview-open #purchaseViewModal .inv-watermark { position: fixed; }
+}
 CSS;
 }
 
@@ -421,6 +542,777 @@ dt_security_headers();
 dt_require_login();
 dt_require_permission(13, 1);
 
+/* ===== Backend: raw materials, raw material purchases, quick add supplier, supplier balance ===== */
+if (!function_exists('dt_pdo')) {
+    function dt_pdo(): PDO
+    {
+        foreach (['pdo', 'conn', 'db'] as $k) {
+            if (isset($GLOBALS[$k]) && $GLOBALS[$k] instanceof PDO) {
+                return $GLOBALS[$k];
+            }
+        }
+        throw new RuntimeException('No PDO connection found in db.php');
+    }
+}
+if (!function_exists('dt_csrf_token')) {
+    function dt_csrf_token(): string
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            session_start(['cookie_httponly' => true, 'cookie_samesite' => 'Lax']);
+        }
+        if (empty($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
+            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+        }
+
+        return $_SESSION['csrf_token'];
+    }
+}
+if (!function_exists('dt_csrf_valid')) {
+    function dt_csrf_valid(mixed $token): bool
+    {
+        $expected = $_SESSION['csrf_token'] ?? '';
+
+        return is_string($token) && is_string($expected) && $expected !== '' && hash_equals($expected, $token);
+    }
+}
+
+/** A problem the user can fix: shown as a message, never a server error. $field = input to highlight. */
+final class FarmFail extends RuntimeException
+{
+    public function __construct(string $message, public readonly string $field = 'name')
+    {
+        parent::__construct($message);
+    }
+}
+
+function farm_reply(array $data, int $code = 200): never
+{
+    http_response_code($code);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+}
+
+/** Run $fn inside one transaction (rolled back on any error). */
+function farm_run(PDO $pdo, callable $fn): mixed
+{
+    $pdo->beginTransaction();
+    try {
+        $result = $fn();
+        $pdo->commit();
+
+        return $result;
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
+}
+
+function farm_log(PDO $pdo, string $action, string $text): void
+{
+    $user = (int)($_SESSION['userid'] ?? $_SESSION['user_id'] ?? 0);
+    $pdo->prepare('INSERT INTO activitylogs (userid, action, description, activitydate) VALUES (:u, :a, :d, NOW())')
+        ->execute(['u' => $user ?: null, 'a' => $action, 'd' => mb_substr($text, 0, 255)]);
+}
+
+/** Insert one row and its activity log in one transaction. */
+function farm_insert(PDO $pdo, string $sql, array $params, string $log): int
+{
+    return (int)farm_run($pdo, static function () use ($pdo, $sql, $params, $log): int {
+        $pdo->prepare($sql)->execute($params);
+        $id = (int)$pdo->lastInsertId();
+        farm_log($pdo, 'Add', $log);
+
+        return $id;
+    });
+}
+
+function farm_cents(string|int|float|null $v): int
+{
+    return (int)round((float)$v * 100);
+}
+
+function farm_money(int $cents): string
+{
+    return number_format($cents / 100, 2, '.', '');
+}
+
+/** Decimal text from the database with exactly 2 decimals and no thousands separator. */
+function farm_dec(string|int|float|null $v): string
+{
+    return number_format((float)$v, 2, '.', '');
+}
+
+function farm_valid_date(string $v): bool
+{
+    $d = DateTime::createFromFormat('Y-m-d', $v);
+
+    return $d !== false && $d->format('Y-m-d') === $v;
+}
+
+/** Paid / Partial / Unpaid from the total and paid amounts in cents. */
+function farm_status(int $totalCents, int $paidCents): string
+{
+    $due = max(0, $totalCents - $paidCents);
+
+    return $due <= 0 ? 'Paid' : ($paidCents > 0 ? 'Partial' : 'Unpaid');
+}
+
+/** Account balance in cents, same formula as chartofaccounts.php / investments.php. */
+function farm_balance(PDO $pdo, int $id): int
+{
+    $st = $pdo->prepare('SELECT COALESCE(SUM(debit - credit), 0) FROM journallines WHERE accountid = :a AND skipbalance = 0');
+    $st->execute(['a' => $id]);
+    $total = (float)$st->fetchColumn();
+    foreach ([['receipts', 'accountid', 1], ['customerdeposits', 'accountid', 1], ['payments', 'accountid', -1],
+        ['accounttransfers', 'toaccountid', 1], ['accounttransfers', 'fromaccountid', -1], ['expenses', 'paidfromaccountid', -1],
+        ['salerefunds', 'accountid', -1], ['customerdepositrefunds', 'accountid', -1]] as [$t, $c, $sign]) {
+        try {
+            $st = $pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM $t WHERE $c = :a");
+            $st->execute(['a' => $id]);
+            $total += $sign * (float)$st->fetchColumn();
+        } catch (PDOException $e) {
+            if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                throw $e;
+            }
+        }
+    }
+
+    return (int)round($total * 100);
+}
+
+/**
+ * Accounts the purchase form can use (ON, no sub-accounts):
+ * inventory = Assets with "inventory" in the name, paidfrom = other Assets (cash and bank), payable = Liability accounts.
+ * An account whose dropdownroles lists inventory / paidfrom / payable is also accepted.
+ */
+function farm_accounts(PDO $pdo): array
+{
+    $rows = $pdo->query("SELECT a.accountid, a.accountname, a.accounttype, a.accountrole, a.dropdownroles FROM accounts a
+        WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability')
+          AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
+    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => []];
+    foreach ($rows as $r) {
+        $id    = (int)$r['accountid'];
+        $name  = (string)$r['accountname'];
+        $roles = array_map('trim', explode(',', strtolower((string)$r['dropdownroles'])));
+        if ($r['accounttype'] === 'Assets') {
+            if (in_array('inventory', $roles, true) || preg_match('/inventory/i', $name)) {
+                $out['inventory'][$id] = $name;
+            } elseif (in_array('paidfrom', $roles, true) || (!$r['accountrole'] && !preg_match('/receivable|invest/i', $name))) {
+                $out['paidfrom'][$id] = $name;
+            }
+        } elseif (in_array('payable', $roles, true) || !preg_match('/deposit/i', $name)) {
+            $out['payable'][$id] = $name;
+        }
+    }
+
+    return $out;
+}
+
+/**
+ * Supplier balance: same rule as livestock.php, plus raw material purchases.
+ * $excludeRawPurchase = raw material purchase being edited (not counted), 0 for none.
+ */
+function farm_supplier_position(PDO $pdo, int $id, int $excludeRawPurchase = 0): array
+{
+    $partial = false;
+    $read = static function (string $sql, array $extra = []) use ($pdo, $id, &$partial): array {
+        try {
+            $st = $pdo->prepare($sql);
+            $st->execute(['s' => $id] + $extra);
+
+            return $st->fetch(PDO::FETCH_NUM) ?: [0, 0];
+        } catch (PDOException $e) {
+            if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                throw $e;
+            }
+            error_log('[farms supplier balance] ' . $e->getMessage());
+            $partial = true;
+
+            return [0, 0];
+        }
+    };
+
+    $sources = [
+        ["SELECT p.totalamount AS total, p.paidamount + COALESCE((SELECT SUM(y.amount) FROM payments y
+                 WHERE y.purchaseid = p.purchaseid AND (y.note IS NULL OR y.note <> 'Paid with purchase')), 0) AS paid
+           FROM purchases p WHERE p.supplierid = :s", []],
+        ['SELECT totalamount AS total, paidamount AS paid FROM rawmaterialpurchases WHERE supplierid = :s AND rawmaterialpurchaseid <> :x', ['x' => $excludeRawPurchase]],
+    ];
+
+    $due = 0;
+    $credit = 0;
+    foreach ($sources as [$source, $extra]) {
+        [$d, $c] = $read("SELECT COALESCE(SUM(GREATEST(x.total - x.paid, 0)), 0), COALESCE(SUM(GREATEST(x.paid - x.total, 0)), 0) FROM ({$source}) x", $extra);
+        $due    += (int)round((float)$d * 100);
+        $credit += (int)round((float)$c * 100);
+    }
+    [$a] = $read('SELECT COALESCE(SUM(amount), 0), 0 FROM payments WHERE supplierid = :s AND (purchaseid IS NULL OR purchaseid = 0)');
+    $advance = (int)round((float)$a * 100);
+
+    $receivable = $credit + $advance;
+    $net        = $due - $receivable;
+    $money      = static fn (int $cents): string => '$' . number_format($cents / 100, 2);
+
+    return [
+        'payable'    => $money($due),
+        'receivable' => $money($receivable),
+        'advance'    => $money($advance),
+        'amount'     => $money(abs($net)),
+        'status'     => $net > 0 ? 'Payable' : ($net < 0 ? 'Receivable' : 'Settled'),
+        'partial'    => $partial,
+    ];
+}
+
+function farm_supplier_position_action(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['supplierid'] ?? 0));
+    $st = $pdo->prepare('SELECT COUNT(*) FROM suppliers WHERE supplierid = :s');
+    $st->execute(['s' => $id]);
+    if ((int)$st->fetchColumn() === 0) {
+        throw new FarmFail('The selected supplier does not exist.', 'supplierid');
+    }
+
+    return ['success' => true, 'data' => farm_supplier_position($pdo, $id, max(0, (int)($_POST['purchaseid'] ?? 0)))];
+}
+
+function farm_supplier_save(PDO $pdo): array
+{
+    $name    = trim((string)($_POST['name'] ?? ''));
+    $contact = trim((string)($_POST['contact'] ?? ''));
+    $address = trim((string)($_POST['address'] ?? ''));
+    if ($name === '' || mb_strlen($name) > 150) {
+        throw new FarmFail('Supplier name is required (maximum 150 characters).');
+    }
+    if (strcasecmp($name, 'None') === 0) {
+        throw new FarmFail('The name "None" is reserved. Choose another name.');
+    }
+    if (mb_strlen($contact) > 50) {
+        throw new FarmFail('Contact is too long (maximum 50 characters).', 'contact');
+    }
+    if (mb_strlen($address) > 255) {
+        throw new FarmFail('Address is too long (maximum 255 characters).', 'address');
+    }
+    $id = farm_insert(
+        $pdo,
+        'INSERT INTO suppliers (name, contact, address) VALUES (:n, :c, :a)',
+        ['n' => $name, 'c' => $contact === '' ? null : $contact, 'a' => $address === '' ? null : $address],
+        'Supplier added: ' . $name
+    );
+
+    return ['success' => true, 'message' => 'Supplier added successfully.', 'id' => $id, 'name' => $name];
+}
+
+/** Add (id = 0) or rename (id > 0) one raw material. */
+function farm_material_save(PDO $pdo): array
+{
+    $id   = max(0, (int)($_POST['id'] ?? 0));
+    $name = trim((string)($_POST['name'] ?? ''));
+    if ($name === '' || mb_strlen($name) > 150) {
+        throw new FarmFail('Raw material name is required (maximum 150 characters).');
+    }
+    $unit = trim((string)($_POST['unit'] ?? ''));
+    if ($unit === '' || mb_strlen($unit) > 30) {
+        throw new FarmFail('Unit is required (maximum 30 characters), for example kg, litre or bag.', 'unit');
+    }
+    $st = $pdo->prepare('SELECT COUNT(*) FROM rawmaterials WHERE LOWER(rawmaterialname) = LOWER(:n) AND rawmaterialid <> :i');
+    $st->execute(['n' => $name, 'i' => $id]);
+    if ((int)$st->fetchColumn() > 0) {
+        throw new FarmFail('A raw material named "' . $name . '" already exists.');
+    }
+
+    if ($id === 0) {
+        $newId = farm_insert($pdo, 'INSERT INTO rawmaterials (rawmaterialname, unit) VALUES (:n, :u)', ['n' => $name, 'u' => $unit], 'Raw material added: ' . $name . ' (' . $unit . ')');
+
+        return ['success' => true, 'message' => 'Raw material added successfully.', 'id' => $newId, 'name' => $name, 'unit' => $unit];
+    }
+
+    farm_run($pdo, static function () use ($pdo, $id, $name, $unit): void {
+        $st = $pdo->prepare('SELECT rawmaterialname FROM rawmaterials WHERE rawmaterialid = :i FOR UPDATE');
+        $st->execute(['i' => $id]);
+        $old = $st->fetchColumn();
+        if ($old === false) {
+            throw new FarmFail('Raw material not found. Refresh the page.');
+        }
+        $pdo->prepare('UPDATE rawmaterials SET rawmaterialname = :n, unit = :u WHERE rawmaterialid = :i')->execute(['n' => $name, 'u' => $unit, 'i' => $id]);
+        farm_log($pdo, 'Update', 'Raw material updated: ' . $old . ' -> ' . $name);
+    });
+
+    return ['success' => true, 'message' => 'Raw material updated successfully.', 'id' => $id, 'name' => $name, 'unit' => $unit];
+}
+
+function farm_material_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    try {
+        farm_run($pdo, static function () use ($pdo, $id): void {
+            $st = $pdo->prepare('SELECT rawmaterialname FROM rawmaterials WHERE rawmaterialid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $name = $st->fetchColumn();
+            if ($name === false) {
+                throw new FarmFail('Raw material not found. Refresh the page.');
+            }
+            $st = $pdo->prepare('SELECT COUNT(*) FROM rawmaterialpurchaseitems WHERE rawmaterialid = :i');
+            $st->execute(['i' => $id]);
+            $used = (int)$st->fetchColumn();
+            if ($used > 0) {
+                throw new FarmFail('Cannot delete "' . $name . '": it is used in ' . $used . ' purchase line(s).');
+            }
+            $pdo->prepare('DELETE FROM rawmaterials WHERE rawmaterialid = :i')->execute(['i' => $id]);
+            farm_log($pdo, 'Delete', 'Raw material deleted: ' . $name);
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {
+            throw new FarmFail('This raw material is in use and cannot be deleted.');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Raw material deleted successfully.'];
+}
+
+/** Read and validate the posted raw material purchase (new or edit). Totals are computed here, never trusted from the browser. */
+function farm_purchase_input(PDO $pdo): array
+{
+    $supplierId = max(0, (int)($_POST['supplierid'] ?? 0));
+    $date       = trim((string)($_POST['purchasedate'] ?? ''));
+    $reference  = trim((string)($_POST['reference'] ?? ''));
+    $note       = trim((string)($_POST['note'] ?? ''));
+    $paidRaw    = trim((string)($_POST['paidamount'] ?? ''));
+    $paidRaw    = $paidRaw === '' ? '0' : $paidRaw;
+    $paidFrom   = (int)($_POST['paidfromaccountid'] ?? 0);
+    $payable    = (int)($_POST['payableaccountid'] ?? 0);
+    $items      = json_decode((string)($_POST['items'] ?? ''), true);
+
+    if ($supplierId === 0) {
+        throw new FarmFail('Supplier is required.', 'rmp-supplier');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid purchase date is required.', 'rmp-date');
+    }
+    if (mb_strlen($reference) > 50) {
+        throw new FarmFail('Reference is too long (maximum 50 characters).', 'rmp-reference');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'rmp-note');
+    }
+    if (!is_array($items) || $items === [] || count($items) > 100) {
+        throw new FarmFail('Add at least one item (maximum 100 items).');
+    }
+
+    $materialSet = array_flip(array_map('intval', $pdo->query('SELECT rawmaterialid FROM rawmaterials')->fetchAll(PDO::FETCH_COLUMN)));
+    $accounts    = farm_accounts($pdo);
+    $lines       = [];
+    $debits      = [];
+    $totalCents  = 0;
+
+    foreach (array_values($items) as $i => $it) {
+        $n = $i + 1;
+        if (!is_array($it)) {
+            throw new FarmFail("Item $n is not valid.");
+        }
+        $mat  = (int)($it['rawmaterialid'] ?? 0);
+        $qty  = trim((string)($it['quantity'] ?? ''));
+        $cost = trim((string)($it['costeach'] ?? ''));
+        $exp  = trim((string)($it['expiredate'] ?? ''));
+        $acc  = (int)($it['debitaccountid'] ?? 0);
+
+        if (!isset($materialSet[$mat])) {
+            throw new FarmFail("Item $n: select a raw material.");
+        }
+        if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+            throw new FarmFail("Item $n: quantity must be above 0 (up to 4 decimals).");
+        }
+        if (!preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $cost)) {
+            throw new FarmFail("Item $n: cost each must be 0 or more (up to 2 decimals).");
+        }
+        if ($exp !== '' && !farm_valid_date($exp)) {
+            throw new FarmFail("Item $n: the expire date is not valid.");
+        }
+        if (!isset($accounts['inventory'][$acc])) {
+            throw new FarmFail("Item $n: select an inventory account.");
+        }
+        $lineCents = (int)round(((float)$qty * (float)$cost + 1e-9) * 100);
+        if ($lineCents > 99999999999) {
+            throw new FarmFail("Item $n: the total cost is too large.");
+        }
+        $lines[]      = ['mat' => $mat, 'qty' => $qty, 'cost' => $cost, 'total' => $lineCents, 'exp' => $exp === '' ? null : $exp, 'acc' => $acc];
+        $debits[$acc] = ($debits[$acc] ?? 0) + $lineCents;
+        $totalCents  += $lineCents;
+    }
+
+    if ($totalCents <= 0) {
+        throw new FarmFail('The purchase total must be above 0.');
+    }
+    if ($totalCents > 99999999999) {
+        throw new FarmFail('The purchase total is too large.');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $paidRaw)) {
+        throw new FarmFail('Paid Amount must be 0 or more with up to 2 decimals.', 'rmp-paid');
+    }
+    $paidCents = farm_cents($paidRaw);
+    if ($paidCents > $totalCents) {
+        throw new FarmFail('Paid Amount cannot be above the Total Amount.', 'rmp-paid');
+    }
+    $unpaidCents = $totalCents - $paidCents;
+    if ($paidCents > 0 && !isset($accounts['paidfrom'][$paidFrom])) {
+        throw new FarmFail('Select the account the payment came from.', 'rmp-paidfrom');
+    }
+    if ($unpaidCents > 0 && !isset($accounts['payable'][$payable])) {
+        throw new FarmFail('Select the payable account for the unpaid part.', 'rmp-payable');
+    }
+
+    return [
+        'supplierId'  => $supplierId, 'date' => $date, 'reference' => $reference, 'note' => $note,
+        'lines'       => $lines, 'debits' => $debits,
+        'totalCents'  => $totalCents, 'paidCents' => $paidCents, 'unpaidCents' => $unpaidCents,
+        'paidFromId'  => $paidCents > 0 ? $paidFrom : null,
+        'payableId'   => $unpaidCents > 0 ? $payable : null,
+    ];
+}
+
+/** Remove the journal entry (and its lines) of one raw material purchase. */
+function farm_journal_delete(PDO $pdo, int $purchaseId): void
+{
+    $pdo->prepare("DELETE l FROM journallines l INNER JOIN journalentries e ON e.journalentryid = l.journalentryid
+        WHERE e.sourcetype = 'rawmaterialpurchase' AND e.sourceid = :s")->execute(['s' => $purchaseId]);
+    $pdo->prepare("DELETE FROM journalentries WHERE sourcetype = 'rawmaterialpurchase' AND sourceid = :s")->execute(['s' => $purchaseId]);
+}
+
+/**
+ * Write one raw material purchase: purchase row, its lines and its journal entry, in one transaction.
+ * $editId = 0 creates a new purchase; $editId > 0 replaces the lines and the journal entry of that purchase.
+ */
+function farm_purchase_write(PDO $pdo, array $d, int $editId): int
+{
+    return (int)farm_run($pdo, static function () use ($pdo, $d, $editId): int {
+        $st = $pdo->prepare("SELECT name FROM suppliers WHERE supplierid = :s AND LOWER(name) <> 'none' FOR UPDATE");
+        $st->execute(['s' => $d['supplierId']]);
+        $supplier = $st->fetchColumn();
+        if ($supplier === false) {
+            throw new FarmFail('The selected supplier does not exist.', 'rmp-supplier');
+        }
+
+        $header = [
+            's' => $d['supplierId'], 'd' => $d['date'], 'r' => $d['reference'] === '' ? null : $d['reference'], 't' => farm_money($d['totalCents']),
+            'p' => farm_money($d['paidCents']), 'f' => $d['paidFromId'], 'y' => $d['payableId'], 'n' => $d['note'] === '' ? null : $d['note'],
+        ];
+
+        if ($editId > 0) {
+            $st = $pdo->prepare('SELECT rawmaterialpurchaseid FROM rawmaterialpurchases WHERE rawmaterialpurchaseid = :i FOR UPDATE');
+            $st->execute(['i' => $editId]);
+            if ($st->fetchColumn() === false) {
+                throw new FarmFail('Purchase not found. Refresh the page.', '');
+            }
+            $pdo->prepare('UPDATE rawmaterialpurchases SET supplierid = :s, purchasedate = :d, reference = :r, totalamount = :t, paidamount = :p,
+                paidfromaccountid = :f, payableaccountid = :y, note = :n WHERE rawmaterialpurchaseid = :i')->execute($header + ['i' => $editId]);
+            $pdo->prepare('DELETE FROM rawmaterialpurchaseitems WHERE rawmaterialpurchaseid = :i')->execute(['i' => $editId]);
+            farm_journal_delete($pdo, $editId);
+            $id = $editId;
+        } else {
+            $pdo->prepare('INSERT INTO rawmaterialpurchases (supplierid, purchasedate, reference, totalamount, paidamount, paidfromaccountid, payableaccountid, note)
+                VALUES (:s, :d, :r, :t, :p, :f, :y, :n)')->execute($header);
+            $id = (int)$pdo->lastInsertId();
+        }
+
+        $item = $pdo->prepare('INSERT INTO rawmaterialpurchaseitems (rawmaterialpurchaseid, rawmaterialid, quantity, costeach, totalcost, expiredate, debitaccountid)
+            VALUES (:p, :m, :q, :c, :t, :e, :a)');
+        foreach ($d['lines'] as $l) {
+            $item->execute(['p' => $id, 'm' => $l['mat'], 'q' => $l['qty'], 'c' => $l['cost'], 't' => farm_money($l['total']), 'e' => $l['exp'], 'a' => $l['acc']]);
+        }
+
+        // Journal: Debit inventory accounts, Credit paid-from (paid part), Credit payable (unpaid part).
+        $pdo->prepare('INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)')->execute([
+            'd' => $d['date'], 't' => 'rawmaterialpurchase', 's' => $id,
+            'x' => mb_substr("Raw material purchase #$id $supplier", 0, 255), 'a' => farm_money($d['totalCents']),
+        ]);
+        $entry = (int)$pdo->lastInsertId();
+        $line  = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)');
+        foreach ($d['debits'] as $account => $cents) {
+            $line->execute(['j' => $entry, 'a' => $account, 'dr' => farm_money($cents), 'cr' => '0.00']);
+        }
+        if ($d['paidCents'] > 0) {
+            $line->execute(['j' => $entry, 'a' => $d['paidFromId'], 'dr' => '0.00', 'cr' => farm_money($d['paidCents'])]);
+        }
+        if ($d['unpaidCents'] > 0) {
+            $line->execute(['j' => $entry, 'a' => $d['payableId'], 'dr' => '0.00', 'cr' => farm_money($d['unpaidCents'])]);
+        }
+
+        if ($d['paidCents'] > 0) {
+            $pdo->prepare('SELECT accountid FROM accounts WHERE accountid = :a FOR UPDATE')->execute(['a' => $d['paidFromId']]);
+            if (farm_balance($pdo, (int)$d['paidFromId']) < 0) {
+                throw new FarmFail('Not enough money in the paid-from account.', 'rmp-paidfrom');
+            }
+        }
+
+        farm_log($pdo, $editId > 0 ? 'Update' : 'Add', ($editId > 0 ? 'Raw material purchase updated' : 'Raw material purchase added') . ": #$id from $supplier");
+
+        return $id;
+    });
+}
+
+/** Save one NEW raw material purchase. */
+function farm_purchase_save(PDO $pdo): array
+{
+    $id = farm_purchase_write($pdo, farm_purchase_input($pdo), 0);
+
+    return ['success' => true, 'message' => 'Raw material purchase #' . $id . ' saved successfully.', 'id' => $id];
+}
+
+/** Update one existing raw material purchase (lines and journal entry are replaced). */
+function farm_purchase_update(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    if ($id === 0) {
+        throw new FarmFail('Purchase not found. Refresh the page.', '');
+    }
+    farm_purchase_write($pdo, farm_purchase_input($pdo), $id);
+
+    return ['success' => true, 'message' => 'Raw material purchase #' . $id . ' updated successfully.', 'id' => $id];
+}
+
+/** Purchases list: every raw material purchase, newest first. */
+function farm_purchases_list(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT p.rawmaterialpurchaseid AS id, p.purchasedate, COALESCE(s.name, \'\') AS suppliername, COALESCE(p.reference, \'\') AS reference,
+            p.totalamount, p.paidamount
+        FROM rawmaterialpurchases p LEFT JOIN suppliers s ON s.supplierid = p.supplierid
+        ORDER BY p.purchasedate DESC, p.rawmaterialpurchaseid DESC')->fetchAll(PDO::FETCH_ASSOC);
+
+    $out = [];
+    foreach ($rows as $r) {
+        $total = farm_cents($r['totalamount']);
+        $paid  = farm_cents($r['paidamount']);
+        $out[] = [
+            'id'           => (int)$r['id'],
+            'purchasedate' => (string)$r['purchasedate'],
+            'suppliername' => (string)$r['suppliername'],
+            'reference'    => (string)$r['reference'],
+            'total'        => farm_money($total),
+            'paid'         => farm_money($paid),
+            'balance'      => farm_money(max(0, $total - $paid)),
+            'status'       => farm_status($total, $paid),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** One purchase with its lines, for the view / print modal. */
+function farm_purchase_get(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT p.rawmaterialpurchaseid AS id, p.purchasedate, p.reference, p.note, p.totalamount, p.paidamount,
+            COALESCE(s.name, \'\') AS suppliername, COALESCE(fa.accountname, \'\') AS paidfromname, COALESCE(pa.accountname, \'\') AS payablename
+        FROM rawmaterialpurchases p
+        LEFT JOIN suppliers s ON s.supplierid = p.supplierid
+        LEFT JOIN accounts fa ON fa.accountid = p.paidfromaccountid
+        LEFT JOIN accounts pa ON pa.accountid = p.payableaccountid
+        WHERE p.rawmaterialpurchaseid = :i');
+    $st->execute(['i' => $id]);
+    $p = $st->fetch(PDO::FETCH_ASSOC);
+    if ($p === false) {
+        throw new FarmFail('Purchase not found. Refresh the page.', '');
+    }
+
+    $st = $pdo->prepare('SELECT i.quantity, i.costeach, i.totalcost, i.expiredate, COALESCE(m.rawmaterialname, \'\') AS name, COALESCE(m.unit, \'\') AS unit,
+            COALESCE(a.accountname, \'\') AS accountname
+        FROM rawmaterialpurchaseitems i
+        LEFT JOIN rawmaterials m ON m.rawmaterialid = i.rawmaterialid
+        LEFT JOIN accounts a ON a.accountid = i.debitaccountid
+        WHERE i.rawmaterialpurchaseid = :i ORDER BY i.rawmaterialpurchaseitemid');
+    $st->execute(['i' => $id]);
+    $lines = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $lines[] = [
+            'name'      => (string)$l['name'],
+            'unit'      => (string)$l['unit'],
+            'quantity'  => dt_qty($l['quantity']),
+            'costeach'  => farm_dec($l['costeach']),
+            'totalcost' => farm_dec($l['totalcost']),
+            'expiredate' => (string)($l['expiredate'] ?? ''),
+            'account'   => (string)$l['accountname'],
+        ];
+    }
+
+    $total = farm_cents($p['totalamount']);
+    $paid  = farm_cents($p['paidamount']);
+
+    return ['success' => true, 'data' => [
+        'purchase' => [
+            'id'           => (int)$p['id'],
+            'purchasedate' => (string)$p['purchasedate'],
+            'suppliername' => (string)$p['suppliername'],
+            'reference'    => (string)($p['reference'] ?? ''),
+            'note'         => (string)($p['note'] ?? ''),
+            'paidfrom'     => (string)$p['paidfromname'],
+            'payable'      => (string)$p['payablename'],
+            'total'        => farm_money($total),
+            'paid'         => farm_money($paid),
+            'balance'      => farm_money(max(0, $total - $paid)),
+            'status'       => farm_status($total, $paid),
+        ],
+        'lines' => $lines,
+    ]];
+}
+
+/** Values to fill the Purchase Raw Materials modal in edit mode. */
+function farm_purchase_edit(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT rawmaterialpurchaseid, supplierid, purchasedate, reference, note, paidamount, paidfromaccountid, payableaccountid
+        FROM rawmaterialpurchases WHERE rawmaterialpurchaseid = :i');
+    $st->execute(['i' => $id]);
+    $p = $st->fetch(PDO::FETCH_ASSOC);
+    if ($p === false) {
+        throw new FarmFail('Purchase not found. Refresh the page.', '');
+    }
+
+    $st = $pdo->prepare('SELECT rawmaterialid, quantity, costeach, expiredate, debitaccountid FROM rawmaterialpurchaseitems
+        WHERE rawmaterialpurchaseid = :i ORDER BY rawmaterialpurchaseitemid');
+    $st->execute(['i' => $id]);
+    $items = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $items[] = [
+            'rawmaterialid'  => (int)$l['rawmaterialid'],
+            'quantity'       => dt_qty($l['quantity']),
+            'costeach'       => farm_dec($l['costeach']),
+            'expiredate'     => (string)($l['expiredate'] ?? ''),
+            'debitaccountid' => (int)$l['debitaccountid'],
+        ];
+    }
+
+    return ['success' => true, 'data' => [
+        'purchase' => [
+            'id'                => (int)$p['rawmaterialpurchaseid'],
+            'supplierid'        => (int)$p['supplierid'],
+            'purchasedate'      => (string)$p['purchasedate'],
+            'reference'         => (string)($p['reference'] ?? ''),
+            'note'              => (string)($p['note'] ?? ''),
+            'paidamount'        => farm_dec($p['paidamount']),
+            'paidfromaccountid' => (int)($p['paidfromaccountid'] ?? 0),
+            'payableaccountid'  => (int)($p['payableaccountid'] ?? 0),
+        ],
+        'items' => $items,
+    ]];
+}
+
+/** Delete one purchase: its lines (cascade) and its journal entry go with it, in one transaction. */
+function farm_purchase_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    try {
+        farm_run($pdo, static function () use ($pdo, $id): void {
+            $st = $pdo->prepare('SELECT supplierid FROM rawmaterialpurchases WHERE rawmaterialpurchaseid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $supplierId = $st->fetchColumn();
+            if ($supplierId === false) {
+                throw new FarmFail('Purchase not found. Refresh the page.', '');
+            }
+            $st = $pdo->prepare('SELECT name FROM suppliers WHERE supplierid = :s');
+            $st->execute(['s' => $supplierId]);
+            $name = (string)($st->fetchColumn() ?: '');
+
+            farm_journal_delete($pdo, $id);
+            $pdo->prepare('DELETE FROM rawmaterialpurchaseitems WHERE rawmaterialpurchaseid = :i')->execute(['i' => $id]);
+            $pdo->prepare('DELETE FROM rawmaterialpurchases WHERE rawmaterialpurchaseid = :i')->execute(['i' => $id]);
+            farm_log($pdo, 'Delete', "Raw material purchase deleted: #$id $name");
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {
+            throw new FarmFail('Cannot delete: the purchase is used in other records.', '');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Raw material purchase #' . $id . ' deleted.'];
+}
+
+function farm_handle_post(): never
+{
+    if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
+        farm_reply(['success' => false, 'message' => 'Invalid security token. Refresh the page.'], 403);
+    }
+    $action = (string)($_POST['action'] ?? '');
+
+    try {
+        $pdo = dt_pdo();
+        farm_reply(match ($action) {
+            'supplierposition' => farm_supplier_position_action($pdo),
+            'suppliersave'     => farm_supplier_save($pdo),
+            'materialsave'     => farm_material_save($pdo),
+            'materialdelete'   => farm_material_delete($pdo),
+            'purchasesave'     => farm_purchase_save($pdo),
+            'purchaseslist'    => farm_purchases_list($pdo),
+            'purchaseget'      => farm_purchase_get($pdo),
+            'purchaseedit'     => farm_purchase_edit($pdo),
+            'purchaseupdate'   => farm_purchase_update($pdo),
+            'purchasedelete'   => farm_purchase_delete($pdo),
+            default            => ['success' => false, 'message' => 'Unknown action.'],
+        });
+    } catch (FarmFail $e) {
+        farm_reply(['success' => false, 'message' => $e->getMessage(), 'field' => $e->field]);
+    } catch (Throwable $e) {
+        error_log('[farms ' . $action . '] ' . $e->getMessage());
+        farm_reply(['success' => false, 'message' => 'Server error. Please try again.'], 500);
+    }
+}
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    farm_handle_post();
+}
+
+/** Company profile for the purchase sheet (defaults when the row or table is missing). */
+function farm_company_profile(PDO $pdo, string $defaultName): array
+{
+    $out = ['name' => $defaultName, 'phone' => '', 'email' => '', 'address' => '', 'logo' => ''];
+    try {
+        $row = $pdo->query('SELECT companyname, phone, email, address, logofile FROM companyprofile WHERE companyprofileid = 1')->fetch(PDO::FETCH_ASSOC);
+    } catch (Throwable $e) {
+        error_log('[farms company profile] ' . $e->getMessage());
+
+        return $out;
+    }
+    if (!is_array($row)) {
+        return $out;
+    }
+    $out['name']    = trim((string)$row['companyname']) !== '' ? (string)$row['companyname'] : $defaultName;
+    $out['phone']   = (string)($row['phone'] ?? '');
+    $out['email']   = (string)($row['email'] ?? '');
+    $out['address'] = (string)($row['address'] ?? '');
+    $rel            = (string)($row['logofile'] ?? '');
+    if (preg_match(FARM_CO_LOGO_RE, $rel) === 1 && is_file(__DIR__ . '/../' . $rel)) {
+        $out['logo'] = '../uploads/company/' . rawurlencode(basename($rel));
+    }
+
+    return $out;
+}
+
+/* Page data: everything below comes from the database. */
+$pdo          = dt_pdo();
+$rmpSuppliers = $pdo->query("SELECT supplierid, name FROM suppliers WHERE LOWER(name) <> 'none' ORDER BY name")->fetchAll(PDO::FETCH_KEY_PAIR);
+$rmRows       = $pdo->query('SELECT rawmaterialid, rawmaterialname, unit, availablequantity, purchasecost FROM rawmaterialstock ORDER BY rawmaterialname')->fetchAll(PDO::FETCH_ASSOC);
+$rmpMaterials = array_column($rmRows, 'rawmaterialname', 'rawmaterialid');
+$rmpUnits     = array_column($rmRows, 'unit', 'rawmaterialid');
+$farmAccounts = farm_accounts($pdo);
+$rmpInventory = $farmAccounts['inventory'];
+$rmpPaidFrom  = $farmAccounts['paidfrom'];
+$rmpPayable   = $farmAccounts['payable'];
+$farmCsrf     = dt_csrf_token();
+
+// Raw Materials table rows (one value per field) and the id of each row
+$farmTabs['rm']['rows'] = array_map(static fn (array $r): array => [$r['rawmaterialname'], $r['unit']], $rmRows);
+$farmTabs['rm']['ids']  = array_map('intval', array_column($rmRows, 'rawmaterialid'));
+$farmTabs['rm']['extras'] = array_map(static fn (array $r): array => [
+    [(float)$r['availablequantity'], dt_qty($r['availablequantity']) . ' ' . $r['unit']],
+    [(float)$r['availablequantity'] > 0 ? (float)$r['purchasecost'] / (float)$r['availablequantity'] : 0.0, '$' . number_format((float)$r['availablequantity'] > 0 ? (float)$r['purchasecost'] / (float)$r['availablequantity'] : 0.0, 2)],
+    [(float)$r['purchasecost'], '$' . number_format((float)$r['purchasecost'], 2)],
+], $rmRows);
+
 $userName   = trim((string)($_SESSION['name'] ?? ''));
 $userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
 $initial    = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'A';
@@ -428,6 +1320,8 @@ $agencyName = 'Bushra Farming and Livestock';
 $logoutUrl  = '../index.php';
 $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $csrfField  = dt_csrf_field();
+$co         = farm_company_profile($pdo, $agencyName);
+$cfg        = ['farm' => $co['name'], 'logo' => $co['logo'] !== '' ? $co['logo'] : $logoUrl, 'phone' => $co['phone'], 'email' => $co['email'], 'address' => $co['address']];
 
 /* Sidebar and user menu: same entries and permission ids as livestock.php. Row: key, label, icon, menu id, page, submenu links (label, page, submenu id). */
 $bfMenu = [
@@ -658,7 +1552,8 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                         <thead>
                           <tr>
                             <th class="px60">#</th>
-                            <?php foreach ($t['fields'] as $f): ?><th><?= dt_e($f[1]) ?></th><?php endforeach; ?>
+                            <?php foreach ($t['fields'] as $f): if (in_array($f[0], $t['hideCols'] ?? [], true)) { continue; } ?><th><?= dt_e($f[1]) ?></th><?php endforeach; ?>
+                            <?php foreach ($t['extraCols'] ?? [] as $c): ?><th class="text-right"><?= dt_e($c) ?></th><?php endforeach; ?>
                             <th class="px-act text-center">Action</th>
                           </tr>
                         </thead>
@@ -666,9 +1561,10 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                           <?php foreach ($t['rows'] as $i => $row):
                               $vals = [];
                               foreach ($t['fields'] as $k => $f) { $vals[$f[0]] = $row[$k]; } ?>
-                            <tr data-vals="<?= dt_e(json_encode($vals, $jsonFlags)) ?>">
+                            <tr data-id="<?= (int)($t['ids'][$i] ?? 0) ?>" data-vals="<?= dt_e(json_encode($vals, $jsonFlags)) ?>">
                               <td><?= $i + 1 ?></td>
                               <?php foreach ($t['fields'] as $k => $f):
+                                  if (in_array($f[0], $t['hideCols'] ?? [], true)) { continue; }
                                   $isStatus = in_array($f[0], ['status', 'stage'], true);
                                   $right    = in_array($f[2], ['number', 'money'], true); ?>
                                 <td<?= $right ? ' class="text-right"' : '' ?>>
@@ -678,6 +1574,9 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                                     <?= dt_e(dt_cell($f, $row[$k])) ?>
                                   <?php endif; ?>
                                 </td>
+                              <?php endforeach; ?>
+                              <?php foreach ($t['extras'][$i] ?? [] as $cell): ?>
+                                <td class="text-right" data-order="<?= dt_e($cell[0]) ?>"><?= dt_e($cell[1]) ?></td>
                               <?php endforeach; ?>
                               <td>
                                 <button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit <?= dt_e($t['noun']) ?>"><i class="fas fa-edit" aria-hidden="true"></i></button>
@@ -730,7 +1629,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
               <?php elseif ($f[2] === 'date'): ?>
                 <input type="date" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>"<?= $f[4] ? ' required' : '' ?>>
               <?php else: ?>
-                <input type="text" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>" maxlength="<?= $f[0] === 'rawmaterialtype' ? '100' : '150' ?>"<?= $placeholder !== '' ? ' placeholder="' . dt_e($placeholder) . '"' : '' ?><?= $f[4] ? ' required' : '' ?>>
+                <input type="text" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>" maxlength="<?= (int)($f[6] ?? 150) ?>"<?= $placeholder !== '' ? ' placeholder="' . dt_e($placeholder) . '"' : '' ?><?= $f[4] ? ' required' : '' ?>>
               <?php endif; ?>
               <div class="invalid-feedback"><?= dt_e($f[1]) ?> is required.</div>
             </div>
@@ -762,6 +1661,283 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     </div>
   </div>
 <?php endforeach; ?>
+
+<!-- ===================== Purchase Raw Materials modal (also used to edit a purchase) ===================== -->
+<div class="modal fade" id="modal-rmp" tabindex="-1" role="dialog" aria-labelledby="modalTitle-rmp" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-rmp" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-rmp">Purchase Raw Materials</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+
+        <div class="form-row">
+          <div class="col-12 order-last rmp-quick">
+            <div class="rmp-panel" id="rmpSupPanel" hidden>
+              <div class="rmp-panel-title">New supplier</div>
+              <div class="form-row">
+                <div class="form-group col-md-4">
+                  <label for="rmpSupName">Supplier name <span class="req">*</span></label>
+                  <input type="text" class="form-control" id="rmpSupName" data-key="name" maxlength="150">
+                  <div class="invalid-feedback"></div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="rmpSupContact">Contact</label>
+                  <input type="text" class="form-control" id="rmpSupContact" data-key="contact" maxlength="50">
+                  <div class="invalid-feedback"></div>
+                </div>
+                <div class="form-group col-md-5">
+                  <label for="rmpSupAddress">Address</label>
+                  <input type="text" class="form-control" id="rmpSupAddress" data-key="address" maxlength="255">
+                  <div class="invalid-feedback"></div>
+                </div>
+              </div>
+              <button type="button" class="btn btn-success btn-sm rmp-save"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+              <button type="button" class="btn btn-secondary btn-sm rmp-cancel">Cancel</button>
+            </div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="rmp-supplier">Supplier <span class="req">*</span></label>
+            <div class="input-group">
+              <select class="form-control" id="rmp-supplier" required><?= dt_rmp_opts($rmpSuppliers, 'Select supplier') ?></select>
+              <div class="input-group-append">
+                <button type="button" class="btn btn-success" id="rmpSupAdd" title="Add new supplier" aria-label="Add new supplier"><i class="fas fa-plus" aria-hidden="true"></i></button>
+              </div>
+            </div>
+            <div class="rmp-balbox" id="rmpSupPos" aria-live="polite" hidden></div>
+            <div class="invalid-feedback">Supplier is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="rmp-date">Purchase Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="rmp-date" required>
+            <div class="invalid-feedback">Purchase Date is required.</div>
+          </div>
+          <div class="form-group col-md-5">
+            <label for="rmp-reference">Reference (supplier invoice no.)</label>
+            <input type="text" class="form-control" id="rmp-reference" maxlength="50">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="rmp-note">Note</label>
+          <input type="text" class="form-control" id="rmp-note" maxlength="255">
+        </div>
+
+        <h3 class="rmp-section">Purchased Items</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-lines">
+            <thead>
+              <tr>
+                <th>Raw Material <span class="req">*</span></th>
+                <th class="text-right">Quantity <span class="req">*</span></th>
+                <th class="text-right">Cost Each <span class="req">*</span></th>
+                <th class="text-right">Total Cost</th>
+                <th>Expire Date</th>
+                <th>Inventory Account <span class="req">*</span> <span class="badge rmp-dr">Debit</span></th>
+                <th class="text-center"><span class="sr-only">Remove</span></th>
+              </tr>
+            </thead>
+            <tbody id="rmpLines"></tbody>
+          </table>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="rmpAddLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Item</button>
+        <button type="button" class="btn btn-success btn-sm" id="rmpMatAdd"><i class="fas fa-seedling mr-1" aria-hidden="true"></i> New Raw Material</button>
+        <div class="rmp-quick">
+          <div class="rmp-panel mt-2" id="rmpMatPanel" hidden>
+            <div class="rmp-panel-title">New raw material</div>
+            <div class="form-group">
+              <label for="rmpMatName">Raw Material Name <span class="req">*</span></label>
+              <input type="text" class="form-control" id="rmpMatName" data-key="name" maxlength="150">
+              <div class="invalid-feedback"></div>
+            </div>
+            <div class="form-group">
+              <label for="rmpMatUnit">Unit <span class="req">*</span></label>
+              <input type="text" class="form-control" id="rmpMatUnit" data-key="unit" maxlength="30" placeholder="e.g. kg, litre, bag">
+              <div class="invalid-feedback"></div>
+            </div>
+            <button type="button" class="btn btn-success btn-sm rmp-save"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+            <button type="button" class="btn btn-secondary btn-sm rmp-cancel">Cancel</button>
+          </div>
+        </div>
+
+        <h3 class="rmp-section mt-4">Payment</h3>
+        <div class="form-row">
+          <div class="form-group col-md-3">
+            <label for="rmp-total">Total Amount</label>
+            <input type="text" class="form-control" id="rmp-total" value="0.00" readonly tabindex="-1">
+          </div>
+          <div class="form-group col-md-3">
+            <label for="rmp-paid">Paid Amount</label>
+            <input type="number" class="form-control" id="rmp-paid" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0.00">
+            <div class="invalid-feedback">Paid Amount cannot be below 0 or above the Total Amount.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="rmp-paidfrom">Paid From Account <span class="badge rmp-cr">Credit</span></label>
+            <select class="form-control" id="rmp-paidfrom"><?= dt_rmp_opts($rmpPaidFrom, 'Select account') ?></select>
+            <div class="invalid-feedback">Paid From Account is required when the paid amount is above 0.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="rmp-balance">Balance (Unpaid)</label>
+            <input type="text" class="form-control" id="rmp-balance" value="0.00" readonly tabindex="-1">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="rmp-payable">Payable Account (for the unpaid part) <span class="badge rmp-cr">Credit</span></label>
+            <select class="form-control" id="rmp-payable"><?= dt_rmp_opts($rmpPayable, 'Select account') ?></select>
+            <div class="invalid-feedback">Payable Account is required when a balance remains.</div>
+          </div>
+        </div>
+        <h3 class="rmp-section">Journal Entry Preview</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-journal">
+            <thead>
+              <tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr>
+            </thead>
+            <tbody id="rmpJournal"></tbody>
+            <tfoot>
+              <tr><th>Total</th><th class="text-right" id="rmp-dr-total">0.00</th><th class="text-right" id="rmp-cr-total">0.00</th></tr>
+            </tfoot>
+          </table>
+        </div>
+
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="rmpSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<template id="rmpLineTpl">
+  <tr class="rmp-line">
+    <td><select class="form-control rmp-mat" aria-label="Raw material"><?= dt_rmp_mat_opts($rmpMaterials, $rmpUnits, 'Select raw material') ?></select></td>
+    <td><div class="input-group"><input type="number" class="form-control rmp-qty" min="0" max="999999.9999" step="0.0001" inputmode="decimal" aria-label="Quantity"><div class="input-group-append"><span class="input-group-text rmp-unit" aria-label="Unit">unit</span></div></div></td>
+    <td><input type="number" class="form-control rmp-cost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" aria-label="Cost each"></td>
+    <td><input type="text" class="form-control rmp-total" value="0.00" readonly tabindex="-1" aria-label="Total cost"></td>
+    <td><input type="date" class="form-control rmp-exp" aria-label="Expire date"></td>
+    <td><select class="form-control rmp-acc" aria-label="Inventory account"><?= dt_rmp_opts($rmpInventory, 'Select account') ?></select></td>
+    <td class="text-center"><button type="button" class="btn btn-danger act-btn rmp-del" title="Remove item" aria-label="Remove item"><i class="fas fa-times" aria-hidden="true"></i></button></td>
+  </tr>
+</template>
+
+<!-- ===================== Purchases list modal ===================== -->
+<div class="modal fade" id="purchasesModal" tabindex="-1" role="dialog" aria-labelledby="purchasesModalTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="purchasesModalTitle">Purchases</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <table id="purchasesTable" class="table table-hover table-bordered">
+          <thead>
+            <tr>
+              <th class="px60">#</th>
+              <th class="px120">Date</th>
+              <th>Supplier</th>
+              <th class="px120">Reference</th>
+              <th class="px120">Total</th>
+              <th class="px120">Paid</th>
+              <th class="px140">Balance due</th>
+              <th class="px120">Stage</th>
+              <th class="px220 text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Purchase view modal (printable on A4) ===================== -->
+<div class="modal fade" id="purchaseViewModal" tabindex="-1" role="dialog" aria-labelledby="purchaseViewTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="purchaseViewTitle">Purchase</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="invoice-sheet" id="pvSheet">
+          <img class="inv-watermark" id="pvWatermark" alt="" aria-hidden="true" hidden>
+          <div class="inv-watermark inv-watermark-text" id="pvWatermarkText" aria-hidden="true" hidden></div>
+          <div class="inv-head">
+            <div class="inv-brand">
+              <img id="pvLogo" alt="Bushra Farming and Livestock logo" hidden>
+              <div><div class="inv-farm" id="pvFarm"></div><div class="inv-co"></div></div>
+            </div>
+            <div class="inv-title">
+              <h2>PURCHASE #<span id="pvNo"></span></h2>
+              <div>Date: <strong id="pvDate"></strong></div>
+            </div>
+          </div>
+
+          <div class="inv-meta">
+            <div><span class="lbl">Supplier</span><br><strong id="pvSupplier"></strong></div>
+            <div><span class="lbl">Reference</span><br><span id="pvRef"></span></div>
+            <div><span class="lbl">Paid from account</span><br><span id="pvAccount"></span></div>
+            <div><span class="lbl">Payable account</span><br><span id="pvPayable"></span></div>
+            <div><span class="lbl">Note</span><br><span id="pvNote"></span></div>
+          </div>
+
+          <div class="table-scroll">
+            <table id="pvLinesTable" class="table table-bordered inv-lines" aria-label="Purchase lines">
+              <thead>
+                <tr>
+                  <th class="px60">#</th>
+                  <th>Raw Material</th>
+                  <th class="px140 text-right">Quantity</th>
+                  <th class="px140 text-right">Unit Cost</th>
+                  <th class="px120">Expire Date</th>
+                  <th class="px140 text-right">Total Cost</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+
+          <div class="inv-totals" aria-live="polite">
+            <div class="inv-row"><span>Total</span><span id="pvTotal"></span></div>
+            <div class="inv-row"><span>Paid</span><span id="pvPaid"></span></div>
+            <div class="inv-row grand"><span>Balance due</span><span><strong id="pvBalance"></strong> <span class="badge" id="pvStatus"></span></span></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div class="inv-btns" id="pvBtns"></div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnPvEdit"><i class="fas fa-edit mr-1" aria-hidden="true"></i> Edit</button>
+        <button type="button" class="btn btn-danger btn-sm" id="btnPvDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Delete purchase confirmation modal ===================== -->
+<div class="modal fade" id="purchaseDeleteModal" tabindex="-1" role="dialog" aria-labelledby="purchaseDeleteTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="purchaseDeleteTitle">Delete Purchase</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p>Delete purchase <b id="pdNo"></b> from <b id="pdSupplier"></b>? This cannot be undone.</p>
+        <p class="helper-line mt-2">The raw materials it added come out of stock. Its journal entry is removed.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmPDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <a class="scroll-to-top" href="#main" aria-label="Back to top"><i class="fas fa-angle-up" aria-hidden="true"></i></a>
 
@@ -863,14 +2039,32 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 })();
 </script>
 
-<!-- ===================== Page JavaScript (design only: nothing is saved) ===================== -->
+<!-- ===================== Page JavaScript: Raw Materials (saved) ===================== -->
 <script nonce="<?= $n ?>">
     var TABS = <?= json_encode(array_map(static fn (array $t): array => [
         'title' => $t['title'], 'add' => $t['add'], 'noun' => $t['noun'],
         'keys'  => array_map(static fn (array $f): string => $f[0], $t['fields']),
     ], $farmTabs), $jsonFlags) ?>;
+    var CSRF = <?= json_encode($farmCsrf, $jsonFlags) ?>;
+    var CFG  = <?= json_encode($cfg, $jsonFlags) ?>;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
+
+    /** POST one action to this page; the server answers with JSON { success, message, ... }. */
+    function farmPost(data) {
+        data.csrf_token = CSRF;
+        return $.ajax({ url: 'farms.php', type: 'POST', data: data, dataType: 'json' })
+            .fail(function (xhr) {
+                toastr.error((xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.');
+            });
+    }
+    function farmReload() { setTimeout(function () { window.location.reload(); }, 700); }
+
+    function esc(s) { return $('<div>').text(s == null ? '' : s).html(); }
+    function fmMoney(v) {
+        var n = Number(v) || 0;
+        return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
 
     $(window).on('scroll', function () { $('.scroll-to-top').toggle($(this).scrollTop() > 100); });
     $('.scroll-to-top').on('click', function (e) { e.preventDefault(); $('html, body').animate({ scrollTop: 0 }, 400); });
@@ -902,29 +2096,48 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     // Tables inside hidden tabs need their column widths recalculated when the tab opens
     $('a[data-toggle="tab"]').on('shown.bs.tab', function () { $.each(DT, function (p, t) { t.columns.adjust(); }); });
 
-    /* ---------- Add / Edit modal ---------- */
-    function clearInvalid(p) { $('#form-' + p + ' .form-control').removeClass('is-invalid'); }
+    /* Refresh the Raw Materials table (available quantity and purchase cost) without reloading the page */
+    function farmRefreshStock() {
+      $.ajax({ url: 'farms.php', type: 'GET', dataType: 'html', cache: false }).done(function (html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        if (!doc.getElementById('tbl-rm')) { return; }
+        var trs = doc.querySelectorAll('#tbl-rm tbody tr'), nodes = [], i;
+        for (i = 0; i < trs.length; i++) { nodes.push(document.importNode(trs[i], true)); }
+        DT.rm.clear().rows.add(nodes).draw(false);
+      });
+    }
 
-    function openModal(p, vals) {
+    /* ---------- Add / Edit modal ---------- */
+    function clearInvalid(p) {
+      $('#form-' + p + ' .form-control').removeClass('is-invalid');
+      // put back the default "is required" text if a server message replaced it
+      $('#form-' + p + ' .invalid-feedback').each(function () {
+        var m = $(this).data('msg');
+        if (m !== undefined) { $(this).text(m); }
+      });
+    }
+
+    function openModal(p, vals, id) {
       var form = $('#form-' + p)[0];
       form.reset();
       clearInvalid(p);
-      $('#' + p + '-id').val(vals ? 1 : 0);
+      $('#' + p + '-id').val(vals ? (id || 1) : 0);
       $.each(TABS[p].keys, function (i, k) { if (vals) { $('#' + p + '-' + k).val(vals[k]); } });
       $('#modalTitle-' + p).text(vals ? 'Edit ' + TABS[p].noun : TABS[p].add);
       $('#modal-' + p).modal('show');
     }
+    function rowId($tr) { return parseInt($tr.attr('data-id'), 10) || 0; }
 
     /* Only Raw Materials opens its modals for now; Work in Process and Finished Goods stay closed until their section */
-    $('.btn-add[data-p="rm"]').on('click', function () { openModal('rm', null); });
+    $('.btn-add[data-p="rm"]').on('click', function () { openModal('rm', null, 0); });
     $('#tbl-rm tbody').on('click', '.btn-edit', function () {
-      var p = $(this).closest('table').attr('data-p');
-      openModal(p, JSON.parse($(this).closest('tr').attr('data-vals')));
+      var $tr = $(this).closest('tr');
+      openModal('rm', JSON.parse($tr.attr('data-vals')), rowId($tr));
     });
     $('.modal').on('shown.bs.modal', function () { $(this).find('.form-control').first().trigger('focus'); });
     $('.farm-form .form-control').on('input change', function () { $(this).removeClass('is-invalid'); });
 
-    // Submit: client check of required fields only, then a design message (no request is sent)
+    // Submit: client check of required fields, then Raw Materials is saved on the server
     $('.farm-form').on('submit', function (e) {
       e.preventDefault();
       var p = $(this).attr('data-p'), ok = true;
@@ -933,20 +2146,676 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
         if ($.trim($(this).val()) === '') { $(this).addClass('is-invalid'); if (ok) { $(this).trigger('focus'); } ok = false; }
       });
       if (!ok) { return; }
-      toastr.info('Design only: nothing was saved.');
-      $('#modal-' + p).modal('hide');
+
+      if (p !== 'rm') {
+        toastr.info('Design only: nothing was saved.');
+        $('#modal-' + p).modal('hide');
+        return;
+      }
+
+      var $btn = $(this).find('[type="submit"]'), $name = $('#rm-rawmaterialname');
+      $btn.prop('disabled', true);
+      farmPost({ action: 'materialsave', id: $('#rm-id').val(), name: $.trim($name.val()), unit: $.trim($('#rm-unit').val()) }).done(function (res) {
+        if (!res.success) {
+          var $bad = res.field === 'unit' ? $('#rm-unit') : $name, $fb = $bad.next('.invalid-feedback');
+          if ($fb.data('msg') === undefined) { $fb.data('msg', $fb.text()); }
+          $fb.text(res.message);
+          $bad.addClass('is-invalid').trigger('focus');
+          toastr.error(res.message);
+          return;
+        }
+        toastr.success(res.message);
+        $('#modal-rm').modal('hide');
+        farmReload();
+      }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ---------- Purchase Raw Materials (new and edit) ---------- */
+    var rmpTpl = document.getElementById('rmpLineTpl');
+    var rmpEditId = 0, rmpBack = '', rmpOpening = false;
+
+    function rmpToday() {
+      var d = new Date();
+      return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    }
+    function rmpAddLine() {
+      var row = $(rmpTpl.content.firstElementChild.cloneNode(true));
+      $('#rmpLines').append(row);
+      return row;
+    }
+    function rmpRecalc() {
+      var total = 0;
+      $('#rmpLines .rmp-line').each(function () {
+        var q = parseFloat($(this).find('.rmp-qty').val()) || 0;
+        var c = parseFloat($(this).find('.rmp-cost').val()) || 0;
+        var t = Math.round((q * c + 1e-9) * 100) / 100;
+        $(this).find('.rmp-total').val(t.toFixed(2));
+        total += t;
+      });
+      total = Math.round(total * 100) / 100;
+      var paid = parseFloat($('#rmp-paid').val()) || 0;
+      $('#rmp-total').val(total.toFixed(2));
+      $('#rmp-balance').val((Math.round((total - paid) * 100) / 100).toFixed(2));
+    }
+    function rmpOpen() {
+      rmpEditId = 0; rmpBack = '';
+      $('#modalTitle-rmp').text('Purchase Raw Materials');
+      $('#form-rmp')[0].reset();
+      $('#form-rmp .is-invalid').removeClass('is-invalid');
+      $('#rmpLines').empty();
+      rmpAddLine();
+      $('#rmp-date').val(rmpToday());
+      rmpRecalc();
+      $('#modal-rmp').modal('show');
+    }
+
+    // Select a value; an unknown value (for example an account no longer in the list) leaves the select empty
+    function rmpSet($el, v) {
+      $el.val(v == null || v === 0 || v === '0' ? '' : String(v));
+      if ($el.val() === null) { $el.val(''); }
+    }
+
+    function rmpFillLine(it) {
+      var r = rmpAddLine();
+      rmpSet(r.find('.rmp-mat'), it.rawmaterialid);
+      r.find('.rmp-mat').trigger('change');            // shows the unit beside Quantity
+      r.find('.rmp-qty').val(it.quantity);
+      r.find('.rmp-cost').val(it.costeach);
+      r.find('.rmp-exp').val(it.expiredate || '');
+      rmpSet(r.find('.rmp-acc'), it.debitaccountid);
+    }
+
+    // Edit mode: the same modal, filled with the saved purchase
+    function openPurchaseEdit(id, back) {
+      if (rmpOpening) { return; }
+      rmpOpening = true;
+      farmPost({ action: 'purchaseedit', id: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var p = res.data.purchase;
+        rmpEditId = id; rmpBack = back || '';
+        $('#modalTitle-rmp').text('Edit Raw Material Purchase #' + id);
+        $('#form-rmp')[0].reset();
+        $('#form-rmp .is-invalid').removeClass('is-invalid');
+        $('#rmpLines').empty();
+        rmpSet($('#rmp-supplier'), p.supplierid);
+        $('#rmp-date').val(p.purchasedate);
+        $('#rmp-reference').val(p.reference);
+        $('#rmp-note').val(p.note);
+        $.each(res.data.items, function (i, it) { rmpFillLine(it); });
+        $('#rmp-paid').val(p.paidamount);
+        rmpSet($('#rmp-paidfrom'), p.paidfromaccountid);
+        rmpSet($('#rmp-payable'), p.payableaccountid);
+        rmpRecalc();
+        $('#form-rmp').trigger('change');               // refreshes the journal entry preview
+        gotoModal('#modal-rmp');
+      }).always(function () { rmpOpening = false; });
+    }
+
+    $('#rmPurchase').on('click', rmpOpen);
+    $('#rmpAddLine').on('click', function () { rmpAddLine().find('.rmp-mat').trigger('focus'); });
+    $('#rmpLines').on('input change', '.rmp-qty, .rmp-cost', rmpRecalc);
+    $('#rmp-paid').on('input change', rmpRecalc);
+    // The unit of the chosen raw material shows beside Quantity
+    $('#rmpLines').on('change', '.rmp-mat', function () {
+      $(this).closest('tr').find('.rmp-unit').text($(this).find('option:selected').attr('data-unit') || 'unit');
+    });
+    $('#form-rmp').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+    $('#rmpLines').on('click', '.rmp-del', function () {
+      if ($('#rmpLines .rmp-line').length === 1) { toastr.warning('A purchase needs at least one item.'); return; }
+      $(this).closest('tr').remove();
+      rmpRecalc();
+    });
+
+    $('#form-rmp').on('submit', function (e) {
+      e.preventDefault();
+      var ok = true, first = null;
+      function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+      $(this).find('.is-invalid').removeClass('is-invalid');
+
+      if ($('#rmp-supplier').val() === '') { bad($('#rmp-supplier')); }
+      if ($('#rmp-date').val() === '')     { bad($('#rmp-date')); }
+
+      var items = [];
+      $('#rmpLines .rmp-line').each(function () {
+        var r = $(this), q = parseFloat(r.find('.rmp-qty').val()), c = parseFloat(r.find('.rmp-cost').val());
+        if (r.find('.rmp-mat').val() === '') { bad(r.find('.rmp-mat')); }
+        if (!(q > 0))                        { bad(r.find('.rmp-qty')); }
+        if (isNaN(c) || c < 0)               { bad(r.find('.rmp-cost')); }
+        if (r.find('.rmp-acc').val() === '') { bad(r.find('.rmp-acc')); }
+        items.push({
+          rawmaterialid: r.find('.rmp-mat').val(), quantity: r.find('.rmp-qty').val(), costeach: r.find('.rmp-cost').val(),
+          expiredate: r.find('.rmp-exp').val(), debitaccountid: r.find('.rmp-acc').val()
+        });
+      });
+
+      var total = parseFloat($('#rmp-total').val()) || 0, paid = parseFloat($('#rmp-paid').val());
+      if (isNaN(paid) || paid < 0 || paid > total) {
+        bad($('#rmp-paid'));
+      } else {
+        if (paid > 0 && $('#rmp-paidfrom').val() === '')       { bad($('#rmp-paidfrom')); }
+        if (total - paid > 0 && $('#rmp-payable').val() === '') { bad($('#rmp-payable')); }
+      }
+
+      if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+
+      var editing = rmpEditId > 0, data = {
+        action: editing ? 'purchaseupdate' : 'purchasesave',
+        supplierid: $('#rmp-supplier').val(),
+        purchasedate: $('#rmp-date').val(),
+        reference: $.trim($('#rmp-reference').val()),
+        note: $.trim($('#rmp-note').val()),
+        paidamount: $('#rmp-paid').val(),
+        paidfromaccountid: $('#rmp-paidfrom').val(),
+        payableaccountid: $('#rmp-payable').val(),
+        items: JSON.stringify(items)
+      };
+      if (editing) { data.id = rmpEditId; }
+
+      var $btn = $('#rmpSubmit');
+      $btn.prop('disabled', true);
+      farmPost(data).done(function (res) {
+        if (!res.success) {
+          if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+          toastr.error(res.message);
+          return;
+        }
+        toastr.success(res.message);
+        afterChange();
+        if (editing) {
+          var back = rmpBack;
+          rmpBack = '';
+          openPurchaseView(res.id, back === '#purchaseViewModal' ? PVBACK : back);   // back to the view or the list, refreshed
+        } else {
+          $('#modal-rmp').modal('hide');
+        }
+      }).always(function () { $btn.prop('disabled', false); });
     });
 
     /* ---------- Delete modal ---------- */
     $('#tbl-rm tbody').on('click', '.btn-del', function () {
-      var p = $(this).closest('table').attr('data-p'), vals = JSON.parse($(this).closest('tr').attr('data-vals'));
-      $('#delName-' + p).text(vals[TABS[p].keys[0]]);
-      $('#del-' + p).modal('show');
+      var $tr = $(this).closest('tr'), vals = JSON.parse($tr.attr('data-vals'));
+      $('#del-rm').data('id', rowId($tr));
+      $('#delName-rm').text(vals[TABS.rm.keys[0]]);
+      $('#del-rm').modal('show');
     });
     $('.btn-confirm-del').on('click', function () {
-      var p = $(this).attr('data-p');
-      toastr.info('Design only: nothing was deleted.');
-      $('#del-' + p).modal('hide');
+      var p = $(this).attr('data-p'), $btn = $(this);
+      if (p !== 'rm') {
+        toastr.info('Design only: nothing was deleted.');
+        $('#del-' + p).modal('hide');
+        return;
+      }
+      $btn.prop('disabled', true);
+      farmPost({ action: 'materialdelete', id: $('#del-rm').data('id') }).done(function (res) {
+        $('#del-rm').modal('hide');
+        if (!res.success) { toastr.error(res.message); return; }
+        toastr.success(res.message);
+        farmReload();
+      }).always(function () { $btn.prop('disabled', false); });
+    });
+</script>
+
+<!-- ===================== Quick add (supplier, raw material), supplier balance, modal back navigation ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var seq = 0;
+
+    function loadBalance() {
+        var id = $('#rmp-supplier').val(), $box = $('#rmpSupPos'), my = ++seq;
+        if (!id) { $box.prop('hidden', true).empty(); return; }
+        $box.prop('hidden', false).text('Loading supplier balance...');
+        // In edit mode the purchase being edited is not counted in the balance
+        farmPost({ action: 'supplierposition', supplierid: id, purchaseid: rmpEditId || 0 }).done(function (res) {
+            if (my !== seq) { return; }
+            if (!res.success) { $box.text(res.message); return; }
+            var d = res.data;
+            var cls = d.status === 'Payable' ? 'st-expired' : (d.status === 'Receivable' ? 'st-soon' : 'st-active');
+            $box.empty().append($('<span class="badge">').addClass(cls).text(d.status === 'Settled' ? 'Settled' : d.status + ' ' + d.amount));
+            $.each([['Payable (we owe)', d.payable], ['Receivable (supplier owes us)', d.receivable], ['Advance balance', d.advance]], function (i, row) {
+                $box.append($('<span class="rmp-balline">').text(row[0] + ': ').append($('<strong>').text(row[1])));
+            });
+            if (d.partial) {
+                $box.append($('<span class="rmp-balline text-danger">').text('Some records could not be read. This balance may be incomplete.'));
+            }
+        }).fail(function () {
+            if (my === seq) { $box.text('The supplier balance could not be loaded.'); }
+        });
+    }
+
+    function quickAdd(button, panel, action, done) {
+        var $panel = $(panel), busy = false;
+        $(button).on('click', function () {
+            var open = $panel.prop('hidden');
+            $panel.find('input').val('').removeClass('is-invalid');
+            $panel.prop('hidden', !open);
+            if (open) { $panel.find('input').first().trigger('focus'); }
+        });
+        $panel.on('click', '.rmp-cancel', function () { $panel.prop('hidden', true); });
+        $panel.on('click', '.rmp-save', function () {
+            if (busy) { return; }
+            var $btn = $(this), $name = $panel.find('[data-key="name"]'), data = { action: action };
+            $panel.find('input').removeClass('is-invalid').each(function () {
+                data[$(this).attr('data-key')] = $.trim($(this).val());
+            });
+            if (!data.name) {
+                $name.addClass('is-invalid').trigger('focus').next('.invalid-feedback').text('Name is required.');
+                return;
+            }
+            busy = true;
+            $btn.prop('disabled', true);
+            farmPost(data).done(function (res) {
+                if (!res.success) {
+                    $panel.find('[data-key="' + res.field + '"]').addClass('is-invalid').next('.invalid-feedback').text(res.message);
+                    toastr.error(res.message);
+                    return;
+                }
+                $panel.prop('hidden', true);
+                toastr.success(res.message);
+                done(res);
+            }).always(function () { busy = false; $btn.prop('disabled', false); });
+        });
+    }
+
+    quickAdd('#rmpSupAdd', '#rmpSupPanel', 'suppliersave', function (res) {
+        $('#rmp-supplier').append(new Option(res.name, res.id)).val(String(res.id)).trigger('change');
+    });
+
+    // A raw material added here is saved already: the Raw Materials table behind refreshes at once
+    quickAdd('#rmpMatAdd', '#rmpMatPanel', 'materialsave', function (res) {
+        farmRefreshStock();
+        // Future lines (template) and lines already on screen
+        function matOption() { var o = new Option(res.name, res.id); o.setAttribute('data-unit', res.unit || ''); return o; }
+        document.getElementById('rmpLineTpl').content.querySelector('.rmp-mat').add(matOption());
+        $('#rmpLines .rmp-mat').each(function () { this.add(matOption()); });
+        var $empty = $('#rmpLines .rmp-mat').filter(function () { return !this.value; }).first();
+        if (!$empty.length) { $empty = rmpAddLine().find('.rmp-mat'); }
+        $empty.val(String(res.id)).trigger('change').trigger('focus');
+    });
+
+    $('#rmp-supplier').on('change', loadBalance);
+
+    // Enter inside a panel saves the panel, never the purchase form
+    $('#form-rmp').on('keydown', '.rmp-quick input', function (e) {
+        if (e.key !== 'Enter') { return; }
+        e.preventDefault();
+        $(this).closest('.rmp-panel').find('.rmp-save').trigger('click');
+    });
+
+    $('#modal-rmp')
+        .on('show.bs.modal', function () {
+            seq++;
+            $('#rmpSupPanel, #rmpMatPanel').prop('hidden', true);
+            $('#rmpSupPos').prop('hidden', true).empty();
+        })
+        .on('shown.bs.modal', function () {
+            if (rmpEditId > 0) { loadBalance(); }
+            $('#rmp-supplier').trigger('focus');
+        })
+        // Closed or cancelled: go back to the modal it was opened from (navigation to another modal is handled by gotoModal)
+        .on('hidden.bs.modal', function () {
+            if (navigating) { return; }
+            var b = rmpBack;
+            rmpBack = '';
+            if (b) { $(b).modal('show'); }
+        });
+})();
+</script>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+
+    function cents(value) { return Math.round((parseFloat(value) || 0) * 100); }
+    function money(c) { return (c / 100).toFixed(2); }
+    function accountName(select) {
+        return select.value ? select.options[select.selectedIndex].text : 'Account not selected';
+    }
+    function addRow(name, debit, credit) {
+        $('#rmpJournal').append($('<tr>').append(
+            $('<td>').toggleClass('rmp-credit-name', credit > 0).text(name),
+            $('<td class="text-right">').text(debit > 0 ? money(debit) : ''),
+            $('<td class="text-right">').text(credit > 0 ? money(credit) : '')
+        ));
+    }
+
+    function render() {
+        var debits = {}, debitTotal = 0, creditTotal = 0;
+        $('#rmpLines .rmp-line').each(function () {
+            var amount = cents($(this).find('.rmp-total').val());
+            if (amount <= 0) { return; }
+            var name = accountName($(this).find('.rmp-acc')[0]);
+            debits[name] = (debits[name] || 0) + amount;
+        });
+
+        $('#rmpJournal').empty();
+        $.each(debits, function (name, amount) {
+            addRow(name, amount, 0);
+            debitTotal += amount;
+        });
+
+        var paid = cents($('#rmp-paid').val());
+        var unpaid = debitTotal - paid;
+        if (debitTotal === 0) {
+            $('#rmpJournal').append($('<tr>').append($('<td colspan="3">').text('Enter the items to see the entry.')));
+        } else if (paid < 0 || unpaid < 0) {
+            $('#rmpJournal').append($('<tr>').append($('<td colspan="3" class="text-danger">').text('Paid Amount cannot be below 0 or above the Total Amount.')));
+        } else {
+            if (paid > 0) { addRow(accountName($('#rmp-paidfrom')[0]), 0, paid); creditTotal += paid; }
+            if (unpaid > 0) { addRow(accountName($('#rmp-payable')[0]), 0, unpaid); creditTotal += unpaid; }
+        }
+
+        $('#rmp-dr-total').text(money(debitTotal));
+        $('#rmp-cr-total').text(money(creditTotal));
+    }
+
+    // Runs after the existing handlers have recalculated the totals
+    $('#form-rmp').on('input change click', render);
+    $('#modal-rmp').on('show.bs.modal', render);
+})();
+</script>
+
+<!-- ===================== Purchases: list, view / print / export, delete (same as livestock.php Purchases) ===================== -->
+<script nonce="<?= $n ?>">
+    /* ---------- Modal navigation: one modal at a time (Bootstrap 4 cannot stack), scroll lock and focus restored ---------- */
+    var navigating = false;
+    var lastFocus = null;
+
+    // Hide the modal that is open, then show the target (the "hidden" handlers of the hidden modal skip while navigating).
+    function gotoModal(toSel) {
+      var $cur = $('.modal').filter(function () { var m = $(this).data('bs.modal'); return $(this).hasClass('show') || !!(m && m._isShown); }).not(toSel).first();
+      if (!$cur.length) { $(toSel).modal('show'); return; }
+      navigating = true;
+      $cur.one('hidden.bs.modal', function () {
+        $(toSel).modal('show');
+        setTimeout(function () { navigating = false; }, 0);
+      });
+      $cur.modal('hide');
+    }
+
+    $(document).on('show.bs.modal', '.modal', function () {
+      if (navigating || $('.modal.show').length) { return; }
+      var ae = document.activeElement;
+      if (ae && ae !== document.body && !$(ae).closest('.modal').length) { lastFocus = ae; }
+    });
+    $(document).on('hidden.bs.modal', '.modal', function () {
+      if ($('.modal-backdrop').length || $('.modal.show').length) { $('body').addClass('modal-open'); return; }
+      if (navigating) { return; }
+      $('body').removeClass('modal-open').css('padding-right', '');
+      if (lastFocus && document.body.contains(lastFocus)) { try { lastFocus.focus(); } catch (e) {} }
+    });
+
+    var PV = { id: 0, data: null };
+    var PVBACK = '';
+    var pvLoading = false;
+    var pvDT = null;
+    var purchasesDT = null;
+
+    function statusCls(s) { return s === 'Paid' ? 'st-active' : (s === 'Partial' ? 'st-soon' : 'st-expired'); }
+
+    // After a purchase is saved, updated or deleted: fresh stock table and fresh list
+    function afterChange() {
+      farmRefreshStock();
+      if (purchasesDT) { purchasesDT.ajax.reload(null, false); }
+    }
+
+    /* ---------- Printing and PDF watermark ---------- */
+    function printDoc(cls) {
+      var done = function () {
+        $('body').removeClass(cls);
+        window.removeEventListener('afterprint', done);
+      };
+      window.addEventListener('afterprint', done);
+      $('body').addClass(cls);
+      window.print();
+    }
+
+    // Logo converted once to a data URL (same origin canvas) for the PDF watermark, text fallback
+    var WM = { url: '', ratio: 1, started: false };
+    function loadWatermark() {
+      if (WM.started || !CFG.logo) { return; }
+      WM.started = true;
+      var img = new Image();
+      img.onload = function () {
+        try {
+          if (!img.naturalWidth || !img.naturalHeight) { return; }
+          var c = document.createElement('canvas');
+          c.width = img.naturalWidth;
+          c.height = img.naturalHeight;
+          c.getContext('2d').drawImage(img, 0, 0);
+          WM.url = c.toDataURL('image/png');
+          WM.ratio = img.naturalHeight / img.naturalWidth;
+        } catch (e) { WM.url = ''; }
+      };
+      img.onerror = function () { WM.url = ''; };
+      img.src = CFG.logo;
+    }
+    function pdfWatermark(doc) {
+      doc.background = function (page, size) {
+        if (WM.url) {
+          var w = size.width * 0.6, h = w * WM.ratio;
+          return { image: WM.url, width: w, opacity: 0.08, absolutePosition: { x: (size.width - w) / 2, y: (size.height - h) / 2 } };
+        }
+        return { text: CFG.farm, alignment: 'center', bold: true, fontSize: 48, color: '#9d1d22', opacity: 0.08, margin: [40, size.height / 2 - 30, 40, 0] };
+      };
+    }
+
+    /* ---------- Purchases list modal ---------- */
+    var PEDIT_MSG = 'Edit this purchase';
+
+    function moneyCol(key) {
+      return {
+        data: key, className: 'text-right text-nowrap',
+        render: function (d, type) { return (type === 'sort' || type === 'type') ? Number(d) : fmMoney(d); }
+      };
+    }
+
+    function purchasesActions(row) {
+      var n = Number(row.id);
+      return '<button type="button" class="btn btn-info act-btn btn-pu-view" data-id="' + n + '" title="View / Print purchase" aria-label="View purchase #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-secondary act-btn btn-pu-edit" data-id="' + n + '" title="Edit purchase" aria-label="Edit purchase #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-pu-del" data-id="' + n + '" title="Delete purchase" aria-label="Delete purchase #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+
+    function initPurchasesTable() {
+      var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7], orthogonal: 'export' };
+      purchasesDT = $('#purchasesTable').DataTable({
+        ajax: {
+          url: 'farms.php', type: 'POST',
+          data: function (d) { d.action = 'purchaseslist'; d.csrf_token = CSRF; },
+          cache: false,
+          dataSrc: 'data',
+          error: function (xhr) { if (window.console) { console.warn('purchases list request failed (HTTP ' + (xhr && xhr.status) + ')'); } toastr.error('The purchases list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+        },
+        columns: [
+          { data: 'id' },
+          { data: 'purchasedate', className: 'text-nowrap' },
+          { data: 'suppliername', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'reference', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          moneyCol('total'), moneyCol('paid'), moneyCol('balance'),
+          {
+            data: 'status',
+            render: function (d, type) { return type === 'display' ? '<span class="badge ' + statusCls(d) + '">' + esc(d) + '</span>' : d; }
+          },
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return purchasesActions(row); } }
+        ],
+        order: [[0, 'desc']],
+        pageLength: 10,
+        lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" +
+             "<'table-scroll'tr>" +
+             "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        buttons: [
+          { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Purchases', exportOptions: exp },
+          { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Purchases', exportOptions: exp },
+          { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Purchases', filename: 'Purchases', exportOptions: exp },
+          { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Purchases', filename: 'Purchases', orientation: 'landscape', exportOptions: exp },
+          { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Purchases', exportOptions: exp }
+        ],
+        language: { search: 'Search:', searchPlaceholder: 'Search purchases...', emptyTable: 'No purchases found' }
+      });
+    }
+
+    $('#rmPurchases').on('click', function () { $('#purchasesModal').modal('show'); });
+    $('#purchasesModal').on('shown.bs.modal', function () {
+      if (!purchasesDT) { initPurchasesTable(); return; }
+      purchasesDT.ajax.reload(null, false);
+      purchasesDT.columns.adjust();
+    });
+    $('#purchasesTable tbody').on('click', '.btn-pu-view', function () { openPurchaseView(Number($(this).attr('data-id')), '#purchasesModal'); });
+    $('#purchasesTable tbody').on('click', '.btn-pu-edit', function () { openPurchaseEdit(Number($(this).attr('data-id')), '#purchasesModal'); });
+    $('#purchasesTable tbody').on('click', '.btn-pu-del', function () {
+      var d = purchasesDT.row($(this).closest('tr')).data();
+      askPurchaseDelete(Number(d.id), d.suppliername, '#purchasesModal');
+    });
+
+    /* ---------- Purchase view modal ---------- */
+    function pvTitleText() { return 'Purchase #' + PV.id + ' - ' + CFG.farm; }
+    function pvHeaderText() {
+      var p = PV.data.purchase;
+      return 'Purchase #' + p.id + ' | Supplier: ' + p.suppliername + ' | Date: ' + p.purchasedate + (p.reference ? ' | Reference: ' + p.reference : '');
+    }
+    function pvTotalsText() {
+      var p = PV.data.purchase;
+      return 'Total ' + fmMoney(p.total) + ' | Paid ' + fmMoney(p.paid) + ' | Balance due ' + fmMoney(p.balance) + ' (' + p.status + ')';
+    }
+
+    function initPurchaseViewTable() {
+      var exp = { columns: ':visible' };
+      var q = function (t) { return '"' + String(t).replace(/"/g, '""') + '"'; };
+      pvDT = $('#pvLinesTable').DataTable({
+        data: [], paging: false, searching: false, info: false, ordering: false, autoWidth: false,
+        dom: 'Bt',
+        columns: [
+          { data: 'n' },
+          { data: 'name', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'quantity', className: 'text-right', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'costeach', className: 'text-right', render: function (d) { return fmMoney(d); } },
+          { data: 'expiredate', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'totalcost', className: 'text-right', render: function (d) { return fmMoney(d); } }
+        ],
+        buttons: [
+          { extend: 'copyHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy', exportOptions: exp,
+            title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
+          { extend: 'csvHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV', exportOptions: exp,
+            filename: function () { return 'Purchase-' + PV.id; },
+            customize: function (csv) { return q(pvTitleText()) + '\n' + q(pvHeaderText()) + '\n' + csv + '\n' + q(pvTotalsText()); } },
+          { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', exportOptions: exp,
+            filename: function () { return 'Purchase-' + PV.id; }, title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
+          { extend: 'pdfHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF', exportOptions: exp,
+            customize: function (doc) { pdfWatermark(doc); },
+            filename: function () { return 'Purchase-' + PV.id; }, title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
+          { text: '<i class="fas fa-print"></i> Print', className: 'btn btn-secondary btn-sm', action: function () { printDoc('pview-open'); } }
+        ],
+        language: { emptyTable: 'No lines' }
+      });
+      pvDT.buttons().container().appendTo('#pvBtns');
+    }
+
+    function coLine() {
+      var p = [];
+      if (CFG.phone) { p.push('Tel: ' + CFG.phone); }
+      if (CFG.email) { p.push(CFG.email); }
+      if (CFG.address) { p.push(CFG.address); }
+      return p.join(' | ');
+    }
+
+    function renderPurchaseView(data) {
+      var p = data.purchase;
+      PV.id = p.id;
+      PV.data = data;
+      $('#purchaseViewTitle').text('Purchase #' + p.id);
+      $('#pvFarm').text(CFG.farm);
+      $('#purchaseViewModal .inv-co').text(coLine());
+      if (CFG.logo) {
+        $('#pvLogo').attr('src', CFG.logo).prop('hidden', false);
+        $('#pvWatermarkText').prop('hidden', true);
+        $('#pvWatermark').off('error').on('error', function () {
+          $(this).prop('hidden', true);
+          $('#pvWatermarkText').text(CFG.farm).prop('hidden', false);
+        }).attr('src', CFG.logo).prop('hidden', false);
+        loadWatermark();
+      } else {
+        $('#pvWatermark').prop('hidden', true);
+        $('#pvWatermarkText').text(CFG.farm).prop('hidden', false);
+      }
+      $('#pvNo').text(p.id);
+      $('#pvDate').text(p.purchasedate);
+      $('#pvSupplier').text(p.suppliername);
+      $('#pvRef').text(p.reference || '-');
+      $('#pvAccount').text(p.paidfrom || '-');
+      $('#pvPayable').text(p.payable || '-');
+      $('#pvNote').text(p.note || '-');
+
+      if (!pvDT) { initPurchaseViewTable(); }
+      var rows = $.map(data.lines, function (l, i) {
+        return { n: i + 1, name: l.name, quantity: l.quantity + ' ' + l.unit, costeach: l.costeach, expiredate: l.expiredate || '-', totalcost: l.totalcost };
+      });
+      pvDT.clear().rows.add(rows).draw(false);
+
+      $('#pvTotal').text(fmMoney(p.total));
+      $('#pvPaid').text(fmMoney(p.paid));
+      $('#pvBalance').text(fmMoney(p.balance));
+      $('#pvStatus').text(p.status).removeClass('st-active st-soon st-expired').addClass(statusCls(p.status));
+    }
+
+    function openPurchaseView(id, back) {
+      if (pvLoading) { return; }
+      pvLoading = true;
+      farmPost({ action: 'purchaseget', id: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        PVBACK = back || '';
+        renderPurchaseView(res.data);
+        gotoModal('#purchaseViewModal');
+      }).always(function () { pvLoading = false; });
+    }
+
+    $('#purchaseViewModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      $('body').removeClass('pview-open');
+      var b = PVBACK;
+      PVBACK = '';
+      if (b) { $(b).modal('show'); }
+    });
+    $('#btnPvEdit').on('click', function () { openPurchaseEdit(PV.id, '#purchaseViewModal'); });
+    $('#btnPvDelete').on('click', function () { askPurchaseDelete(PV.id, PV.data ? PV.data.purchase.suppliername : '', '#purchaseViewModal'); });
+
+    /* ---------- Delete purchase ---------- */
+    var delPur = { id: 0, back: '', done: false, busy: false };
+
+    function askPurchaseDelete(id, name, back) {
+      delPur = { id: id, back: back || '', done: false, busy: false };
+      $('#pdNo').text('#' + id);
+      $('#pdSupplier').text(name || '');
+      gotoModal('#purchaseDeleteModal');
+    }
+
+    $('#purchaseDeleteModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      var t = delPur.back;
+      if (delPur.done && t === '#purchaseViewModal') { t = PVBACK; PVBACK = ''; }   // the purchase is gone: skip its view
+      delPur.id = 0;
+      if (t) { $(t).modal('show'); }
+    });
+
+    $('#btnConfirmPDelete').on('click', function () {
+      if (delPur.busy || !delPur.id) { return; }
+      delPur.busy = true;
+      var $btn = $(this).prop('disabled', true);
+      farmPost({ action: 'purchasedelete', id: delPur.id }).done(function (res) {
+        if (res.success) {
+          delPur.done = true;
+          toastr.success(res.message);
+          afterChange();
+        } else {
+          toastr.error(res.message);
+        }
+        $('#purchaseDeleteModal').modal('hide');
+      }).fail(function () {
+        $('#purchaseDeleteModal').modal('hide');
+      }).always(function () {
+        delPur.busy = false;
+        $btn.prop('disabled', false);
+      });
     });
 </script>
 </body>
