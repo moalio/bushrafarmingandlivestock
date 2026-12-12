@@ -15,7 +15,14 @@ declare(strict_types=1);
  *                               (tables `rawmaterialpurchases`, `rawmaterialpurchaseitems`, journal entry)
  *                               + Purchases (list, view / print / export, edit, delete), same as livestock.php Purchases
  *                               + Adjustments (table `rawmaterialadjustments`, journal entry): list, add, edit, delete
- *   Work in Process (prefix wp)   tab only, its Add button does not open yet
+ *   Work in Process (prefix wp) SAVES to the database (table `workinprocessbatches`):
+ *                               add, edit, delete of the batch header (Batch Name, Start Date, Expected Output, Note).
+ *                               Status is always Open for now. Batch No is shown as WIP-<id>, never stored.
+ *                               The table also shows Materials Cost, Other Costs and Total Cost of each batch,
+ *                               read from the view `workinprocesssummary` (tables `workinprocessmaterials` and
+ *                               `workinprocesscosts`). They show 0.00 until the next sections write to those tables.
+ *                               A batch that already has materials or costs cannot be deleted.
+ *                               NEXT SECTIONS (not here yet): materials used, other costs, transfer, close batch.
  *   Finished Goods (prefix fg)    tab only, its Add button does not open yet
  *
  * Raw material purchase journal (sourcetype 'rawmaterialpurchase'):
@@ -28,6 +35,8 @@ declare(strict_types=1);
  *   Decrease: Debit the loss account (Expense), Credit the inventory account.
  *   A Decrease uses the current average cost and can never be above the available quantity.
  *   Edit replaces the journal entry, Delete removes it. No entry is written when the total is 0.
+ *
+ * Work in Process batch: header only, so NO journal entry is written (an empty batch has no cost).
  *
  * LOGIN REQUIRED: signed-in user with the Farms permission (menu 13, submenu 1).
  * ---------------------------------------------------------------
@@ -143,9 +152,10 @@ function dt_icon(string $name): string
 }
 
 /* ================================================================
- * 2. TAB DATA (fields). Raw Materials rows come from the database (section 4).
- * Field: [key (= rawmaterials column), label, type (text|number|money|date|select), options (select only), required, placeholder]
+ * 2. TAB DATA (fields). Raw Materials and Work in Process rows come from the database (section 4).
+ * Field: [key (= table column), label, type (text|number|qty|money|date|select), options (select only), required, placeholder, max length (text only)]
  * A row is a list of values in the same order as the fields.
+ * Type qty = decimal quantity (up to 4 decimals), empty allowed when the field is not required.
  * ============================================================== */
 
 $farmTabs = [
@@ -170,15 +180,22 @@ $farmTabs = [
     'wp' => [
         'label' => 'Work in Process', 'icon' => 'fa-tasks', 'title' => 'Work in Process List', 'add' => 'Add Work in Process', 'noun' => 'Work in Process',
         'fields' => [
-            ['batch',    'Batch No',       'text',   [], true],
-            ['product',  'Product',        'text',   [], true],
-            ['started',  'Start Date',     'date',   [], true],
-            ['qty',      'Quantity',       'number', [], true],
-            ['cost',     'Cost So Far',    'money',  [], true],
-            ['stage',    'Stage',          'select', ['Planned', 'Planting', 'Growing', 'Harvesting', 'Processing'], true],
+            ['batchname',      'Batch Name',      'text', [], true,  'e.g. Galley Batch #1 - Dec 2026'],
+            ['startdate',      'Start Date',      'date', [], true],
+            ['enddate',        'End Date',        'date', [], false],
+            ['expectedoutput', 'Expected Output', 'qty',  [], false],
+            ['unit',           'Unit',            'text', [], false, 'e.g. bag, kg', 30],
+            ['note',           'Note',            'text', [], false, '', 255],
         ],
         'rows' => [],
         'ids'  => [],
+        // Table-only columns: Batch No (WIP-<id>, never stored) after #, then the costs of the batch (view workinprocesssummary)
+        // and Status (badge) before Action. The note is only in the form.
+        'hideCols'  => ['unit', 'note'],
+        'prefixCol' => 'Batch No',
+        'extraCols' => ['Materials Cost', 'Other Costs', 'Total Cost', 'Status'],
+        'leftCols'  => ['Status'],
+        'extras'    => [],
     ],
     'fg' => [
         'label' => 'Finished Goods', 'icon' => 'fa-box-open', 'title' => 'Finished Goods List', 'add' => 'Add Finished Good', 'noun' => 'Finished Good',
@@ -196,7 +213,7 @@ $farmTabs = [
             ['unit',     'Unit',           'select', ['kg', 'bag', 'litre', 'ton', 'piece', 'tray'], true],
             ['stock',    'Quantity On Hand', 'number', [], true],
             ['cost',     'Cost Each',      'money',  [], true],
-            ['price',    'Price Each',     'money',  [], true],
+            ['price',    'Unit Price',     'money',  [], true],
             ['status',   'Status',         'select', ['Available', 'Reserved', 'Sold Out'], true],
         ],
         'rows' => [],
@@ -248,6 +265,8 @@ function dt_cell(array $f, string $v): string
     return match ($f[2]) {
         'money'  => '$' . number_format((float)$v, 2),
         'number' => number_format((float)$v),
+        'qty'    => $v === '' ? '-' : dt_qty($v),
+        'date'   => $v === '' ? '-' : $v,
         default  => $v,
     };
 }
@@ -256,10 +275,10 @@ function dt_cell(array $f, string $v): string
 function dt_status_cls(string $v): string
 {
     return match ($v) {
-        'In Stock', 'Available', 'Growing', 'Harvesting' => 'st-active',
-        'Low Stock', 'Reserved', 'Planting', 'Processing' => 'st-soon',
-        'Out of Stock', 'Sold Out'                        => 'st-expired',
-        default                                           => 'st-inactive',
+        'In Stock', 'Available', 'Growing', 'Harvesting', 'Open' => 'st-active',
+        'Low Stock', 'Reserved', 'Planting', 'Processing'        => 'st-soon',
+        'Out of Stock', 'Sold Out'                               => 'st-expired',
+        default                                                  => 'st-inactive',
     };
 }
 
@@ -436,7 +455,21 @@ label .req { color: var(--danger); }
 table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { opacity: .3; }
 .px60 { width: 60px; } .px120 { width: 120px; } .px140 { width: 140px; } .px220 { width: 220px; }
 .farm-table th.px60 { width: 44px !important; }
-.farm-table th.px-act { width: 80px !important; }
+.farm-table th.px-act { width: 120px !important; }
+/* Work in Process batch screen */
+.wb-sum { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.wb-box { background: var(--surface); border-left: 3px solid var(--brand-accent); padding: 8px 12px; }
+.wb-box.warn { border-left-color: var(--warning); }
+.wb-box .lbl { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; }
+.wb-box .val { font-size: 17px; font-weight: 600; color: var(--heading); }
+#modal-wb .nav-tabs { margin-bottom: 12px; border-bottom: 2px solid var(--line); }
+#modal-wb .nav-tabs .nav-link { color: var(--brand-primary); font-weight: 500; border-radius: 0; border: 0; padding: 8px 18px; }
+#modal-wb .nav-tabs .nav-link.active { color: #fff; background: var(--brand-primary); }
+.wb-table { font-size: 14px; }
+.wb-table thead th { background: var(--surface); color: var(--heading); white-space: nowrap; font-weight: 600; }
+.wb-table td { vertical-align: middle; }
+#modal-wb .rmp-unit { min-width: 64px; justify-content: center; font-size: 13px; font-weight: 600; background: var(--surface); color: var(--brand-primary); border-radius: 0; }
+#modal-wb input[readonly] { background: var(--surface); font-weight: 600; text-align: right; }
 
 /* Purchases list modal (same look as livestock.php) */
 #purchasesTable, #pvLinesTable, #adjustmentsTable { width: 100% !important; font-size: 14px; }
@@ -446,6 +479,29 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 #purchasesTable td:last-child .act-btn, #adjustmentsTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
 #purchasesTable th.px220 { width: 100px !important; }
 #adjustmentsTable th.px-adj-act { width: 80px !important; }
+#fgpTable { width: 100% !important; font-size: 14px; }
+#fgpTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: normal; font-weight: 600; }
+#fgpTable td { vertical-align: middle; padding: .5rem .4rem; }
+#fgpTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#fgpTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
+#fgpTable th.px-fgp-act { width: 110px !important; }
+#fgsTable { width: 100% !important; font-size: 14px; }
+#fgsTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: normal; font-weight: 600; }
+#fgsTable td { vertical-align: middle; padding: .5rem .4rem; }
+#fgsTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#fgsTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
+#fgsTable th.px-fgs-act { width: 110px !important; }
+#fgqTable, #fgaTable { width: 100% !important; font-size: 14px; }
+#fgqTable thead th, #fgaTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: normal; font-weight: 600; }
+#fgqTable td, #fgaTable td { vertical-align: middle; padding: .5rem .4rem; }
+#fgqTable td:last-child, #fgaTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#fgqTable td:last-child .act-btn, #fgaTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
+#fgqTable th.px-fgq-act { width: 110px !important; }
+#fgaTable th.px-fga-act { width: 80px !important; }
+#fga-total, #fga-cost[readonly] { background: var(--surface); font-weight: 600; }
+#fga-quantity, #fga-cost, #fga-total { text-align: right; }
+#modal-fga .rmp-unit { min-width: 64px; justify-content: center; font-size: 13px; font-weight: 600; background: var(--surface); color: var(--brand-primary); border-radius: 0; }
+#fgaInfo { margin: 0 0 1rem; }
 
 /* Purchase view modal (also printed on A4) */
 .lines-title { font-size: 15px; font-weight: 600; color: var(--brand-primary); }
@@ -567,7 +623,7 @@ dt_security_headers();
 dt_require_login();
 dt_require_permission(13, 1);
 
-/* ===== Backend: raw materials, raw material purchases, adjustments, quick add supplier, supplier balance ===== */
+/* ===== Backend: raw materials, raw material purchases, adjustments, Work in Process batches, quick add supplier, supplier balance ===== */
 if (!function_exists('dt_pdo')) {
     function dt_pdo(): PDO
     {
@@ -714,18 +770,27 @@ function farm_balance(PDO $pdo, int $id): int
  * inventory = Assets with "inventory" in the name, paidfrom = other Assets (cash and bank), payable = Liability accounts,
  * loss = Expense accounts (raw material Decrease adjustment), gain = Revenue accounts except receivables (Increase adjustment).
  * An account whose dropdownroles lists inventory / paidfrom / payable / loss / gain is also accepted.
+ * An Assets account whose dropdownroles lists "wip" (Work in Process) is never a paid-from or inventory account.
  */
 function farm_accounts(PDO $pdo): array
 {
     $rows = $pdo->query("SELECT a.accountid, a.accountname, a.accounttype, a.accountrole, a.dropdownroles FROM accounts a
         WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Expense', 'Revenue')
           AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
-    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => [], 'loss' => [], 'gain' => []];
+    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => [], 'loss' => [], 'gain' => [], 'wip' => [], 'fg' => []];
     foreach ($rows as $r) {
         $id    = (int)$r['accountid'];
         $name  = (string)$r['accountname'];
         $roles = array_map('trim', explode(',', strtolower((string)$r['dropdownroles'])));
         if ($r['accounttype'] === 'Assets') {
+            if (in_array('fginventory', $roles, true)) {
+                $out['fg'][$id] = $name;
+                continue;   // Finished Goods Inventory: only used by the transfer form
+            }
+            if (in_array('wip', $roles, true)) {
+                $out['wip'][$id] = $name;
+                continue;   // Work in Process account: only used by the Work in Process forms
+            }
             if (in_array('inventory', $roles, true) || preg_match('/inventory/i', $name)) {
                 $out['inventory'][$id] = $name;
             } elseif (in_array('paidfrom', $roles, true) || (!$r['accountrole'] && !preg_match('/receivable|invest/i', $name))) {
@@ -904,6 +969,12 @@ function farm_material_delete(PDO $pdo): array
             if ($adjusted > 0) {
                 throw new FarmFail('Cannot delete "' . $name . '": it has ' . $adjusted . ' stock adjustment(s).');
             }
+            $st = $pdo->prepare('SELECT COUNT(*) FROM workinprocessmaterials WHERE rawmaterialid = :i');
+            $st->execute(['i' => $id]);
+            $inWip = (int)$st->fetchColumn();
+            if ($inWip > 0) {
+                throw new FarmFail('Cannot delete "' . $name . '": it is used in ' . $inWip . ' Work in Process batch line(s).');
+            }
             $pdo->prepare('DELETE FROM rawmaterials WHERE rawmaterialid = :i')->execute(['i' => $id]);
             farm_log($pdo, 'Delete', 'Raw material deleted: ' . $name);
         });
@@ -915,6 +986,202 @@ function farm_material_delete(PDO $pdo): array
     }
 
     return ['success' => true, 'message' => 'Raw material deleted successfully.'];
+}
+
+/* ---------- Work in Process batches (table workinprocessbatches, header only) ---------- */
+
+/**
+ * Add (id = 0) or edit (id > 0) one Work in Process batch. The status is always Open for now.
+ * No journal entry: an empty batch has no cost. A Closed batch cannot be edited.
+ * The batch name is unique (index uqworkinprocessbatchesbatchname).
+ */
+function farm_wip_save(PDO $pdo): array
+{
+    $id       = max(0, (int)($_POST['id'] ?? 0));
+    $name     = trim((string)($_POST['name'] ?? ''));
+    $start    = trim((string)($_POST['startdate'] ?? ''));
+    $end      = trim((string)($_POST['enddate'] ?? ''));
+    $expected = trim((string)($_POST['expectedoutput'] ?? ''));
+    $unit     = trim((string)($_POST['unit'] ?? ''));
+    $note     = trim((string)($_POST['note'] ?? ''));
+
+    if ($name === '' || mb_strlen($name) > 150) {
+        throw new FarmFail('Batch name is required (maximum 150 characters).', 'batchname');
+    }
+    if (!farm_valid_date($start)) {
+        throw new FarmFail('A valid start date is required.', 'startdate');
+    }
+    if ($end !== '' && (!farm_valid_date($end) || $end < $start)) {
+        throw new FarmFail('End date must be a valid date, not before the start date.', 'enddate');
+    }
+    if ($expected !== '' && (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $expected) || (float)$expected <= 0)) {
+        throw new FarmFail('Expected output must be above 0 (up to 4 decimals), or empty.', 'expectedoutput');
+    }
+    if (mb_strlen($unit) > 30) {
+        throw new FarmFail('Unit is too long (maximum 30 characters).', 'unit');
+    }
+    if ($expected !== '' && $unit === '') {
+        throw new FarmFail('Unit is required when Expected Output is filled.', 'unit');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'note');
+    }
+    $st = $pdo->prepare('SELECT COUNT(*) FROM workinprocessbatches WHERE LOWER(batchname) = LOWER(:n) AND workinprocessbatchid <> :i');
+    $st->execute(['n' => $name, 'i' => $id]);
+    if ((int)$st->fetchColumn() > 0) {
+        throw new FarmFail('A batch named "' . $name . '" already exists.', 'batchname');
+    }
+
+    $row = [
+        'n' => $name, 's' => $start, 'f' => $end === '' ? null : $end, 'e' => $expected === '' ? null : $expected,
+        'u' => $unit === '' ? null : $unit, 't' => $note === '' ? null : $note,
+    ];
+
+    try {
+        if ($id === 0) {
+            // The log line is written after the insert, so it carries the real batch number
+            $newId = (int)farm_run($pdo, static function () use ($pdo, $row, $name): int {
+                $pdo->prepare('INSERT INTO workinprocessbatches (batchname, startdate, enddate, expectedoutput, unit, note) VALUES (:n, :s, :f, :e, :u, :t)')->execute($row);
+                $batchId = (int)$pdo->lastInsertId();
+                farm_log($pdo, 'Add', 'Work in Process batch added: WIP-' . $batchId . ' ' . $name);
+
+                return $batchId;
+            });
+
+            return ['success' => true, 'message' => 'Work in Process batch WIP-' . $newId . ' added successfully.', 'id' => $newId];
+        }
+
+        farm_run($pdo, static function () use ($pdo, $id, $row): void {
+            $st = $pdo->prepare('SELECT batchname, status FROM workinprocessbatches WHERE workinprocessbatchid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $old = $st->fetch(PDO::FETCH_ASSOC);
+            if ($old === false) {
+                throw new FarmFail('Batch not found. Refresh the page.', '');
+            }
+            if ($old['status'] !== 'Open') {
+                throw new FarmFail('A closed batch cannot be edited.', '');
+            }
+            $pdo->prepare('UPDATE workinprocessbatches SET batchname = :n, startdate = :s, enddate = :f, expectedoutput = :e, unit = :u, note = :t WHERE workinprocessbatchid = :i')
+                ->execute($row + ['i' => $id]);
+            farm_log($pdo, 'Update', 'Work in Process batch updated: WIP-' . $id . ' ' . $old['batchname'] . ' -> ' . $row['n']);
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {   // two people saved the same batch name at the same moment
+            throw new FarmFail('A batch named "' . $name . '" already exists.', 'batchname');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Work in Process batch WIP-' . $id . ' updated successfully.', 'id' => $id];
+}
+
+function farm_wip_save_old(PDO $pdo): array
+{
+    $id       = max(0, (int)($_POST['id'] ?? 0));
+    $name     = trim((string)($_POST['name'] ?? ''));
+    $start    = trim((string)($_POST['startdate'] ?? ''));
+    $expected = trim((string)($_POST['expectedoutput'] ?? ''));
+    $note     = trim((string)($_POST['note'] ?? ''));
+
+    if ($name === '' || mb_strlen($name) > 150) {
+        throw new FarmFail('Batch name is required (maximum 150 characters).', 'batchname');
+    }
+    if (!farm_valid_date($start)) {
+        throw new FarmFail('A valid start date is required.', 'startdate');
+    }
+    if ($expected !== '' && (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $expected) || (float)$expected <= 0)) {
+        throw new FarmFail('Expected output must be above 0 (up to 4 decimals), or empty.', 'expectedoutput');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'note');
+    }
+    $st = $pdo->prepare('SELECT COUNT(*) FROM workinprocessbatches WHERE LOWER(batchname) = LOWER(:n) AND workinprocessbatchid <> :i');
+    $st->execute(['n' => $name, 'i' => $id]);
+    if ((int)$st->fetchColumn() > 0) {
+        throw new FarmFail('A batch named "' . $name . '" already exists.', 'batchname');
+    }
+
+    $row = ['n' => $name, 's' => $start, 'e' => $expected === '' ? null : $expected, 't' => $note === '' ? null : $note];
+
+    try {
+        if ($id === 0) {
+            // The log line is written after the insert, so it carries the real batch number
+            $newId = (int)farm_run($pdo, static function () use ($pdo, $row, $name): int {
+                $pdo->prepare('INSERT INTO workinprocessbatches (batchname, startdate, expectedoutput, note) VALUES (:n, :s, :e, :t)')->execute($row);
+                $batchId = (int)$pdo->lastInsertId();
+                farm_log($pdo, 'Add', 'Work in Process batch added: WIP-' . $batchId . ' ' . $name);
+
+                return $batchId;
+            });
+
+            return ['success' => true, 'message' => 'Work in Process batch WIP-' . $newId . ' added successfully.', 'id' => $newId];
+        }
+
+        farm_run($pdo, static function () use ($pdo, $id, $row): void {
+            $st = $pdo->prepare('SELECT batchname, status FROM workinprocessbatches WHERE workinprocessbatchid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $old = $st->fetch(PDO::FETCH_ASSOC);
+            if ($old === false) {
+                throw new FarmFail('Batch not found. Refresh the page.', '');
+            }
+            if ($old['status'] !== 'Open') {
+                throw new FarmFail('A closed batch cannot be edited.', '');
+            }
+            $pdo->prepare('UPDATE workinprocessbatches SET batchname = :n, startdate = :s, expectedoutput = :e, note = :t WHERE workinprocessbatchid = :i')
+                ->execute($row + ['i' => $id]);
+            farm_log($pdo, 'Update', 'Work in Process batch updated: WIP-' . $id . ' ' . $old['batchname'] . ' -> ' . $row['n']);
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {   // two people saved the same batch name at the same moment
+            throw new FarmFail('A batch named "' . $name . '" already exists.', 'batchname');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Work in Process batch WIP-' . $id . ' updated successfully.', 'id' => $id];
+}
+
+/**
+ * Delete one Work in Process batch. A closed batch cannot be deleted, and neither can a batch that already has
+ * raw materials used (workinprocessmaterials) or other costs (workinprocesscosts): they carry journal entries.
+ */
+function farm_wip_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    try {
+        farm_run($pdo, static function () use ($pdo, $id): void {
+            $st = $pdo->prepare('SELECT batchname, status FROM workinprocessbatches WHERE workinprocessbatchid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $b = $st->fetch(PDO::FETCH_ASSOC);
+            if ($b === false) {
+                throw new FarmFail('Batch not found. Refresh the page.', '');
+            }
+            if ($b['status'] !== 'Open') {
+                throw new FarmFail('A closed batch cannot be deleted.', '');
+            }
+            $st = $pdo->prepare('SELECT COUNT(*) FROM workinprocessmaterials WHERE workinprocessbatchid = :i');
+            $st->execute(['i' => $id]);
+            $materials = (int)$st->fetchColumn();
+            if ($materials > 0) {
+                throw new FarmFail('Cannot delete WIP-' . $id . ': it has ' . $materials . ' raw material line(s). Remove them first.', '');
+            }
+            $st = $pdo->prepare('SELECT COUNT(*) FROM workinprocesscosts WHERE workinprocessbatchid = :i');
+            $st->execute(['i' => $id]);
+            $costs = (int)$st->fetchColumn();
+            if ($costs > 0) {
+                throw new FarmFail('Cannot delete WIP-' . $id . ': it has ' . $costs . ' cost line(s). Remove them first.', '');
+            }
+            $pdo->prepare('DELETE FROM workinprocessbatches WHERE workinprocessbatchid = :i')->execute(['i' => $id]);
+            farm_log($pdo, 'Delete', 'Work in Process batch deleted: WIP-' . $id . ' ' . $b['batchname']);
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {
+            throw new FarmFail('This batch is in use and cannot be deleted.', '');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Work in Process batch WIP-' . $id . ' deleted successfully.'];
 }
 
 /**
@@ -1147,7 +1414,7 @@ function farm_purchase_write(PDO $pdo, array $d, int $editId): int
             }
         }
 
-        // An edit that lowers or moves a quantity must not leave stock below what later adjustments already removed
+        // An edit that lowers or moves a quantity must not leave stock below what later adjustments or batches already used
         farm_check_stock($pdo, array_merge($oldMaterials, array_column($d['lines'], 'mat')));
 
         farm_log($pdo, $editId > 0 ? 'Update' : 'Add', ($editId > 0 ? 'Raw material purchase updated' : 'Raw material purchase added') . ": #$id from $supplier");
@@ -1325,7 +1592,7 @@ function farm_purchase_delete(PDO $pdo): array
             farm_journal_delete($pdo, $id);
             $pdo->prepare('DELETE FROM rawmaterialpurchaseitems WHERE rawmaterialpurchaseid = :i')->execute(['i' => $id]);
             $pdo->prepare('DELETE FROM rawmaterialpurchases WHERE rawmaterialpurchaseid = :i')->execute(['i' => $id]);
-            // The stock it added may already be used by a Decrease adjustment: then the purchase cannot be deleted
+            // The stock it added may already be used by a Decrease adjustment or a batch: then the purchase cannot be deleted
             farm_check_stock($pdo, $materials);
             farm_log($pdo, 'Delete', "Raw material purchase deleted: #$id $name");
         });
@@ -1563,6 +1830,1766 @@ function farm_adjustment_delete(PDO $pdo): array
     return ['success' => true, 'message' => 'Raw material adjustment #' . $id . ' deleted.'];
 }
 
+/* ================================================================
+ * Work in Process Part 2: materials used, other costs, transfers to Finished Goods, close batch
+ * Journals: wipmaterial (Dr WIP, Cr inventory), wipcost (Dr WIP, Cr paid-from / payable),
+ *           wiptransfer (Dr Finished Goods Inventory, Cr WIP). All lines skipbalance = 0.
+ * ============================================================== */
+
+/** Lock one batch (FOR UPDATE) and return it. Must be Open unless $mustBeOpen is false. Call inside a transaction. */
+function farm_wip_lock(PDO $pdo, int $batchId, bool $mustBeOpen = true): array
+{
+    $st = $pdo->prepare('SELECT workinprocessbatchid, batchname, startdate, expectedoutput, status FROM workinprocessbatches WHERE workinprocessbatchid = :i FOR UPDATE');
+    $st->execute(['i' => $batchId]);
+    $b = $st->fetch(PDO::FETCH_ASSOC);
+    if ($b === false) {
+        throw new FarmFail('Batch not found. Refresh the page.', '');
+    }
+    if ($mustBeOpen && $b['status'] !== 'Open') {
+        throw new FarmFail('A closed batch cannot be changed.', '');
+    }
+
+    return $b;
+}
+
+/** Cost position of a batch in cents: materials, other costs, already transferred, what is left, and the quantity already transferred. */
+function farm_wip_position(PDO $pdo, int $batchId): array
+{
+    $one = static function (string $sql) use ($pdo, $batchId): array {
+        $st = $pdo->prepare($sql);
+        $st->execute(['b' => $batchId]);
+
+        return $st->fetch(PDO::FETCH_NUM) ?: [0, 0];
+    };
+    [$mat]        = $one('SELECT COALESCE(SUM(totalcost), 0), 0 FROM workinprocessmaterials WHERE workinprocessbatchid = :b');
+    [$cost]       = $one('SELECT COALESCE(SUM(amount), 0), 0 FROM workinprocesscosts WHERE workinprocessbatchid = :b');
+    [$tcost, $tq] = $one('SELECT COALESCE(SUM(totalcost), 0), COALESCE(SUM(quantity), 0) FROM wiptransfers WHERE workinprocessbatchid = :b');
+    $m = farm_cents($mat);
+    $c = farm_cents($cost);
+    $t = farm_cents($tcost);
+
+    return ['materials' => $m, 'costs' => $c, 'transferred' => $t, 'remaining' => $m + $c - $t, 'qty' => (float)$tq];
+}
+
+/** A change must never leave a batch with more cost transferred than it holds. */
+function farm_wip_check_remaining(PDO $pdo, int $batchId): void
+{
+    if (farm_wip_position($pdo, $batchId)['remaining'] < 0) {
+        throw new FarmFail('This change would leave less cost in the batch than was already transferred. Delete the transfer first.', '');
+    }
+}
+
+/** The Work in Process account to use: the posted one when valid, otherwise the first account with the role wip. */
+function farm_wip_account(array $accounts, int $wanted): int
+{
+    if ($wanted > 0 && isset($accounts['wip'][$wanted])) {
+        return $wanted;
+    }
+    $first = array_key_first($accounts['wip']);
+    if ($first === null) {
+        throw new FarmFail('No Work in Process account found. Its dropdownroles must contain wip in Chart of Accounts.', '');
+    }
+
+    return (int)$first;
+}
+
+/** One journal entry. $lines = list of [accountid, debit cents, credit cents]. Nothing is written when the total is 0. */
+function farm_wip_journal(PDO $pdo, string $type, int $sourceId, string $date, string $text, int $totalCents, array $lines): void
+{
+    if ($totalCents <= 0) {
+        return;
+    }
+    $pdo->prepare('INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount) VALUES (:d, :t, :s, :x, :a)')->execute([
+        'd' => $date, 't' => $type, 's' => $sourceId, 'x' => mb_substr($text, 0, 255), 'a' => farm_money($totalCents),
+    ]);
+    $entry = (int)$pdo->lastInsertId();
+    $ins   = $pdo->prepare('INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:j, :a, :dr, :cr, 0)');
+    foreach ($lines as [$account, $dr, $cr]) {
+        if ($dr > 0 || $cr > 0) {
+            $ins->execute(['j' => $entry, 'a' => $account, 'dr' => farm_money($dr), 'cr' => farm_money($cr)]);
+        }
+    }
+}
+
+/** Everything the batch screen needs: header, totals, materials used, other costs, transfers. */
+function farm_wip_detail(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT workinprocessbatchid, batchname, startdate, expectedoutput, status, closeddate, note, enddate, unit FROM workinprocessbatches WHERE workinprocessbatchid = :i');
+    $st->execute(['i' => $id]);
+    $b = $st->fetch(PDO::FETCH_ASSOC);
+    if ($b === false) {
+        throw new FarmFail('Batch not found. Refresh the page.', '');
+    }
+    $list = static function (string $sql) use ($pdo, $id): array {
+        $s = $pdo->prepare($sql);
+        $s->execute(['b' => $id]);
+
+        return $s->fetchAll(PDO::FETCH_ASSOC);
+    };
+
+    $materials = array_map(static fn (array $r): array => [
+        'id' => (int)$r['id'], 'date' => (string)$r['usagedate'], 'name' => (string)$r['name'], 'unit' => (string)$r['unit'],
+        'quantity' => dt_qty($r['quantity']), 'costeach' => farm_dec($r['costeach']), 'totalcost' => farm_dec($r['totalcost']),
+    ], $list('SELECT w.workinprocessmaterialid AS id, w.usagedate, COALESCE(m.rawmaterialname, \'\') AS name, COALESCE(m.unit, \'\') AS unit, w.quantity, w.costeach, w.totalcost
+        FROM workinprocessmaterials w LEFT JOIN rawmaterials m ON m.rawmaterialid = w.rawmaterialid
+        WHERE w.workinprocessbatchid = :b ORDER BY w.usagedate, w.workinprocessmaterialid'));
+
+    $costs = array_map(static fn (array $r): array => [
+        'id' => (int)$r['id'], 'date' => (string)$r['costdate'], 'payee' => (string)$r['payee'], 'description' => (string)$r['description'],
+        'amount' => farm_dec($r['amount']), 'paid' => farm_dec($r['paidamount']), 'balance' => farm_dec((float)$r['amount'] - (float)$r['paidamount']),
+    ], $list('SELECT workinprocesscostid AS id, costdate, payee, description, amount, paidamount FROM workinprocesscosts
+        WHERE workinprocessbatchid = :b ORDER BY costdate, workinprocesscostid'));
+
+    $transfers = array_map(static fn (array $r): array => [
+        'id' => (int)$r['id'], 'date' => (string)$r['transferdate'], 'name' => (string)$r['name'], 'unit' => (string)$r['unit'],
+        'quantity' => dt_qty($r['quantity']), 'costeach' => farm_dec($r['costeach']), 'totalcost' => farm_dec($r['totalcost']), 'final' => (int)$r['isfinal'] === 1,
+    ], $list('SELECT t.wiptransferid AS id, t.transferdate, COALESCE(g.finishedgoodname, \'\') AS name, COALESCE(g.unit, \'\') AS unit, t.quantity, t.costeach, t.totalcost, t.isfinal
+        FROM wiptransfers t LEFT JOIN finishedgoods g ON g.finishedgoodid = t.finishedgoodid
+        WHERE t.workinprocessbatchid = :b ORDER BY t.transferdate, t.wiptransferid'));
+
+    $pos = farm_wip_position($pdo, $id);
+
+    return ['success' => true, 'data' => [
+        'batch' => [
+            'id' => (int)$b['workinprocessbatchid'], 'no' => 'WIP-' . (int)$b['workinprocessbatchid'], 'name' => (string)$b['batchname'],
+            'startdate' => (string)$b['startdate'], 'expected' => $b['expectedoutput'] === null ? '' : farm_qty_plain($b['expectedoutput']),
+            'status' => (string)$b['status'], 'closeddate' => (string)($b['closeddate'] ?? ''), 'note' => (string)($b['note'] ?? ''),
+            'enddate' => (string)($b['enddate'] ?? ''), 'unit' => (string)($b['unit'] ?? ''),
+        ],
+        'totals' => [
+            'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'total' => farm_money($pos['materials'] + $pos['costs']),
+            'transferred' => farm_money($pos['transferred']), 'remaining' => farm_money($pos['remaining']), 'qty' => dt_qty($pos['qty']),
+        ],
+        'materials' => $materials, 'costs' => $costs, 'transfers' => $transfers,
+    ]];
+}
+
+/** Use a raw material in a batch: cost = average cost of the stock (same rule as a Decrease adjustment). Dr WIP, Cr inventory. */
+function farm_wip_material_save(PDO $pdo): array
+{
+    $batchId = max(0, (int)($_POST['batchid'] ?? 0));
+    $mat     = max(0, (int)($_POST['rawmaterialid'] ?? 0));
+    $qty     = trim((string)($_POST['quantity'] ?? ''));
+    $date    = trim((string)($_POST['usagedate'] ?? ''));
+    $inv     = (int)($_POST['inventoryaccountid'] ?? 0);
+    $note    = trim((string)($_POST['note'] ?? ''));
+
+    if ($mat === 0) {
+        throw new FarmFail('Raw material is required.', 'wm-material');
+    }
+    if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+        throw new FarmFail('Quantity must be above 0 (up to 4 decimals).', 'wm-quantity');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid usage date is required.', 'wm-date');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'wm-note');
+    }
+    $accounts = farm_accounts($pdo);
+    if (!isset($accounts['inventory'][$inv])) {
+        throw new FarmFail('Select the inventory account the raw material is kept in.', 'wm-inventory');
+    }
+    $wip = farm_wip_account($accounts, (int)($_POST['wipaccountid'] ?? 0));
+
+    $id = (int)farm_run($pdo, static function () use ($pdo, $batchId, $mat, $qty, $date, $inv, $note, $wip): int {
+        $b = farm_wip_lock($pdo, $batchId);
+        if ($date < (string)$b['startdate']) {
+            throw new FarmFail('The usage date cannot be before the batch start date (' . $b['startdate'] . ').', 'wm-date');
+        }
+        $st = $pdo->prepare('SELECT rawmaterialname FROM rawmaterials WHERE rawmaterialid = :i');
+        $st->execute(['i' => $mat]);
+        $name = $st->fetchColumn();
+        if ($name === false) {
+            throw new FarmFail('The selected raw material does not exist.', 'wm-material');
+        }
+
+        $qtyF  = (float)$qty;
+        $stock = farm_stock($pdo, $mat, 0, true);
+        if ($qtyF - $stock['qty'] > 0.00005) {
+            throw new FarmFail('Not enough stock: only ' . dt_qty($stock['qty']) . ' ' . $stock['unit'] . ' available.', 'wm-quantity');
+        }
+        $stockCents = max(0, farm_cents($stock['cost']));
+        $totalCents = abs($qtyF - $stock['qty']) < 0.00005
+            ? $stockCents
+            : ($stock['qty'] > 0 ? (int)round($qtyF * $stockCents / $stock['qty']) : 0);
+        $eachCents  = (int)round($totalCents / $qtyF);
+
+        $pdo->prepare('INSERT INTO workinprocessmaterials (workinprocessbatchid, rawmaterialid, quantity, costeach, totalcost, usagedate, inventoryaccountid, wipaccountid, note)
+            VALUES (:b, :m, :q, :c, :t, :d, :i, :w, :n)')->execute([
+            'b' => $batchId, 'm' => $mat, 'q' => $qty, 'c' => farm_money($eachCents), 't' => farm_money($totalCents),
+            'd' => $date, 'i' => $inv, 'w' => $wip, 'n' => $note === '' ? null : $note,
+        ]);
+        $usageId = (int)$pdo->lastInsertId();
+
+        farm_wip_journal($pdo, 'wipmaterial', $usageId, $date, "WIP-$batchId material #$usageId $name", $totalCents, [[$wip, $totalCents, 0], [$inv, 0, $totalCents]]);
+        farm_check_stock($pdo, [$mat]);
+        farm_log($pdo, 'Add', "Work in Process material used: WIP-$batchId $name " . dt_qty($qty) . ' ' . $stock['unit']);
+
+        return $usageId;
+    });
+
+    return ['success' => true, 'message' => 'Raw material added to WIP-' . $batchId . ' successfully.', 'id' => $id];
+}
+
+/** Remove a material line from an open batch: the stock goes back, its journal entry is removed. */
+function farm_wip_material_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    farm_run($pdo, static function () use ($pdo, $id): void {
+        $st = $pdo->prepare('SELECT workinprocessbatchid FROM workinprocessmaterials WHERE workinprocessmaterialid = :i');
+        $st->execute(['i' => $id]);
+        $batchId = $st->fetchColumn();
+        if ($batchId === false) {
+            throw new FarmFail('Material line not found. Refresh the page.', '');
+        }
+        farm_wip_lock($pdo, (int)$batchId);
+        $st = $pdo->prepare('SELECT m.rawmaterialname, w.quantity FROM workinprocessmaterials w LEFT JOIN rawmaterials m ON m.rawmaterialid = w.rawmaterialid
+            WHERE w.workinprocessmaterialid = :i FOR UPDATE');
+        $st->execute(['i' => $id]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new FarmFail('Material line not found. Refresh the page.', '');
+        }
+        farm_journal_delete($pdo, $id, 'wipmaterial');
+        $pdo->prepare('DELETE FROM workinprocessmaterials WHERE workinprocessmaterialid = :i')->execute(['i' => $id]);
+        farm_wip_check_remaining($pdo, (int)$batchId);
+        farm_log($pdo, 'Delete', "Work in Process material removed: WIP-$batchId {$row['rawmaterialname']} " . dt_qty($row['quantity']));
+    });
+
+    return ['success' => true, 'message' => 'Material line removed.'];
+}
+
+/** Other cost on a batch (labour, transport...): paid now and/or left as payable. Dr WIP, Cr paid-from, Cr payable. */
+function farm_wip_cost_save(PDO $pdo): array
+{
+    $batchId  = max(0, (int)($_POST['batchid'] ?? 0));
+    $payee    = trim((string)($_POST['payee'] ?? ''));
+    $desc     = trim((string)($_POST['description'] ?? ''));
+    $amount   = trim((string)($_POST['amount'] ?? ''));
+    $paidRaw  = trim((string)($_POST['paidamount'] ?? ''));
+    $paidRaw  = $paidRaw === '' ? '0' : $paidRaw;
+    $date     = trim((string)($_POST['costdate'] ?? ''));
+    $paidFrom = (int)($_POST['paidfromaccountid'] ?? 0);
+    $payable  = (int)($_POST['payableaccountid'] ?? 0);
+    $note     = trim((string)($_POST['note'] ?? ''));
+
+    if ($payee === '' || mb_strlen($payee) > 150) {
+        throw new FarmFail('Payee is required (maximum 150 characters).', 'wc-payee');
+    }
+    if ($desc === '' || mb_strlen($desc) > 255) {
+        throw new FarmFail('Description is required (maximum 255 characters).', 'wc-description');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $amount) || (float)$amount <= 0) {
+        throw new FarmFail('Amount must be above 0 (up to 2 decimals).', 'wc-amount');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $paidRaw)) {
+        throw new FarmFail('Paid Amount must be 0 or more with up to 2 decimals.', 'wc-paid');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid cost date is required.', 'wc-date');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'wc-note');
+    }
+    $totalCents  = farm_cents($amount);
+    $paidCents   = farm_cents($paidRaw);
+    if ($paidCents > $totalCents) {
+        throw new FarmFail('Paid Amount cannot be above the Amount.', 'wc-paid');
+    }
+    $unpaidCents = $totalCents - $paidCents;
+    $accounts    = farm_accounts($pdo);
+    if ($paidCents > 0 && !isset($accounts['paidfrom'][$paidFrom])) {
+        throw new FarmFail('Select the account the payment came from.', 'wc-paidfrom');
+    }
+    if ($unpaidCents > 0 && !isset($accounts['payable'][$payable])) {
+        throw new FarmFail('Select the payable account for the unpaid part.', 'wc-payable');
+    }
+    $wip = farm_wip_account($accounts, (int)($_POST['wipaccountid'] ?? 0));
+
+    $id = (int)farm_run($pdo, static function () use ($pdo, $batchId, $payee, $desc, $amount, $paidRaw, $date, $paidFrom, $payable, $note, $totalCents, $paidCents, $unpaidCents, $wip): int {
+        $b = farm_wip_lock($pdo, $batchId);
+        if ($date < (string)$b['startdate']) {
+            throw new FarmFail('The cost date cannot be before the batch start date (' . $b['startdate'] . ').', 'wc-date');
+        }
+        $pdo->prepare('INSERT INTO workinprocesscosts (workinprocessbatchid, payee, description, amount, paidamount, costdate, wipaccountid, paidfromaccountid, payableaccountid, note)
+            VALUES (:b, :p, :d, :a, :pa, :cd, :w, :f, :y, :n)')->execute([
+            'b' => $batchId, 'p' => $payee, 'd' => $desc, 'a' => farm_money($totalCents), 'pa' => farm_money($paidCents), 'cd' => $date, 'w' => $wip,
+            'f' => $paidCents > 0 ? $paidFrom : null, 'y' => $unpaidCents > 0 ? $payable : null, 'n' => $note === '' ? null : $note,
+        ]);
+        $costId = (int)$pdo->lastInsertId();
+
+        $lines = [[$wip, $totalCents, 0]];
+        if ($paidCents > 0) {
+            $lines[] = [$paidFrom, 0, $paidCents];
+        }
+        if ($unpaidCents > 0) {
+            $lines[] = [$payable, 0, $unpaidCents];
+        }
+        farm_wip_journal($pdo, 'wipcost', $costId, $date, "WIP-$batchId cost #$costId $payee - $desc", $totalCents, $lines);
+
+        if ($paidCents > 0) {
+            $pdo->prepare('SELECT accountid FROM accounts WHERE accountid = :a FOR UPDATE')->execute(['a' => $paidFrom]);
+            if (farm_balance($pdo, $paidFrom) < 0) {
+                throw new FarmFail('Not enough money in the paid-from account.', 'wc-paidfrom');
+            }
+        }
+        farm_log($pdo, 'Add', "Work in Process cost added: WIP-$batchId $payee " . farm_money($totalCents));
+
+        return $costId;
+    });
+
+    return ['success' => true, 'message' => 'Cost added to WIP-' . $batchId . ' successfully.', 'id' => $id];
+}
+
+/** Remove a cost line from an open batch together with its journal entry. */
+function farm_wip_cost_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    farm_run($pdo, static function () use ($pdo, $id): void {
+        $st = $pdo->prepare('SELECT workinprocessbatchid FROM workinprocesscosts WHERE workinprocesscostid = :i');
+        $st->execute(['i' => $id]);
+        $batchId = $st->fetchColumn();
+        if ($batchId === false) {
+            throw new FarmFail('Cost line not found. Refresh the page.', '');
+        }
+        farm_wip_lock($pdo, (int)$batchId);
+        $st = $pdo->prepare('SELECT payee, amount FROM workinprocesscosts WHERE workinprocesscostid = :i FOR UPDATE');
+        $st->execute(['i' => $id]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            throw new FarmFail('Cost line not found. Refresh the page.', '');
+        }
+        farm_journal_delete($pdo, $id, 'wipcost');
+        $pdo->prepare('DELETE FROM workinprocesscosts WHERE workinprocesscostid = :i')->execute(['i' => $id]);
+        farm_wip_check_remaining($pdo, (int)$batchId);
+        farm_log($pdo, 'Delete', "Work in Process cost removed: WIP-$batchId {$row['payee']} " . farm_dec($row['amount']));
+    });
+
+    return ['success' => true, 'message' => 'Cost line removed.'];
+}
+
+/** Quick add of a finished good (name + unit) for the transfer form. */
+function farm_fg_quick_save(PDO $pdo): array
+{
+    $name = trim((string)($_POST['name'] ?? ''));
+    $unit = trim((string)($_POST['unit'] ?? ''));
+    if ($name === '' || mb_strlen($name) > 150) {
+        throw new FarmFail('Finished good name is required (maximum 150 characters).', 'name');
+    }
+    if ($unit === '' || mb_strlen($unit) > 30) {
+        throw new FarmFail('Unit is required (maximum 30 characters), for example bag or kg.', 'unit');
+    }
+    $st = $pdo->prepare('SELECT COUNT(*) FROM finishedgoods WHERE LOWER(finishedgoodname) = LOWER(:n)');
+    $st->execute(['n' => $name]);
+    if ((int)$st->fetchColumn() > 0) {
+        throw new FarmFail('A finished good named "' . $name . '" already exists.', 'name');
+    }
+    $id = farm_insert($pdo, 'INSERT INTO finishedgoods (finishedgoodname, unit) VALUES (:n, :u)', ['n' => $name, 'u' => $unit], 'Finished good added: ' . $name . ' (' . $unit . ')');
+
+    return ['success' => true, 'message' => 'Finished good added successfully.', 'id' => $id, 'name' => $name, 'unit' => $unit];
+}
+
+/**
+ * Transfer output of a batch to Finished Goods. Dr Finished Goods Inventory, Cr Work in Process.
+ * Partial: cost = cost left x quantity / expected output still to come. Final: takes all the cost left (WIP reaches 0).
+ */
+function farm_wip_transfer_save(PDO $pdo): array
+{
+    $batchId = max(0, (int)($_POST['batchid'] ?? 0));
+    $good    = max(0, (int)($_POST['finishedgoodid'] ?? 0));
+    $qty     = trim((string)($_POST['quantity'] ?? ''));
+    $date    = trim((string)($_POST['transferdate'] ?? ''));
+    $final   = (string)($_POST['isfinal'] ?? '0') === '1';
+    $note    = trim((string)($_POST['note'] ?? ''));
+
+    if ($good === 0) {
+        throw new FarmFail('Finished good is required.', 'wt-good');
+    }
+    if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+        throw new FarmFail('Quantity must be above 0 (up to 4 decimals).', 'wt-quantity');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid transfer date is required.', 'wt-date');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'wt-note');
+    }
+    $accounts = farm_accounts($pdo);
+    $wip      = farm_wip_account($accounts, (int)($_POST['wipaccountid'] ?? 0));
+    $fgAcc    = array_key_first($accounts['fg']);
+    if ($fgAcc === null) {
+        throw new FarmFail('No Finished Goods Inventory account found. Its dropdownroles must contain fginventory in Chart of Accounts.', '');
+    }
+    $fgAcc = (int)$fgAcc;
+
+    $id = (int)farm_run($pdo, static function () use ($pdo, $batchId, $good, $qty, $date, $final, $note, $wip, $fgAcc): int {
+        $b = farm_wip_lock($pdo, $batchId);
+        if ($date < (string)$b['startdate']) {
+            throw new FarmFail('The transfer date cannot be before the batch start date (' . $b['startdate'] . ').', 'wt-date');
+        }
+        $st = $pdo->prepare('SELECT finishedgoodname, unit FROM finishedgoods WHERE finishedgoodid = :i FOR UPDATE');
+        $st->execute(['i' => $good]);
+        $g = $st->fetch(PDO::FETCH_ASSOC);
+        if ($g === false) {
+            throw new FarmFail('The selected finished good does not exist.', 'wt-good');
+        }
+
+        $qtyF      = (float)$qty;
+        $pos       = farm_wip_position($pdo, $batchId);
+        $remaining = $pos['remaining'];
+        if ($final) {
+            $totalCents = max(0, $remaining);
+        } else {
+            if ($remaining <= 0) {
+                throw new FarmFail('This batch has no cost left to transfer. Add materials or costs first, or tick Final transfer.', 'wt-quantity');
+            }
+            $expected = (float)($b['expectedoutput'] ?? 0);
+            if ($expected <= 0) {
+                throw new FarmFail('Set the Expected Output of the batch first (Edit), or tick Final transfer.', 'wt-quantity');
+            }
+            $remQty = $expected - $pos['qty'];
+            if ($remQty <= 0.00005) {
+                throw new FarmFail('The expected output was already transferred. Tick Final transfer to move the cost that is left.', 'wt-quantity');
+            }
+            $totalCents = (int)round($remaining * min(1.0, $qtyF / $remQty));
+        }
+        $eachCents = (int)round($totalCents / $qtyF);
+
+        $pdo->prepare('INSERT INTO wiptransfers (workinprocessbatchid, finishedgoodid, quantity, costeach, totalcost, transferdate, isfinal, inventoryaccountid, wipaccountid, note)
+            VALUES (:b, :g, :q, :c, :t, :d, :f, :i, :w, :n)')->execute([
+            'b' => $batchId, 'g' => $good, 'q' => $qty, 'c' => farm_money($eachCents), 't' => farm_money($totalCents), 'd' => $date,
+            'f' => $final ? 1 : 0, 'i' => $fgAcc, 'w' => $wip, 'n' => $note === '' ? null : $note,
+        ]);
+        $tid = (int)$pdo->lastInsertId();
+
+        farm_wip_journal($pdo, 'wiptransfer', $tid, $date, "WIP-$batchId transfer #$tid to {$g['finishedgoodname']}", $totalCents, [[$fgAcc, $totalCents, 0], [$wip, 0, $totalCents]]);
+        farm_log($pdo, 'Add', "Work in Process transfer: WIP-$batchId -> {$g['finishedgoodname']} " . dt_qty($qty) . ' ' . $g['unit']);
+
+        return $tid;
+    });
+
+    return ['success' => true, 'message' => 'Transfer #' . $id . ' from WIP-' . $batchId . ' saved successfully.', 'id' => $id];
+}
+
+/** Delete a transfer (open batch only). Refused when the finished goods it added were already sold (stock would go negative). */
+function farm_wip_transfer_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    farm_run($pdo, static function () use ($pdo, $id): void {
+        $st = $pdo->prepare('SELECT workinprocessbatchid FROM wiptransfers WHERE wiptransferid = :i');
+        $st->execute(['i' => $id]);
+        $batchId = $st->fetchColumn();
+        if ($batchId === false) {
+            throw new FarmFail('Transfer not found. Refresh the page.', '');
+        }
+        farm_wip_lock($pdo, (int)$batchId);
+        $st = $pdo->prepare('SELECT t.finishedgoodid, t.quantity, g.finishedgoodname FROM wiptransfers t LEFT JOIN finishedgoods g ON g.finishedgoodid = t.finishedgoodid
+            WHERE t.wiptransferid = :i FOR UPDATE');
+        $st->execute(['i' => $id]);
+        $t = $st->fetch(PDO::FETCH_ASSOC);
+        if ($t === false) {
+            throw new FarmFail('Transfer not found. Refresh the page.', '');
+        }
+        farm_journal_delete($pdo, $id, 'wiptransfer');
+        $pdo->prepare('DELETE FROM wiptransfers WHERE wiptransferid = :i')->execute(['i' => $id]);
+        $st = $pdo->prepare('SELECT availablequantity FROM finishedgoodstock WHERE finishedgoodid = :g');
+        $st->execute(['g' => $t['finishedgoodid']]);
+        $left = $st->fetchColumn();
+        if ($left !== false && (float)$left < -0.00005) {
+            throw new FarmFail('Cannot delete: the finished goods from this transfer were already used or sold.', '');
+        }
+        farm_log($pdo, 'Delete', "Work in Process transfer deleted: WIP-$batchId #$id {$t['finishedgoodname']} " . dt_qty($t['quantity']));
+    });
+
+    return ['success' => true, 'message' => 'Transfer #' . $id . ' deleted.'];
+}
+
+/** Close a batch: allowed only when no cost is left in it (the last transfer must be Final). A closed batch is locked. */
+function farm_wip_close(PDO $pdo): array
+{
+    $id   = max(0, (int)($_POST['id'] ?? 0));
+    $date = trim((string)($_POST['closeddate'] ?? ''));
+    $date = $date === '' ? date('Y-m-d') : $date;
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid close date is required.', '');
+    }
+    farm_run($pdo, static function () use ($pdo, $id, $date): void {
+        $b = farm_wip_lock($pdo, $id);
+        if ($date < (string)$b['startdate']) {
+            throw new FarmFail('The close date cannot be before the batch start date (' . $b['startdate'] . ').', '');
+        }
+        $left = farm_wip_position($pdo, $id)['remaining'];
+        if ($left !== 0) {
+            throw new FarmFail('Cannot close WIP-' . $id . ': $' . number_format($left / 100, 2) . ' is still in the batch. Make a Final transfer first.', '');
+        }
+        $pdo->prepare("UPDATE workinprocessbatches SET status = 'Closed', closeddate = :d WHERE workinprocessbatchid = :i")->execute(['d' => $date, 'i' => $id]);
+        farm_log($pdo, 'Update', 'Work in Process batch closed: WIP-' . $id . ' ' . $b['batchname']);
+    });
+
+    return ['success' => true, 'message' => 'Work in Process batch WIP-' . $id . ' closed.'];
+}
+
+/* ---------- Finished Goods list (table finishedgoods; stock comes from the view finishedgoodstock) ---------- */
+
+/** Add (id = 0) or edit (id > 0) one finished good: name, unit and default Price Each. Stock is never typed here. */
+function farm_fg_save(PDO $pdo): array
+{
+    $id    = max(0, (int)($_POST['id'] ?? 0));
+    $name  = trim((string)($_POST['name'] ?? ''));
+    $unit  = trim((string)($_POST['unit'] ?? ''));
+    $price = trim((string)($_POST['priceeach'] ?? ''));
+    $price = $price === '' ? '0' : $price;
+
+    if ($name === '' || mb_strlen($name) > 150) {
+        throw new FarmFail('Finished good name is required (maximum 150 characters).', 'finishedgoodname');
+    }
+    if ($unit === '' || mb_strlen($unit) > 30) {
+        throw new FarmFail('Unit is required (maximum 30 characters), for example bag or kg.', 'unit');
+    }
+    if (!preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $price)) {
+        throw new FarmFail('Price Each must be 0 or more, with up to 2 decimals.', 'priceeach');
+    }
+    $price = farm_money(farm_cents($price));
+
+    $st = $pdo->prepare('SELECT COUNT(*) FROM finishedgoods WHERE LOWER(finishedgoodname) = LOWER(:n) AND finishedgoodid <> :i');
+    $st->execute(['n' => $name, 'i' => $id]);
+    if ((int)$st->fetchColumn() > 0) {
+        throw new FarmFail('A finished good named "' . $name . '" already exists.', 'finishedgoodname');
+    }
+
+    try {
+        if ($id === 0) {
+            $newId = farm_insert(
+                $pdo,
+                'INSERT INTO finishedgoods (finishedgoodname, unit, priceeach) VALUES (:n, :u, :p)',
+                ['n' => $name, 'u' => $unit, 'p' => $price],
+                'Finished good added: ' . $name . ' (' . $unit . ')'
+            );
+
+            return ['success' => true, 'message' => 'Finished good added successfully.', 'id' => $newId];
+        }
+
+        farm_run($pdo, static function () use ($pdo, $id, $name, $unit, $price): void {
+            $st = $pdo->prepare('SELECT finishedgoodname FROM finishedgoods WHERE finishedgoodid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $old = $st->fetchColumn();
+            if ($old === false) {
+                throw new FarmFail('Finished good not found. Refresh the page.', '');
+            }
+            $pdo->prepare('UPDATE finishedgoods SET finishedgoodname = :n, unit = :u WHERE finishedgoodid = :i')
+                ->execute(['n' => $name, 'u' => $unit, 'i' => $id]);
+            farm_log($pdo, 'Update', 'Finished good updated: ' . $old . ' -> ' . $name);
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {   // two people saved the same name at the same moment
+            throw new FarmFail('A finished good named "' . $name . '" already exists.', 'finishedgoodname');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Finished good updated successfully.', 'id' => $id];
+}
+
+/** Delete one finished good unless transfers, purchases, adjustments, sales or quotations already use it. */
+function farm_fg_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    try {
+        farm_run($pdo, static function () use ($pdo, $id): void {
+            $st = $pdo->prepare('SELECT finishedgoodname FROM finishedgoods WHERE finishedgoodid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $name = $st->fetchColumn();
+            if ($name === false) {
+                throw new FarmFail('Finished good not found. Refresh the page.', '');
+            }
+            foreach ([
+                ['wiptransfers', 'transfer(s) from Work in Process'], ['fgpurchaseitems', 'purchase line(s)'],
+                ['fgadjustments', 'stock adjustment(s)'], ['fgsaleitems', 'sale line(s)'], ['fgquotationitems', 'quotation line(s)'],
+            ] as [$table, $noun]) {
+                $st = $pdo->prepare("SELECT COUNT(*) FROM $table WHERE finishedgoodid = :i");
+                $st->execute(['i' => $id]);
+                $used = (int)$st->fetchColumn();
+                if ($used > 0) {
+                    throw new FarmFail('Cannot delete "' . $name . '": it is used in ' . $used . ' ' . $noun . '.', '');
+                }
+            }
+            $pdo->prepare('DELETE FROM finishedgoods WHERE finishedgoodid = :i')->execute(['i' => $id]);
+            farm_log($pdo, 'Delete', 'Finished good deleted: ' . $name);
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {
+            throw new FarmFail('This finished good is in use and cannot be deleted.', '');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Finished good deleted successfully.'];
+}
+
+/* ---------- Finished goods purchases (tables fgpurchases, fgpurchaseitems, journal sourcetype 'fgpurchase') ---------- */
+
+/** After a change inside a transaction: none of these finished goods may be left with negative stock. */
+function farm_fg_check_stock(PDO $pdo, array $goodIds): void
+{
+    foreach (array_unique(array_filter(array_map('intval', $goodIds))) as $g) {
+        $st = $pdo->prepare('SELECT finishedgoodname, unit, availablequantity FROM finishedgoodstock WHERE finishedgoodid = :i');
+        $st->execute(['i' => $g]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if ($row !== false && (float)$row['availablequantity'] < -0.00005) {
+            throw new FarmFail('This change would leave "' . $row['finishedgoodname'] . '" with negative stock (' . dt_qty($row['availablequantity']) . ' ' . $row['unit'] . '). Other records already use this stock.', '');
+        }
+    }
+}
+
+function farm_fgp_input(PDO $pdo): array
+{
+    $supplierId = max(0, (int)($_POST['supplierid'] ?? 0));
+    $date       = trim((string)($_POST['purchasedate'] ?? ''));
+    $reference  = trim((string)($_POST['reference'] ?? ''));
+    $note       = trim((string)($_POST['note'] ?? ''));
+    $paidRaw    = trim((string)($_POST['paidamount'] ?? ''));
+    $paidRaw    = $paidRaw === '' ? '0' : $paidRaw;
+    $paidFrom   = (int)($_POST['paidfromaccountid'] ?? 0);
+    $payable    = (int)($_POST['payableaccountid'] ?? 0);
+    $items      = json_decode((string)($_POST['items'] ?? ''), true);
+
+    if ($supplierId === 0) {
+        throw new FarmFail('Supplier is required.', 'fgp-supplier');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid purchase date is required.', 'fgp-date');
+    }
+    if (mb_strlen($reference) > 50) {
+        throw new FarmFail('Reference is too long (maximum 50 characters).', 'fgp-reference');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'fgp-note');
+    }
+    if (!is_array($items) || $items === [] || count($items) > 100) {
+        throw new FarmFail('Add at least one item (maximum 100 items).');
+    }
+
+    $goodSet  = array_flip(array_map('intval', $pdo->query('SELECT finishedgoodid FROM finishedgoods')->fetchAll(PDO::FETCH_COLUMN)));
+    $accounts = farm_accounts($pdo);
+    $lines = [];
+    $debits = [];
+    $totalCents = 0;
+
+    foreach (array_values($items) as $i => $it) {
+        $n = $i + 1;
+        if (!is_array($it)) {
+            throw new FarmFail("Item $n is not valid.");
+        }
+        $good = (int)($it['finishedgoodid'] ?? 0);
+        $qty  = trim((string)($it['quantity'] ?? ''));
+        $cost = trim((string)($it['costeach'] ?? ''));
+        $acc  = (int)($it['debitaccountid'] ?? 0);
+
+        if (!isset($goodSet[$good])) {
+            throw new FarmFail("Item $n: select a finished good.");
+        }
+        if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+            throw new FarmFail("Item $n: quantity must be above 0 (up to 4 decimals).");
+        }
+        if (!preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $cost)) {
+            throw new FarmFail("Item $n: cost each must be 0 or more (up to 2 decimals).");
+        }
+        if (!isset($accounts['fg'][$acc])) {
+            throw new FarmFail("Item $n: select a Finished Goods Inventory account.");
+        }
+        $lineCents = (int)round(((float)$qty * (float)$cost + 1e-9) * 100);
+        if ($lineCents > 99999999999) {
+            throw new FarmFail("Item $n: the total cost is too large.");
+        }
+        $lines[]      = ['good' => $good, 'qty' => $qty, 'cost' => $cost, 'total' => $lineCents, 'acc' => $acc];
+        $debits[$acc] = ($debits[$acc] ?? 0) + $lineCents;
+        $totalCents  += $lineCents;
+    }
+
+    if ($totalCents <= 0) {
+        throw new FarmFail('The purchase total must be above 0.');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $paidRaw)) {
+        throw new FarmFail('Paid Amount must be 0 or more with up to 2 decimals.', 'fgp-paid');
+    }
+    $paidCents = farm_cents($paidRaw);
+    if ($paidCents > $totalCents) {
+        throw new FarmFail('Paid Amount cannot be above the Total Amount.', 'fgp-paid');
+    }
+    $unpaidCents = $totalCents - $paidCents;
+    if ($paidCents > 0 && !isset($accounts['paidfrom'][$paidFrom])) {
+        throw new FarmFail('Select the account the payment came from.', 'fgp-paidfrom');
+    }
+    if ($unpaidCents > 0 && !isset($accounts['payable'][$payable])) {
+        throw new FarmFail('Select the payable account for the unpaid part.', 'fgp-payable');
+    }
+
+    return [
+        'supplierId' => $supplierId, 'date' => $date, 'reference' => $reference, 'note' => $note,
+        'lines' => $lines, 'debits' => $debits,
+        'totalCents' => $totalCents, 'paidCents' => $paidCents, 'unpaidCents' => $unpaidCents,
+        'paidFromId' => $paidCents > 0 ? $paidFrom : null,
+        'payableId'  => $unpaidCents > 0 ? $payable : null,
+    ];
+}
+
+function farm_fgp_write(PDO $pdo, array $d, int $editId): int
+{
+    return (int)farm_run($pdo, static function () use ($pdo, $d, $editId): int {
+        $st = $pdo->prepare("SELECT name FROM suppliers WHERE supplierid = :s AND LOWER(name) <> 'none' FOR UPDATE");
+        $st->execute(['s' => $d['supplierId']]);
+        $supplier = $st->fetchColumn();
+        if ($supplier === false) {
+            throw new FarmFail('The selected supplier does not exist.', 'fgp-supplier');
+        }
+
+        $header = [
+            's' => $d['supplierId'], 'd' => $d['date'], 'r' => $d['reference'] === '' ? null : $d['reference'], 't' => farm_money($d['totalCents']),
+            'p' => farm_money($d['paidCents']), 'f' => $d['paidFromId'], 'y' => $d['payableId'], 'n' => $d['note'] === '' ? null : $d['note'],
+        ];
+
+        $oldGoods = [];
+        if ($editId > 0) {
+            $st = $pdo->prepare('SELECT fgpurchaseid FROM fgpurchases WHERE fgpurchaseid = :i FOR UPDATE');
+            $st->execute(['i' => $editId]);
+            if ($st->fetchColumn() === false) {
+                throw new FarmFail('Purchase not found. Refresh the page.', '');
+            }
+            $st = $pdo->prepare('SELECT DISTINCT finishedgoodid FROM fgpurchaseitems WHERE fgpurchaseid = :i');
+            $st->execute(['i' => $editId]);
+            $oldGoods = $st->fetchAll(PDO::FETCH_COLUMN);
+            $pdo->prepare('UPDATE fgpurchases SET supplierid = :s, purchasedate = :d, reference = :r, totalamount = :t, paidamount = :p,
+                paidfromaccountid = :f, payableaccountid = :y, note = :n WHERE fgpurchaseid = :i')->execute($header + ['i' => $editId]);
+            $pdo->prepare('DELETE FROM fgpurchaseitems WHERE fgpurchaseid = :i')->execute(['i' => $editId]);
+            farm_journal_delete($pdo, $editId, 'fgpurchase');
+            $id = $editId;
+        } else {
+            $pdo->prepare('INSERT INTO fgpurchases (supplierid, purchasedate, reference, totalamount, paidamount, paidfromaccountid, payableaccountid, note)
+                VALUES (:s, :d, :r, :t, :p, :f, :y, :n)')->execute($header);
+            $id = (int)$pdo->lastInsertId();
+        }
+
+        $item = $pdo->prepare('INSERT INTO fgpurchaseitems (fgpurchaseid, finishedgoodid, quantity, costeach, totalcost, debitaccountid)
+            VALUES (:p, :g, :q, :c, :t, :a)');
+        foreach ($d['lines'] as $l) {
+            $item->execute(['p' => $id, 'g' => $l['good'], 'q' => $l['qty'], 'c' => $l['cost'], 't' => farm_money($l['total']), 'a' => $l['acc']]);
+        }
+
+        // Journal: Debit Finished Goods Inventory, Credit paid-from (paid part), Credit payable (unpaid part).
+        $lines = [];
+        foreach ($d['debits'] as $account => $cents) {
+            $lines[] = [(int)$account, $cents, 0];
+        }
+        if ($d['paidCents'] > 0) {
+            $lines[] = [(int)$d['paidFromId'], 0, $d['paidCents']];
+        }
+        if ($d['unpaidCents'] > 0) {
+            $lines[] = [(int)$d['payableId'], 0, $d['unpaidCents']];
+        }
+        farm_wip_journal($pdo, 'fgpurchase', $id, $d['date'], "Finished goods purchase #$id $supplier", $d['totalCents'], $lines);
+
+        if ($d['paidCents'] > 0) {
+            $pdo->prepare('SELECT accountid FROM accounts WHERE accountid = :a FOR UPDATE')->execute(['a' => $d['paidFromId']]);
+            if (farm_balance($pdo, (int)$d['paidFromId']) < 0) {
+                throw new FarmFail('Not enough money in the paid-from account.', 'fgp-paidfrom');
+            }
+        }
+
+        farm_fg_check_stock($pdo, array_merge($oldGoods, array_column($d['lines'], 'good')));
+        farm_log($pdo, $editId > 0 ? 'Update' : 'Add', ($editId > 0 ? 'Finished goods purchase updated' : 'Finished goods purchase added') . ": #$id from $supplier");
+
+        return $id;
+    });
+}
+
+function farm_fgp_save(PDO $pdo): array
+{
+    $id = farm_fgp_write($pdo, farm_fgp_input($pdo), 0);
+
+    return ['success' => true, 'message' => 'Finished goods purchase #' . $id . ' saved successfully.', 'id' => $id];
+}
+
+function farm_fgp_update(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    if ($id === 0) {
+        throw new FarmFail('Purchase not found. Refresh the page.', '');
+    }
+    farm_fgp_write($pdo, farm_fgp_input($pdo), $id);
+
+    return ['success' => true, 'message' => 'Finished goods purchase #' . $id . ' updated successfully.', 'id' => $id];
+}
+
+function farm_fgp_list(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT p.fgpurchaseid AS id, p.purchasedate, COALESCE(s.name, \'\') AS suppliername, COALESCE(p.reference, \'\') AS reference,
+            p.totalamount, p.paidamount
+        FROM fgpurchases p LEFT JOIN suppliers s ON s.supplierid = p.supplierid
+        ORDER BY p.purchasedate DESC, p.fgpurchaseid DESC')->fetchAll(PDO::FETCH_ASSOC);
+
+    $out = [];
+    foreach ($rows as $r) {
+        $total = farm_cents($r['totalamount']);
+        $paid  = farm_cents($r['paidamount']);
+        $out[] = [
+            'id' => (int)$r['id'], 'purchasedate' => (string)$r['purchasedate'], 'suppliername' => (string)$r['suppliername'],
+            'reference' => (string)$r['reference'], 'total' => farm_money($total), 'paid' => farm_money($paid),
+            'balance' => farm_money(max(0, $total - $paid)), 'status' => farm_status($total, $paid),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function farm_fgp_get(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT p.fgpurchaseid AS id, p.purchasedate, p.reference, p.note, p.totalamount, p.paidamount,
+            COALESCE(s.name, \'\') AS suppliername, COALESCE(fa.accountname, \'\') AS paidfromname, COALESCE(pa.accountname, \'\') AS payablename
+        FROM fgpurchases p
+        LEFT JOIN suppliers s ON s.supplierid = p.supplierid
+        LEFT JOIN accounts fa ON fa.accountid = p.paidfromaccountid
+        LEFT JOIN accounts pa ON pa.accountid = p.payableaccountid
+        WHERE p.fgpurchaseid = :i');
+    $st->execute(['i' => $id]);
+    $p = $st->fetch(PDO::FETCH_ASSOC);
+    if ($p === false) {
+        throw new FarmFail('Purchase not found. Refresh the page.', '');
+    }
+
+    $st = $pdo->prepare('SELECT i.quantity, i.costeach, i.totalcost, COALESCE(g.finishedgoodname, \'\') AS name, COALESCE(g.unit, \'\') AS unit
+        FROM fgpurchaseitems i
+        LEFT JOIN finishedgoods g ON g.finishedgoodid = i.finishedgoodid
+        WHERE i.fgpurchaseid = :i ORDER BY i.fgpurchaseitemid');
+    $st->execute(['i' => $id]);
+    $lines = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $lines[] = [
+            'name'       => (string)$l['name'],
+            'unit'       => (string)$l['unit'],
+            'quantity'   => dt_qty($l['quantity']),
+            'costeach'   => farm_dec($l['costeach']),
+            'totalcost'  => farm_dec($l['totalcost']),
+            'expiredate' => '',
+        ];
+    }
+
+    $total = farm_cents($p['totalamount']);
+    $paid  = farm_cents($p['paidamount']);
+
+    return ['success' => true, 'data' => [
+        'purchase' => [
+            'kind'         => 'fg',
+            'id'           => (int)$p['id'],
+            'purchasedate' => (string)$p['purchasedate'],
+            'suppliername' => (string)$p['suppliername'],
+            'reference'    => (string)($p['reference'] ?? ''),
+            'note'         => (string)($p['note'] ?? ''),
+            'paidfrom'     => (string)$p['paidfromname'],
+            'payable'      => (string)$p['payablename'],
+            'total'        => farm_money($total),
+            'paid'         => farm_money($paid),
+            'balance'      => farm_money(max(0, $total - $paid)),
+            'status'       => farm_status($total, $paid),
+        ],
+        'lines' => $lines,
+    ]];
+}
+
+function farm_fgp_edit(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT fgpurchaseid, supplierid, purchasedate, reference, note, paidamount, paidfromaccountid, payableaccountid
+        FROM fgpurchases WHERE fgpurchaseid = :i');
+    $st->execute(['i' => $id]);
+    $p = $st->fetch(PDO::FETCH_ASSOC);
+    if ($p === false) {
+        throw new FarmFail('Purchase not found. Refresh the page.', '');
+    }
+    $st = $pdo->prepare('SELECT finishedgoodid, quantity, costeach, debitaccountid FROM fgpurchaseitems WHERE fgpurchaseid = :i ORDER BY fgpurchaseitemid');
+    $st->execute(['i' => $id]);
+    $items = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $items[] = [
+            'finishedgoodid' => (int)$l['finishedgoodid'], 'quantity' => farm_qty_plain($l['quantity']),
+            'costeach' => farm_dec($l['costeach']), 'debitaccountid' => (int)$l['debitaccountid'],
+        ];
+    }
+
+    return ['success' => true, 'data' => [
+        'purchase' => [
+            'id' => (int)$p['fgpurchaseid'], 'supplierid' => (int)$p['supplierid'], 'purchasedate' => (string)$p['purchasedate'],
+            'reference' => (string)($p['reference'] ?? ''), 'note' => (string)($p['note'] ?? ''), 'paidamount' => farm_dec($p['paidamount']),
+            'paidfromaccountid' => (int)($p['paidfromaccountid'] ?? 0), 'payableaccountid' => (int)($p['payableaccountid'] ?? 0),
+        ],
+        'items' => $items,
+    ]];
+}
+
+function farm_fgp_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    try {
+        farm_run($pdo, static function () use ($pdo, $id): void {
+            $st = $pdo->prepare('SELECT supplierid FROM fgpurchases WHERE fgpurchaseid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $supplierId = $st->fetchColumn();
+            if ($supplierId === false) {
+                throw new FarmFail('Purchase not found. Refresh the page.', '');
+            }
+            $st = $pdo->prepare('SELECT name FROM suppliers WHERE supplierid = :s');
+            $st->execute(['s' => $supplierId]);
+            $name = (string)($st->fetchColumn() ?: '');
+            $st = $pdo->prepare('SELECT DISTINCT finishedgoodid FROM fgpurchaseitems WHERE fgpurchaseid = :i');
+            $st->execute(['i' => $id]);
+            $goods = $st->fetchAll(PDO::FETCH_COLUMN);
+
+            farm_journal_delete($pdo, $id, 'fgpurchase');
+            $pdo->prepare('DELETE FROM fgpurchaseitems WHERE fgpurchaseid = :i')->execute(['i' => $id]);
+            $pdo->prepare('DELETE FROM fgpurchases WHERE fgpurchaseid = :i')->execute(['i' => $id]);
+            farm_fg_check_stock($pdo, $goods);
+            farm_log($pdo, 'Delete', "Finished goods purchase deleted: #$id $name");
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {
+            throw new FarmFail('Cannot delete: the purchase is used in other records.', '');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Finished goods purchase #' . $id . ' deleted.'];
+}
+
+/* ---------- Finished goods sales (tables fgsales, fgsaleitems, journal sourcetype 'fgsale') ---------- */
+
+/** Receivable accounts: Assets, ON, no sub-accounts, with "receivable" in the name. */
+function farm_receivable_accounts(PDO $pdo): array
+{
+    return $pdo->query("SELECT a.accountid, a.accountname FROM accounts a
+        WHERE a.status = 'ON' AND a.accounttype = 'Assets' AND a.accountname LIKE '%receivable%'
+          AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_KEY_PAIR);
+}
+
+/** Stock of one finished good (view finishedgoodstock). $excludeSale = sale being edited: its own items are added back. */
+function farm_fgs_stock(PDO $pdo, int $goodId, int $excludeSale = 0): array
+{
+    $st = $pdo->prepare('SELECT finishedgoodname, unit, availablequantity, stockcost FROM finishedgoodstock WHERE finishedgoodid = :i');
+    $st->execute(['i' => $goodId]);
+    $row = $st->fetch(PDO::FETCH_ASSOC);
+    if ($row === false) {
+        throw new FarmFail('The selected finished good does not exist.', '');
+    }
+    $qty  = (float)$row['availablequantity'];
+    $cost = (float)$row['stockcost'];
+    if ($excludeSale > 0) {
+        $st = $pdo->prepare('SELECT COALESCE(SUM(quantity), 0), COALESCE(SUM(totalcost), 0) FROM fgsaleitems WHERE fgsaleid = :s AND finishedgoodid = :g');
+        $st->execute(['s' => $excludeSale, 'g' => $goodId]);
+        [$oq, $oc] = $st->fetch(PDO::FETCH_NUM);
+        $qty  += (float)$oq;
+        $cost += (float)$oc;
+    }
+
+    return ['name' => (string)$row['finishedgoodname'], 'unit' => (string)$row['unit'], 'qty' => round($qty, 4), 'cost' => round($cost, 2)];
+}
+
+function farm_fgs_input(PDO $pdo): array
+{
+    $customerId = max(0, (int)($_POST['customerid'] ?? 0));
+    $date       = trim((string)($_POST['saledate'] ?? ''));
+    $reference  = trim((string)($_POST['reference'] ?? ''));
+    $note       = trim((string)($_POST['note'] ?? ''));
+    $recvRaw    = trim((string)($_POST['receivedamount'] ?? ''));
+    $recvRaw    = $recvRaw === '' ? '0' : $recvRaw;
+    $recvAcc    = (int)($_POST['receivedaccountid'] ?? 0);
+    $recvableAcc = (int)($_POST['receivableaccountid'] ?? 0);
+    $revAcc     = (int)($_POST['revenueaccountid'] ?? 0);
+    $cogsAcc    = (int)($_POST['cogsaccountid'] ?? 0);
+    $items      = json_decode((string)($_POST['items'] ?? ''), true);
+
+    if ($customerId === 0) {
+        throw new FarmFail('Customer is required.', 'fgs-customer');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid sale date is required.', 'fgs-date');
+    }
+    if (mb_strlen($reference) > 50) {
+        throw new FarmFail('Reference is too long (maximum 50 characters).', 'fgs-reference');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'fgs-note');
+    }
+    if (!is_array($items) || $items === [] || count($items) > 100) {
+        throw new FarmFail('Add at least one item (maximum 100 items).');
+    }
+
+    $goodSet  = array_flip(array_map('intval', $pdo->query('SELECT finishedgoodid FROM finishedgoods')->fetchAll(PDO::FETCH_COLUMN)));
+    $accounts = farm_accounts($pdo);
+    $lines = [];
+    $totalCents = 0;
+    foreach (array_values($items) as $i => $it) {
+        $n = $i + 1;
+        if (!is_array($it)) {
+            throw new FarmFail("Item $n is not valid.");
+        }
+        $good  = (int)($it['finishedgoodid'] ?? 0);
+        $qty   = trim((string)($it['quantity'] ?? ''));
+        $price = trim((string)($it['priceeach'] ?? ''));
+        if (!isset($goodSet[$good])) {
+            throw new FarmFail("Item $n: select a finished good.");
+        }
+        if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+            throw new FarmFail("Item $n: quantity must be above 0 (up to 4 decimals).");
+        }
+        if (!preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $price)) {
+            throw new FarmFail("Item $n: price each must be 0 or more (up to 2 decimals).");
+        }
+        $lineCents = (int)round(((float)$qty * (float)$price + 1e-9) * 100);
+        if ($lineCents > 99999999999) {
+            throw new FarmFail("Item $n: the total price is too large.");
+        }
+        $lines[]     = ['good' => $good, 'qty' => $qty, 'price' => $price, 'total' => $lineCents];
+        $totalCents += $lineCents;
+    }
+    if ($totalCents <= 0) {
+        throw new FarmFail('The sale total must be above 0.');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $recvRaw)) {
+        throw new FarmFail('Received Amount must be 0 or more with up to 2 decimals.', 'fgs-received');
+    }
+    $recvCents = farm_cents($recvRaw);
+    if ($recvCents > $totalCents) {
+        throw new FarmFail('Received Amount cannot be above the Total Amount.', 'fgs-received');
+    }
+    $unpaidCents = $totalCents - $recvCents;
+    if ($recvCents > 0 && !isset($accounts['paidfrom'][$recvAcc])) {
+        throw new FarmFail('Select the account the money was received in.', 'fgs-receivedin');
+    }
+    if ($unpaidCents > 0 && !isset(farm_receivable_accounts($pdo)[$recvableAcc])) {
+        throw new FarmFail('Select the receivable account for the unpaid part.', 'fgs-receivable');
+    }
+    if (!isset($accounts['gain'][$revAcc])) {
+        throw new FarmFail('Select the sales revenue account.', 'fgs-revenue');
+    }
+    if (!isset($accounts['loss'][$cogsAcc])) {
+        throw new FarmFail('Select the cost of goods sold account.', 'fgs-cogs');
+    }
+
+    return [
+        'customerId' => $customerId, 'date' => $date, 'reference' => $reference, 'note' => $note, 'lines' => $lines,
+        'totalCents' => $totalCents, 'recvCents' => $recvCents, 'unpaidCents' => $unpaidCents,
+        'recvAcc' => $recvCents > 0 ? $recvAcc : null, 'recvableAcc' => $unpaidCents > 0 ? $recvableAcc : (int)(array_key_first(farm_receivable_accounts($pdo)) ?? 0),
+        'revAcc' => $revAcc, 'cogsAcc' => $cogsAcc, 'fgAcc' => array_key_first($accounts['fg']),
+    ];
+}
+
+function farm_fgs_write(PDO $pdo, array $d, int $editId): int
+{
+    return (int)farm_run($pdo, static function () use ($pdo, $d, $editId): int {
+        $st = $pdo->prepare('SELECT name FROM customers WHERE customerid = :c FOR UPDATE');
+        $st->execute(['c' => $d['customerId']]);
+        $customer = $st->fetchColumn();
+        if ($customer === false) {
+            throw new FarmFail('The selected customer does not exist.', 'fgs-customer');
+        }
+
+        if ($editId > 0) {
+            $st = $pdo->prepare('SELECT fgsaleid FROM fgsales WHERE fgsaleid = :i FOR UPDATE');
+            $st->execute(['i' => $editId]);
+            if ($st->fetchColumn() === false) {
+                throw new FarmFail('Sale not found. Refresh the page.', '');
+            }
+        }
+
+        // Cost of each line = average cost of the stock (the sale being edited is not counted)
+        $lines  = $d['lines'];
+        $byGood = [];
+        foreach ($lines as $k => $l) {
+            $byGood[$l['good']][] = $k;
+        }
+        ksort($byGood);
+        $costCents = 0;
+        foreach ($byGood as $g => $keys) {
+            $pdo->prepare('SELECT finishedgoodid FROM finishedgoods WHERE finishedgoodid = :g FOR UPDATE')->execute(['g' => $g]);
+            $s      = farm_fgs_stock($pdo, (int)$g, $editId);
+            $qtySum = 0.0;
+            foreach ($keys as $k) {
+                $qtySum += (float)$lines[$k]['qty'];
+            }
+            if ($qtySum - $s['qty'] > 0.00005) {
+                throw new FarmFail('Not enough stock of "' . $s['name'] . '": only ' . dt_qty($s['qty']) . ' ' . $s['unit'] . ' available.', '');
+            }
+            $stockCents = max(0, farm_cents($s['cost']));
+            $groupCents = abs($qtySum - $s['qty']) < 0.00005 ? $stockCents : ($s['qty'] > 0 ? (int)round($qtySum * $stockCents / $s['qty']) : 0);
+            $left       = $groupCents;
+            $lastKey    = end($keys);
+            foreach ($keys as $k) {
+                $c = $k === $lastKey ? $left : (int)round($groupCents * (float)$lines[$k]['qty'] / $qtySum);
+                $left -= $c;
+                $lines[$k]['costcents'] = max(0, $c);
+            }
+            $costCents += $groupCents;
+        }
+        if ($d['fgAcc'] === null) {
+            throw new FarmFail('No Finished Goods Inventory account found. Its dropdownroles must contain fginventory in Chart of Accounts.', '');
+        }
+
+        $header = [
+            'c' => $d['customerId'], 'd' => $d['date'], 'r' => $d['reference'] === '' ? null : $d['reference'], 't' => farm_money($d['totalCents']),
+            'p' => farm_money($d['recvCents']), 'f' => $d['recvAcc'], 'y' => $d['recvableAcc'], 'v' => $d['revAcc'], 'g' => $d['cogsAcc'],
+            'k' => (int)$d['fgAcc'], 'n' => $d['note'] === '' ? null : $d['note'],
+        ];
+        if ($editId > 0) {
+            $pdo->prepare('UPDATE fgsales SET customerid = :c, saledate = :d, reference = :r, totalamount = :t, paidamount = :p, receivedinaccountid = :f,
+                receivableaccountid = :y, revenueaccountid = :v, cogsaccountid = :g, inventoryaccountid = :k, note = :n WHERE fgsaleid = :i')->execute($header + ['i' => $editId]);
+            $pdo->prepare('DELETE FROM fgsaleitems WHERE fgsaleid = :i')->execute(['i' => $editId]);
+            farm_journal_delete($pdo, $editId, 'fgsale');
+            $id = $editId;
+        } else {
+            $pdo->prepare('INSERT INTO fgsales (customerid, saledate, reference, totalamount, paidamount, receivedinaccountid, receivableaccountid,
+                revenueaccountid, cogsaccountid, inventoryaccountid, note) VALUES (:c, :d, :r, :t, :p, :f, :y, :v, :g, :k, :n)')->execute($header);
+            $id = (int)$pdo->lastInsertId();
+        }
+
+        $item = $pdo->prepare('INSERT INTO fgsaleitems (fgsaleid, finishedgoodid, quantity, priceeach, linetotal, costeach, totalcost)
+            VALUES (:s, :g, :q, :p, :t, :ce, :ct)');
+        foreach ($lines as $l) {
+            $q = (float)$l['qty'];
+            $item->execute([
+                's' => $id, 'g' => $l['good'], 'q' => $l['qty'], 'p' => $l['price'], 't' => farm_money($l['total']),
+                'ce' => farm_money((int)round($l['costcents'] / $q)), 'ct' => farm_money($l['costcents']),
+            ]);
+        }
+
+        // Journal: Dr received-in, Dr receivable, Cr revenue; Dr cost of goods sold, Cr Finished Goods Inventory.
+        $j = [];
+        if ($d['recvCents'] > 0) {
+            $j[] = [(int)$d['recvAcc'], $d['recvCents'], 0];
+        }
+        if ($d['unpaidCents'] > 0) {
+            $j[] = [(int)$d['recvableAcc'], $d['unpaidCents'], 0];
+        }
+        $j[] = [(int)$d['revAcc'], 0, $d['totalCents']];
+        if ($costCents > 0) {
+            $j[] = [(int)$d['cogsAcc'], $costCents, 0];
+            $j[] = [(int)$d['fgAcc'], 0, $costCents];
+        }
+        farm_wip_journal($pdo, 'fgsale', $id, $d['date'], "Finished goods sale #$id $customer", $d['totalCents'] + $costCents, $j);
+
+        farm_fg_check_stock($pdo, array_keys($byGood));
+        farm_log($pdo, $editId > 0 ? 'Update' : 'Add', ($editId > 0 ? 'Finished goods sale updated' : 'Finished goods sale added') . ": #$id to $customer");
+
+        return $id;
+    });
+}
+
+function farm_fgs_save(PDO $pdo): array
+{
+    $id = farm_fgs_write($pdo, farm_fgs_input($pdo), 0);
+
+    return ['success' => true, 'message' => 'Finished goods sale #' . $id . ' saved successfully.', 'id' => $id];
+}
+
+function farm_fgs_update(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    if ($id === 0) {
+        throw new FarmFail('Sale not found. Refresh the page.', '');
+    }
+    farm_fgs_write($pdo, farm_fgs_input($pdo), $id);
+
+    return ['success' => true, 'message' => 'Finished goods sale #' . $id . ' updated successfully.', 'id' => $id];
+}
+
+function farm_fgs_list(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT s.fgsaleid AS id, s.saledate, COALESCE(c.name, \'\') AS customername, COALESCE(s.reference, \'\') AS reference,
+            s.totalamount, s.paidamount AS receivedamount
+        FROM fgsales s LEFT JOIN customers c ON c.customerid = s.customerid
+        ORDER BY s.saledate DESC, s.fgsaleid DESC')->fetchAll(PDO::FETCH_ASSOC);
+
+    $out = [];
+    foreach ($rows as $r) {
+        $total = farm_cents($r['totalamount']);
+        $paid  = farm_cents($r['receivedamount']);
+        $out[] = [
+            'id' => (int)$r['id'], 'saledate' => (string)$r['saledate'], 'customername' => (string)$r['customername'],
+            'reference' => (string)$r['reference'], 'total' => farm_money($total), 'paid' => farm_money($paid),
+            'balance' => farm_money(max(0, $total - $paid)), 'status' => farm_status($total, $paid),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function farm_fgs_get(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT s.fgsaleid, s.saledate, s.reference, s.note, s.totalamount, s.paidamount,
+            COALESCE(c.name, \'\') AS customername, COALESCE(ra.accountname, \'\') AS receivedname, COALESCE(va.accountname, \'\') AS receivablename
+        FROM fgsales s
+        LEFT JOIN customers c ON c.customerid = s.customerid
+        LEFT JOIN accounts ra ON ra.accountid = s.receivedinaccountid
+        LEFT JOIN accounts va ON va.accountid = s.receivableaccountid
+        WHERE s.fgsaleid = :i');
+    $st->execute(['i' => $id]);
+    $s = $st->fetch(PDO::FETCH_ASSOC);
+    if ($s === false) {
+        throw new FarmFail('Sale not found. Refresh the page.', '');
+    }
+
+    $st = $pdo->prepare('SELECT i.quantity, i.priceeach, i.linetotal, COALESCE(g.finishedgoodname, \'\') AS name, COALESCE(g.unit, \'\') AS unit
+        FROM fgsaleitems i
+        LEFT JOIN finishedgoods g ON g.finishedgoodid = i.finishedgoodid
+        WHERE i.fgsaleid = :i ORDER BY i.fgsaleitemid');
+    $st->execute(['i' => $id]);
+    $lines = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $lines[] = [
+            'name'       => (string)$l['name'],
+            'unit'       => (string)$l['unit'],
+            'quantity'   => dt_qty($l['quantity']),
+            'costeach'   => farm_dec($l['priceeach']),
+            'totalcost'  => farm_dec($l['linetotal']),
+            'expiredate' => '',
+        ];
+    }
+
+    $total = farm_cents($s['totalamount']);
+    $paid  = farm_cents($s['paidamount']);
+
+    return ['success' => true, 'data' => [
+        'purchase' => [
+            'kind'         => 'fgsale',
+            'id'           => (int)$s['fgsaleid'],
+            'purchasedate' => (string)$s['saledate'],
+            'suppliername' => (string)$s['customername'],
+            'reference'    => (string)($s['reference'] ?? ''),
+            'note'         => (string)($s['note'] ?? ''),
+            'paidfrom'     => (string)$s['receivedname'],
+            'payable'      => $total > $paid ? (string)$s['receivablename'] : '',
+            'total'        => farm_money($total),
+            'paid'         => farm_money($paid),
+            'balance'      => farm_money(max(0, $total - $paid)),
+            'status'       => farm_status($total, $paid),
+        ],
+        'lines' => $lines,
+    ]];
+}
+
+function farm_fgs_edit(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT fgsaleid, customerid, saledate, reference, note, paidamount AS receivedamount, receivedinaccountid AS receivedaccountid, receivableaccountid, revenueaccountid, cogsaccountid
+        FROM fgsales WHERE fgsaleid = :i');
+    $st->execute(['i' => $id]);
+    $p = $st->fetch(PDO::FETCH_ASSOC);
+    if ($p === false) {
+        throw new FarmFail('Sale not found. Refresh the page.', '');
+    }
+    $st = $pdo->prepare('SELECT finishedgoodid, quantity, priceeach FROM fgsaleitems WHERE fgsaleid = :i ORDER BY fgsaleitemid');
+    $st->execute(['i' => $id]);
+    $items = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $items[] = ['finishedgoodid' => (int)$l['finishedgoodid'], 'quantity' => farm_qty_plain($l['quantity']), 'priceeach' => farm_dec($l['priceeach'])];
+    }
+
+    return ['success' => true, 'data' => [
+        'sale' => [
+            'id' => (int)$p['fgsaleid'], 'customerid' => (int)$p['customerid'], 'saledate' => (string)$p['saledate'],
+            'reference' => (string)($p['reference'] ?? ''), 'note' => (string)($p['note'] ?? ''), 'receivedamount' => farm_dec($p['receivedamount']),
+            'receivedaccountid' => (int)($p['receivedaccountid'] ?? 0), 'receivableaccountid' => (int)($p['receivableaccountid'] ?? 0),
+            'revenueaccountid' => (int)$p['revenueaccountid'], 'cogsaccountid' => (int)$p['cogsaccountid'],
+        ],
+        'items' => $items,
+    ]];
+}
+
+function farm_fgs_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    try {
+        farm_run($pdo, static function () use ($pdo, $id): void {
+            $st = $pdo->prepare('SELECT COALESCE(c.name, \'\') FROM fgsales s LEFT JOIN customers c ON c.customerid = s.customerid WHERE s.fgsaleid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $name = $st->fetchColumn();
+            if ($name === false) {
+                throw new FarmFail('Sale not found. Refresh the page.', '');
+            }
+            farm_journal_delete($pdo, $id, 'fgsale');
+            $pdo->prepare('DELETE FROM fgsaleitems WHERE fgsaleid = :i')->execute(['i' => $id]);
+            $pdo->prepare('DELETE FROM fgsales WHERE fgsaleid = :i')->execute(['i' => $id]);
+            farm_log($pdo, 'Delete', "Finished goods sale deleted: #$id $name");
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {
+            throw new FarmFail('Cannot delete: the sale is used in other records.', '');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Finished goods sale #' . $id . ' deleted.'];
+}
+
+/* ---------- Finished goods quotations (tables fgquotations, fgquotationitems). No stock change, no journal entry. ---------- */
+
+function farm_fgq_input(PDO $pdo): array
+{
+    $customerId = max(0, (int)($_POST['customerid'] ?? 0));
+    $date       = trim((string)($_POST['quotationdate'] ?? ''));
+    $valid      = trim((string)($_POST['validuntil'] ?? ''));
+    $reference  = trim((string)($_POST['reference'] ?? ''));
+    $note       = trim((string)($_POST['note'] ?? ''));
+    $items      = json_decode((string)($_POST['items'] ?? ''), true);
+
+    if ($customerId === 0) {
+        throw new FarmFail('Customer is required.', 'fgq-customer');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid quotation date is required.', 'fgq-date');
+    }
+    if ($valid !== '' && (!farm_valid_date($valid) || $valid < $date)) {
+        throw new FarmFail('Valid Until must be a valid date, not before the quotation date.', 'fgq-valid');
+    }
+    if (mb_strlen($reference) > 50) {
+        throw new FarmFail('Reference is too long (maximum 50 characters).', 'fgq-reference');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'fgq-note');
+    }
+    if (!is_array($items) || $items === [] || count($items) > 100) {
+        throw new FarmFail('Add at least one item (maximum 100 items).');
+    }
+
+    $goodSet = array_flip(array_map('intval', $pdo->query('SELECT finishedgoodid FROM finishedgoods')->fetchAll(PDO::FETCH_COLUMN)));
+    $lines = [];
+    $totalCents = 0;
+    foreach (array_values($items) as $i => $it) {
+        $n = $i + 1;
+        if (!is_array($it)) {
+            throw new FarmFail("Item $n is not valid.");
+        }
+        $good  = (int)($it['finishedgoodid'] ?? 0);
+        $qty   = trim((string)($it['quantity'] ?? ''));
+        $price = trim((string)($it['priceeach'] ?? ''));
+        if (!isset($goodSet[$good])) {
+            throw new FarmFail("Item $n: select a finished good.");
+        }
+        if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+            throw new FarmFail("Item $n: quantity must be above 0 (up to 4 decimals).");
+        }
+        if (!preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $price)) {
+            throw new FarmFail("Item $n: price each must be 0 or more (up to 2 decimals).");
+        }
+        $lineCents = (int)round(((float)$qty * (float)$price + 1e-9) * 100);
+        if ($lineCents > 99999999999) {
+            throw new FarmFail("Item $n: the total price is too large.");
+        }
+        $lines[]     = ['good' => $good, 'qty' => $qty, 'price' => $price, 'total' => $lineCents];
+        $totalCents += $lineCents;
+    }
+    if ($totalCents <= 0) {
+        throw new FarmFail('The quotation total must be above 0.');
+    }
+
+    return ['customerId' => $customerId, 'date' => $date, 'valid' => $valid === '' ? null : $valid,
+        'reference' => $reference, 'note' => $note, 'lines' => $lines, 'totalCents' => $totalCents];
+}
+
+function farm_fgq_write(PDO $pdo, array $d, int $editId): int
+{
+    return (int)farm_run($pdo, static function () use ($pdo, $d, $editId): int {
+        $st = $pdo->prepare('SELECT name FROM customers WHERE customerid = :c FOR UPDATE');
+        $st->execute(['c' => $d['customerId']]);
+        $customer = $st->fetchColumn();
+        if ($customer === false) {
+            throw new FarmFail('The selected customer does not exist.', 'fgq-customer');
+        }
+        $header = [
+            'c' => $d['customerId'], 'd' => $d['date'], 'v' => $d['valid'], 'r' => $d['reference'] === '' ? null : $d['reference'],
+            't' => farm_money($d['totalCents']), 'n' => $d['note'] === '' ? null : $d['note'],
+        ];
+        if ($editId > 0) {
+            $st = $pdo->prepare('SELECT fgquotationid FROM fgquotations WHERE fgquotationid = :i FOR UPDATE');
+            $st->execute(['i' => $editId]);
+            if ($st->fetchColumn() === false) {
+                throw new FarmFail('Quotation not found. Refresh the page.', '');
+            }
+            $pdo->prepare('UPDATE fgquotations SET customerid = :c, quotationdate = :d, validuntil = :v, reference = :r, totalamount = :t, note = :n
+                WHERE fgquotationid = :i')->execute($header + ['i' => $editId]);
+            $pdo->prepare('DELETE FROM fgquotationitems WHERE fgquotationid = :i')->execute(['i' => $editId]);
+            $id = $editId;
+        } else {
+            $pdo->prepare('INSERT INTO fgquotations (customerid, quotationdate, validuntil, reference, totalamount, note)
+                VALUES (:c, :d, :v, :r, :t, :n)')->execute($header);
+            $id = (int)$pdo->lastInsertId();
+        }
+        $item = $pdo->prepare('INSERT INTO fgquotationitems (fgquotationid, finishedgoodid, quantity, priceeach, linetotal) VALUES (:q, :g, :n, :p, :t)');
+        foreach ($d['lines'] as $l) {
+            $item->execute(['q' => $id, 'g' => $l['good'], 'n' => $l['qty'], 'p' => $l['price'], 't' => farm_money($l['total'])]);
+        }
+        farm_log($pdo, $editId > 0 ? 'Update' : 'Add', ($editId > 0 ? 'Finished goods quotation updated' : 'Finished goods quotation added') . ": #$id for $customer");
+
+        return $id;
+    });
+}
+
+function farm_fgq_save(PDO $pdo): array
+{
+    $id = farm_fgq_write($pdo, farm_fgq_input($pdo), 0);
+
+    return ['success' => true, 'message' => 'Quotation #' . $id . ' saved successfully.', 'id' => $id];
+}
+
+function farm_fgq_update(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    if ($id === 0) {
+        throw new FarmFail('Quotation not found. Refresh the page.', '');
+    }
+    farm_fgq_write($pdo, farm_fgq_input($pdo), $id);
+
+    return ['success' => true, 'message' => 'Quotation #' . $id . ' updated successfully.', 'id' => $id];
+}
+
+function farm_fgq_list(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT q.fgquotationid AS id, q.quotationdate, q.validuntil, COALESCE(c.name, \'\') AS customername,
+            COALESCE(q.reference, \'\') AS reference, q.totalamount
+        FROM fgquotations q LEFT JOIN customers c ON c.customerid = q.customerid
+        ORDER BY q.quotationdate DESC, q.fgquotationid DESC')->fetchAll(PDO::FETCH_ASSOC);
+    $out = [];
+    foreach ($rows as $r) {
+        $out[] = [
+            'id' => (int)$r['id'], 'quotationdate' => (string)$r['quotationdate'], 'validuntil' => (string)($r['validuntil'] ?? ''),
+            'customername' => (string)$r['customername'], 'reference' => (string)$r['reference'], 'total' => farm_dec($r['totalamount']),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function farm_fgq_get(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT q.fgquotationid, q.quotationdate, q.validuntil, q.reference, q.note, q.totalamount,
+            COALESCE(c.name, \'\') AS customername
+        FROM fgquotations q
+        LEFT JOIN customers c ON c.customerid = q.customerid
+        WHERE q.fgquotationid = :i');
+    $st->execute(['i' => $id]);
+    $q = $st->fetch(PDO::FETCH_ASSOC);
+    if ($q === false) {
+        throw new FarmFail('Quotation not found. Refresh the page.', '');
+    }
+
+    $st = $pdo->prepare('SELECT i.quantity, i.priceeach, i.linetotal, COALESCE(g.finishedgoodname, \'\') AS name, COALESCE(g.unit, \'\') AS unit
+        FROM fgquotationitems i
+        LEFT JOIN finishedgoods g ON g.finishedgoodid = i.finishedgoodid
+        WHERE i.fgquotationid = :i ORDER BY i.fgquotationitemid');
+    $st->execute(['i' => $id]);
+    $lines = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $lines[] = [
+            'name'       => (string)$l['name'],
+            'unit'       => (string)$l['unit'],
+            'quantity'   => dt_qty($l['quantity']),
+            'costeach'   => farm_dec($l['priceeach']),
+            'totalcost'  => farm_dec($l['linetotal']),
+            'expiredate' => '',
+        ];
+    }
+
+    return ['success' => true, 'data' => [
+        'purchase' => [
+            'kind'         => 'fgquote',
+            'id'           => (int)$q['fgquotationid'],
+            'purchasedate' => (string)$q['quotationdate'],
+            'validuntil'   => (string)($q['validuntil'] ?? ''),
+            'suppliername' => (string)$q['customername'],
+            'reference'    => (string)($q['reference'] ?? ''),
+            'note'         => (string)($q['note'] ?? ''),
+            'paidfrom'     => '',
+            'payable'      => '',
+            'total'        => farm_dec($q['totalamount']),
+            'paid'         => '0.00',
+            'balance'      => '0.00',
+            'status'       => '',
+        ],
+        'lines' => $lines,
+    ]];
+}
+
+function farm_fgq_edit(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT fgquotationid, customerid, quotationdate, validuntil, reference, note FROM fgquotations WHERE fgquotationid = :i');
+    $st->execute(['i' => $id]);
+    $q = $st->fetch(PDO::FETCH_ASSOC);
+    if ($q === false) {
+        throw new FarmFail('Quotation not found. Refresh the page.', '');
+    }
+    $st = $pdo->prepare('SELECT finishedgoodid, quantity, priceeach FROM fgquotationitems WHERE fgquotationid = :i ORDER BY fgquotationitemid');
+    $st->execute(['i' => $id]);
+    $items = [];
+    foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $l) {
+        $items[] = ['finishedgoodid' => (int)$l['finishedgoodid'], 'quantity' => farm_qty_plain($l['quantity']), 'priceeach' => farm_dec($l['priceeach'])];
+    }
+
+    return ['success' => true, 'data' => [
+        'quotation' => [
+            'id' => (int)$q['fgquotationid'], 'customerid' => (int)$q['customerid'], 'quotationdate' => (string)$q['quotationdate'],
+            'validuntil' => (string)($q['validuntil'] ?? ''), 'reference' => (string)($q['reference'] ?? ''), 'note' => (string)($q['note'] ?? ''),
+        ],
+        'items' => $items,
+    ]];
+}
+
+function farm_fgq_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    try {
+        farm_run($pdo, static function () use ($pdo, $id): void {
+            $st = $pdo->prepare('SELECT COALESCE(c.name, \'\') FROM fgquotations q LEFT JOIN customers c ON c.customerid = q.customerid WHERE q.fgquotationid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $name = $st->fetchColumn();
+            if ($name === false) {
+                throw new FarmFail('Quotation not found. Refresh the page.', '');
+            }
+            $pdo->prepare('DELETE FROM fgquotationitems WHERE fgquotationid = :i')->execute(['i' => $id]);
+            $pdo->prepare('DELETE FROM fgquotations WHERE fgquotationid = :i')->execute(['i' => $id]);
+            farm_log($pdo, 'Delete', "Finished goods quotation deleted: #$id $name");
+        });
+    } catch (PDOException $e) {
+        if ($e->getCode() === '23000') {
+            throw new FarmFail('Cannot delete: the quotation is used in other records.', '');
+        }
+        throw $e;
+    }
+
+    return ['success' => true, 'message' => 'Quotation #' . $id . ' deleted.'];
+}
+
+/* ---------- Finished goods adjustments (table fgadjustments, journal sourcetype 'fgadjust') ---------- */
+
+/** Stock of one finished good (view finishedgoodstock). $excludeAdj = adjustment being edited: its effect is taken out. */
+function farm_fga_stock(PDO $pdo, int $goodId, int $excludeAdj = 0, bool $lock = false): array
+{
+    if ($lock) {
+        $st = $pdo->prepare('SELECT finishedgoodid FROM finishedgoods WHERE finishedgoodid = :i FOR UPDATE');
+        $st->execute(['i' => $goodId]);
+        if ($st->fetchColumn() === false) {
+            throw new FarmFail('The selected finished good does not exist.', 'fga-good');
+        }
+    }
+    $st = $pdo->prepare('SELECT unit, availablequantity, stockcost FROM finishedgoodstock WHERE finishedgoodid = :i');
+    $st->execute(['i' => $goodId]);
+    $row = $st->fetch(PDO::FETCH_ASSOC);
+    if ($row === false) {
+        throw new FarmFail('The selected finished good does not exist.', 'fga-good');
+    }
+    $qty  = (float)$row['availablequantity'];
+    $cost = (float)$row['stockcost'];
+    if ($excludeAdj > 0) {
+        $st = $pdo->prepare('SELECT adjustmenttype, quantity, totalcost FROM fgadjustments WHERE fgadjustmentid = :a AND finishedgoodid = :g');
+        $st->execute(['a' => $excludeAdj, 'g' => $goodId]);
+        $old = $st->fetch(PDO::FETCH_ASSOC);
+        if ($old !== false) {
+            $sign  = $old['adjustmenttype'] === 'Increase' ? 1 : -1;
+            $qty  -= $sign * (float)$old['quantity'];
+            $cost -= $sign * (float)$old['totalcost'];
+        }
+    }
+    $qty  = round($qty, 4);
+    $cost = round($cost, 2);
+
+    return ['unit' => (string)$row['unit'], 'qty' => $qty, 'cost' => $cost, 'avg' => $qty > 0 ? round($cost / $qty, 2) : 0.0];
+}
+
+function farm_fga_info(PDO $pdo): array
+{
+    $g = max(0, (int)($_POST['finishedgoodid'] ?? 0));
+    $s = farm_fga_stock($pdo, $g, max(0, (int)($_POST['id'] ?? 0)));
+
+    return ['success' => true, 'data' => [
+        'unit' => $s['unit'], 'qty' => number_format($s['qty'], 4, '.', ''), 'qtytext' => dt_qty($s['qty']),
+        'cost' => farm_dec($s['cost']), 'avg' => farm_dec($s['avg']),
+    ]];
+}
+
+function farm_fga_list(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT a.fgadjustmentid AS id, a.adjustmentdate, a.adjustmenttype, a.quantity, a.costeach, a.totalcost, a.reason,
+            COALESCE(g.finishedgoodname, \'\') AS name, COALESCE(g.unit, \'\') AS unit
+        FROM fgadjustments a LEFT JOIN finishedgoods g ON g.finishedgoodid = a.finishedgoodid
+        ORDER BY a.adjustmentdate DESC, a.fgadjustmentid DESC')->fetchAll(PDO::FETCH_ASSOC);
+    $out = [];
+    foreach ($rows as $r) {
+        $out[] = [
+            'id' => (int)$r['id'], 'adjustmentdate' => (string)$r['adjustmentdate'], 'name' => (string)$r['name'],
+            'adjustmenttype' => (string)$r['adjustmenttype'], 'quantity' => dt_qty($r['quantity']), 'unit' => (string)$r['unit'],
+            'costeach' => farm_dec($r['costeach']), 'totalcost' => farm_dec($r['totalcost']), 'reason' => (string)$r['reason'],
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function farm_fga_get(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT fgadjustmentid, finishedgoodid, adjustmenttype, quantity, costeach, adjustmentdate, reason, inventoryaccountid, counteraccountid, note
+        FROM fgadjustments WHERE fgadjustmentid = :i');
+    $st->execute(['i' => $id]);
+    $a = $st->fetch(PDO::FETCH_ASSOC);
+    if ($a === false) {
+        throw new FarmFail('Adjustment not found. Refresh the page.', '');
+    }
+
+    return ['success' => true, 'data' => [
+        'id' => (int)$a['fgadjustmentid'], 'finishedgoodid' => (int)$a['finishedgoodid'], 'adjustmenttype' => (string)$a['adjustmenttype'],
+        'quantity' => farm_qty_plain($a['quantity']), 'costeach' => farm_dec($a['costeach']), 'adjustmentdate' => (string)$a['adjustmentdate'],
+        'reason' => (string)$a['reason'], 'inventoryaccountid' => (int)$a['inventoryaccountid'], 'counteraccountid' => (int)$a['counteraccountid'],
+        'note' => (string)($a['note'] ?? ''),
+    ]];
+}
+
+function farm_fga_save(PDO $pdo): array
+{
+    $id      = max(0, (int)($_POST['id'] ?? 0));
+    $good    = max(0, (int)($_POST['finishedgoodid'] ?? 0));
+    $type    = trim((string)($_POST['adjustmenttype'] ?? ''));
+    $qty     = trim((string)($_POST['quantity'] ?? ''));
+    $cost    = trim((string)($_POST['costeach'] ?? ''));
+    $date    = trim((string)($_POST['adjustmentdate'] ?? ''));
+    $reason  = trim((string)($_POST['reason'] ?? ''));
+    $note    = trim((string)($_POST['note'] ?? ''));
+    $inv     = (int)($_POST['inventoryaccountid'] ?? 0);
+    $counter = (int)($_POST['counteraccountid'] ?? 0);
+
+    if ($good === 0) {
+        throw new FarmFail('Finished good is required.', 'fga-good');
+    }
+    if (!in_array($type, ['Increase', 'Decrease'], true)) {
+        throw new FarmFail('Select the adjustment type.', 'fga-type');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid adjustment date is required.', 'fga-date');
+    }
+    if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+        throw new FarmFail('Quantity must be above 0 (up to 4 decimals).', 'fga-quantity');
+    }
+    if ($type === 'Increase') {
+        $cost = $cost === '' ? '0' : $cost;
+        if (!preg_match('/^\d{1,7}(\.\d{1,2})?$/D', $cost)) {
+            throw new FarmFail('Unit Cost must be 0 or more (up to 2 decimals).', 'fga-cost');
+        }
+    }
+    if ($reason === '' || mb_strlen($reason) > 100) {
+        throw new FarmFail('Reason is required (maximum 100 characters).', 'fga-reason');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'fga-note');
+    }
+    $accounts = farm_accounts($pdo);
+    if (!isset($accounts['fg'][$inv])) {
+        throw new FarmFail('Select a Finished Goods Inventory account.', 'fga-inventory');
+    }
+    $counterList = $type === 'Increase' ? $accounts['gain'] : $accounts['loss'];
+    if (!isset($counterList[$counter])) {
+        throw new FarmFail($type === 'Increase' ? 'Select the gain account.' : 'Select the loss account.', 'fga-counter');
+    }
+
+    $newId = (int)farm_run($pdo, static function () use ($pdo, $id, $good, $type, $qty, $cost, $date, $reason, $note, $inv, $counter): int {
+        $st = $pdo->prepare('SELECT finishedgoodname FROM finishedgoods WHERE finishedgoodid = :i FOR UPDATE');
+        $st->execute(['i' => $good]);
+        $name = $st->fetchColumn();
+        if ($name === false) {
+            throw new FarmFail('The selected finished good does not exist.', 'fga-good');
+        }
+        $oldGood = 0;
+        if ($id > 0) {
+            $st = $pdo->prepare('SELECT finishedgoodid FROM fgadjustments WHERE fgadjustmentid = :i FOR UPDATE');
+            $st->execute(['i' => $id]);
+            $oldGood = $st->fetchColumn();
+            if ($oldGood === false) {
+                throw new FarmFail('Adjustment not found. Refresh the page.', '');
+            }
+            $oldGood = (int)$oldGood;
+        }
+
+        $qtyF  = (float)$qty;
+        $stock = farm_fga_stock($pdo, $good, $id, true);
+        if ($type === 'Decrease') {
+            if ($qtyF - $stock['qty'] > 0.00005) {
+                throw new FarmFail('Not enough stock: only ' . dt_qty($stock['qty']) . ' ' . $stock['unit'] . ' available.', 'fga-quantity');
+            }
+            $stockCents = max(0, farm_cents($stock['cost']));
+            $totalCents = abs($qtyF - $stock['qty']) < 0.00005
+                ? $stockCents
+                : ($stock['qty'] > 0 ? (int)round($qtyF * $stockCents / $stock['qty']) : 0);
+            $eachCents  = (int)round($totalCents / $qtyF);
+        } else {
+            $eachCents  = farm_cents($cost);
+            $totalCents = (int)round(($qtyF * (float)$cost + 1e-9) * 100);
+        }
+        if ($totalCents > 99999999999) {
+            throw new FarmFail('The adjustment total is too large.', 'fga-quantity');
+        }
+
+        $row = [
+            'g' => $good, 't' => $type, 'q' => $qty, 'c' => farm_money($eachCents), 'tc' => farm_money($totalCents), 'd' => $date,
+            'r' => $reason, 'i' => $inv, 'k' => $counter, 'n' => $note === '' ? null : $note,
+        ];
+        if ($id > 0) {
+            $pdo->prepare('UPDATE fgadjustments SET finishedgoodid = :g, adjustmenttype = :t, quantity = :q, costeach = :c, totalcost = :tc,
+                adjustmentdate = :d, reason = :r, inventoryaccountid = :i, counteraccountid = :k, note = :n WHERE fgadjustmentid = :id')->execute($row + ['id' => $id]);
+            farm_journal_delete($pdo, $id, 'fgadjust');
+            $adjId = $id;
+        } else {
+            $pdo->prepare('INSERT INTO fgadjustments (finishedgoodid, adjustmenttype, quantity, costeach, totalcost, adjustmentdate, reason, inventoryaccountid, counteraccountid, note)
+                VALUES (:g, :t, :q, :c, :tc, :d, :r, :i, :k, :n)')->execute($row);
+            $adjId = (int)$pdo->lastInsertId();
+        }
+
+        // Increase: Debit inventory, Credit gain. Decrease: Debit loss, Credit inventory. Nothing is posted when the total is 0.
+        $lines = $type === 'Increase'
+            ? [[$inv, $totalCents, 0], [$counter, 0, $totalCents]]
+            : [[$counter, $totalCents, 0], [$inv, 0, $totalCents]];
+        farm_wip_journal($pdo, 'fgadjust', $adjId, $date, "Finished goods adjustment #$adjId $name ($type)", $totalCents, $lines);
+
+        farm_fg_check_stock($pdo, [$good, $oldGood]);
+        farm_log($pdo, $id > 0 ? 'Update' : 'Add', ($id > 0 ? 'Finished goods adjustment updated' : 'Finished goods adjustment added')
+            . ": #$adjId $name $type " . dt_qty($qty) . ' ' . $stock['unit']);
+
+        return $adjId;
+    });
+
+    return ['success' => true, 'message' => 'Finished goods adjustment #' . $newId . ($id > 0 ? ' updated' : ' saved') . ' successfully.', 'id' => $newId];
+}
+
+function farm_fga_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    farm_run($pdo, static function () use ($pdo, $id): void {
+        $st = $pdo->prepare('SELECT a.finishedgoodid, a.adjustmenttype, a.quantity, COALESCE(g.finishedgoodname, \'\') AS name
+            FROM fgadjustments a LEFT JOIN finishedgoods g ON g.finishedgoodid = a.finishedgoodid
+            WHERE a.fgadjustmentid = :i FOR UPDATE');
+        $st->execute(['i' => $id]);
+        $a = $st->fetch(PDO::FETCH_ASSOC);
+        if ($a === false) {
+            throw new FarmFail('Adjustment not found. Refresh the page.', '');
+        }
+        farm_journal_delete($pdo, $id, 'fgadjust');
+        $pdo->prepare('DELETE FROM fgadjustments WHERE fgadjustmentid = :i')->execute(['i' => $id]);
+        farm_fg_check_stock($pdo, [(int)$a['finishedgoodid']]);
+        farm_log($pdo, 'Delete', "Finished goods adjustment deleted: #$id {$a['name']} {$a['adjustmenttype']} " . dt_qty($a['quantity']));
+    });
+
+    return ['success' => true, 'message' => 'Finished goods adjustment #' . $id . ' deleted.'];
+}
+
 function farm_handle_post(): never
 {
     if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
@@ -1577,6 +3604,8 @@ function farm_handle_post(): never
             'suppliersave'     => farm_supplier_save($pdo),
             'materialsave'     => farm_material_save($pdo),
             'materialdelete'   => farm_material_delete($pdo),
+            'wipsave'          => farm_wip_save($pdo),
+            'wipdelete'        => farm_wip_delete($pdo),
             'purchasesave'     => farm_purchase_save($pdo),
             'purchaseslist'    => farm_purchases_list($pdo),
             'purchaseget'      => farm_purchase_get($pdo),
@@ -1588,6 +3617,40 @@ function farm_handle_post(): never
             'adjustmentget'    => farm_adjustment_get($pdo),
             'adjustmentsave'   => farm_adjustment_save($pdo),
             'adjustmentdelete' => farm_adjustment_delete($pdo),
+            'wipdetail'        => farm_wip_detail($pdo),
+            'wipmatsave'       => farm_wip_material_save($pdo),
+            'wipmatdelete'     => farm_wip_material_delete($pdo),
+            'wipcostsave'      => farm_wip_cost_save($pdo),
+            'wipcostdelete'    => farm_wip_cost_delete($pdo),
+            'fgsave'           => farm_fg_quick_save($pdo),
+            'fgitemsave'       => farm_fg_save($pdo),
+            'fgitemdelete'     => farm_fg_delete($pdo),
+            'wiptransfersave'  => farm_wip_transfer_save($pdo),
+            'wiptransferdelete' => farm_wip_transfer_delete($pdo),
+            'wipclose'         => farm_wip_close($pdo),
+            'fgpurchasesave'   => farm_fgp_save($pdo),
+            'fgpurchaseupdate' => farm_fgp_update($pdo),
+            'fgpurchaseslist'  => farm_fgp_list($pdo),
+            'fgpurchaseedit'   => farm_fgp_edit($pdo),
+            'fgpurchaseget'    => farm_fgp_get($pdo),
+            'fgpurchasedelete' => farm_fgp_delete($pdo),
+            'fgsalesave'       => farm_fgs_save($pdo),
+            'fgsaleupdate'     => farm_fgs_update($pdo),
+            'fgsaleslist'      => farm_fgs_list($pdo),
+            'fgsaleedit'       => farm_fgs_edit($pdo),
+            'fgsaleget'        => farm_fgs_get($pdo),
+            'fgsaledelete'     => farm_fgs_delete($pdo),
+            'fgquotesave'      => farm_fgq_save($pdo),
+            'fgquoteupdate'    => farm_fgq_update($pdo),
+            'fgquoteslist'     => farm_fgq_list($pdo),
+            'fgquoteedit'      => farm_fgq_edit($pdo),
+            'fgquoteget'       => farm_fgq_get($pdo),
+            'fgquotedelete'    => farm_fgq_delete($pdo),
+            'fgadjinfo'        => farm_fga_info($pdo),
+            'fgadjslist'       => farm_fga_list($pdo),
+            'fgadjget'         => farm_fga_get($pdo),
+            'fgadjsave'        => farm_fga_save($pdo),
+            'fgadjdelete'      => farm_fga_delete($pdo),
             default            => ['success' => false, 'message' => 'Unknown action.'],
         });
     } catch (FarmFail $e) {
@@ -1648,6 +3711,29 @@ $adjPairs = static fn (array $list): array => array_map(
 );
 $adjCfg = ['accounts' => ['Increase' => $adjPairs($farmAccounts['gain']), 'Decrease' => $adjPairs($farmAccounts['loss'])]];
 
+// Finished Goods tab: rows from the view finishedgoodstock (the old fg fields above are replaced here, nothing was deleted)
+$fgRows = $pdo->query('SELECT finishedgoodid, finishedgoodname, unit, availablequantity, stockcost, priceeach FROM finishedgoodstock ORDER BY finishedgoodname')->fetchAll(PDO::FETCH_ASSOC);
+$farmTabs['fg']['fields'] = [
+    ['finishedgoodname', 'Finished Good Name', 'text',  [], true,  'e.g. Galley', 150],
+    ['unit',             'Unit',               'text',  [], true,  'e.g. bag, kg', 30],
+    
+];
+$farmTabs['fg']['hideCols']  = ['unit', 'priceeach'];   // unit is typed in the form and shown beside the quantity (20 bag)
+$farmTabs['fg']['extraCols'] = ['Available Quantity', 'Unit Cost', 'Total Cost'];
+$farmTabs['fg']['rows']      = array_map(static fn (array $r): array => [(string)$r['finishedgoodname'], (string)$r['unit']], $fgRows);
+$farmTabs['fg']['ids']       = array_map('intval', array_column($fgRows, 'finishedgoodid'));
+$farmTabs['fg']['extras']    = array_map(static function (array $r): array {
+    $q = (float)$r['availablequantity'];
+    $c = (float)$r['stockcost'];
+    $e = $q > 0 ? $c / $q : 0.0;
+
+    return [
+        [$q, dt_qty($r['availablequantity']) . ' ' . $r['unit']],
+        [$e, '$' . number_format($e, 2)],
+        [$c, '$' . number_format($c, 2)],
+    ];
+}, $fgRows);
+
 // Raw Materials table rows (one value per field) and the id of each row
 $farmTabs['rm']['rows'] = array_map(static fn (array $r): array => [$r['rawmaterialname'], $r['unit']], $rmRows);
 $farmTabs['rm']['ids']  = array_map('intval', array_column($rmRows, 'rawmaterialid'));
@@ -1656,6 +3742,24 @@ $farmTabs['rm']['extras'] = array_map(static fn (array $r): array => [
     [(float)$r['availablequantity'] > 0 ? (float)$r['purchasecost'] / (float)$r['availablequantity'] : 0.0, '$' . number_format((float)$r['availablequantity'] > 0 ? (float)$r['purchasecost'] / (float)$r['availablequantity'] : 0.0, 2)],
     [(float)$r['purchasecost'], '$' . number_format((float)$r['purchasecost'], 2)],
 ], $rmRows);
+
+// Work in Process table rows (one value per field, same order as the fields), the id of each row, the costs of each batch
+// (view workinprocesssummary: materials, other costs, total) and its Status badge
+$wipRows = $pdo->query('SELECT b.workinprocessbatchid, b.batchname, b.startdate, b.enddate, b.expectedoutput, b.unit, b.status, b.note,
+        COALESCE(s.materialscost, 0) AS materialscost, COALESCE(s.othercosts, 0) AS othercosts, COALESCE(s.totalcost, 0) AS totalcost
+    FROM workinprocessbatches b
+    LEFT JOIN workinprocesssummary s ON s.workinprocessbatchid = b.workinprocessbatchid
+    ORDER BY b.workinprocessbatchid DESC')->fetchAll(PDO::FETCH_ASSOC);
+$farmTabs['wp']['rows']   = array_map(static fn (array $r): array => [
+    (string)$r['batchname'], (string)$r['startdate'], (string)($r['enddate'] ?? ''), $r['expectedoutput'] === null ? '' : farm_qty_plain($r['expectedoutput']), (string)($r['unit'] ?? ''), (string)($r['note'] ?? ''),
+], $wipRows);
+$farmTabs['wp']['ids']    = array_map('intval', array_column($wipRows, 'workinprocessbatchid'));
+$farmTabs['wp']['extras'] = array_map(static fn (array $r): array => [
+    [(float)$r['materialscost'], '$' . number_format((float)$r['materialscost'], 2)],
+    [(float)$r['othercosts'],    '$' . number_format((float)$r['othercosts'], 2)],
+    [(float)$r['totalcost'],     '$' . number_format((float)$r['totalcost'], 2)],
+    [(string)$r['status'], (string)$r['status'], dt_status_cls((string)$r['status'])],
+], $wipRows);
 
 $userName   = trim((string)($_SESSION['name'] ?? ''));
 $userName   = $userName !== '' ? $userName : (string)($_SESSION['username'] ?? 'User');
@@ -1896,8 +4000,9 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                         <thead>
                           <tr>
                             <th class="px60">#</th>
+                            <?php if (isset($t['prefixCol'])): ?><th><?= dt_e($t['prefixCol']) ?></th><?php endif; ?>
                             <?php foreach ($t['fields'] as $f): if (in_array($f[0], $t['hideCols'] ?? [], true)) { continue; } ?><th><?= dt_e($f[1]) ?></th><?php endforeach; ?>
-                            <?php foreach ($t['extraCols'] ?? [] as $c): ?><th class="text-right"><?= dt_e($c) ?></th><?php endforeach; ?>
+                            <?php foreach ($t['extraCols'] ?? [] as $c): ?><th<?= in_array($c, $t['leftCols'] ?? [], true) ? '' : ' class="text-right"' ?>><?= dt_e($c) ?></th><?php endforeach; ?>
                             <th class="px-act text-center">Action</th>
                           </tr>
                         </thead>
@@ -1907,22 +4012,25 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                               foreach ($t['fields'] as $k => $f) { $vals[$f[0]] = $row[$k]; } ?>
                             <tr data-id="<?= (int)($t['ids'][$i] ?? 0) ?>" data-vals="<?= dt_e(json_encode($vals, $jsonFlags)) ?>">
                               <td><?= $i + 1 ?></td>
+                              <?php if (isset($t['prefixCol'])): ?><td data-order="<?= (int)($t['ids'][$i] ?? 0) ?>">WIP-<?= (int)($t['ids'][$i] ?? 0) ?></td><?php endif; ?>
                               <?php foreach ($t['fields'] as $k => $f):
                                   if (in_array($f[0], $t['hideCols'] ?? [], true)) { continue; }
                                   $isStatus = in_array($f[0], ['status', 'stage'], true);
-                                  $right    = in_array($f[2], ['number', 'money'], true); ?>
+                                  $right    = in_array($f[2], ['number', 'money', 'qty'], true); ?>
                                 <td<?= $right ? ' class="text-right"' : '' ?>>
                                   <?php if ($isStatus): ?>
                                     <span class="badge <?= dt_status_cls($row[$k]) ?>"><?= dt_e($row[$k]) ?></span>
                                   <?php else: ?>
-                                    <?= dt_e(dt_cell($f, $row[$k])) ?>
+                                    <?= dt_e(dt_cell($f, $row[$k])) ?><?= $f[0] === 'expectedoutput' && $row[$k] !== '' && ($vals['unit'] ?? '') !== '' ? ' ' . dt_e($vals['unit']) : '' ?>
                                   <?php endif; ?>
                                 </td>
                               <?php endforeach; ?>
-                              <?php foreach ($t['extras'][$i] ?? [] as $cell): ?>
-                                <td class="text-right" data-order="<?= dt_e($cell[0]) ?>"><?= dt_e($cell[1]) ?></td>
+                              <?php foreach ($t['extras'][$i] ?? [] as $cell):
+                                  $badge = (string)($cell[2] ?? ''); ?>
+                                <td<?= $badge === '' ? ' class="text-right"' : '' ?> data-order="<?= dt_e($cell[0]) ?>"><?php if ($badge !== ''): ?><span class="badge <?= dt_e($badge) ?>"><?= dt_e($cell[1]) ?></span><?php else: ?><?= dt_e($cell[1]) ?><?php endif; ?></td>
                               <?php endforeach; ?>
                               <td>
+                                <?php if ($p === 'wp'): ?><button type="button" class="btn btn-success act-btn btn-manage" title="Materials, costs and transfers" aria-label="Manage <?= dt_e($t['noun']) ?>"><i class="fas fa-cogs" aria-hidden="true"></i></button><?php endif; ?>
                                 <button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit <?= dt_e($t['noun']) ?>"><i class="fas fa-edit" aria-hidden="true"></i></button>
                                 <button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete <?= dt_e($t['noun']) ?>"><i class="fas fa-trash" aria-hidden="true"></i></button>
                               </td>
@@ -1970,6 +4078,8 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
                 <input type="number" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00"<?= $f[4] ? ' required' : '' ?>>
               <?php elseif ($f[2] === 'number'): ?>
                 <input type="number" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>" min="0" step="1" inputmode="numeric" value="0"<?= $f[4] ? ' required' : '' ?>>
+              <?php elseif ($f[2] === 'qty'): ?>
+                <input type="number" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>" min="0" max="999999.9999" step="0.0001" inputmode="decimal"<?= $f[4] ? ' required' : '' ?>>
               <?php elseif ($f[2] === 'date'): ?>
                 <input type="date" class="form-control" id="<?= $id ?>" data-name="<?= dt_e($f[0]) ?>"<?= $f[4] ? ' required' : '' ?>>
               <?php else: ?>
@@ -2074,7 +4184,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
               <tr>
                 <th>Raw Material <span class="req">*</span></th>
                 <th class="text-right">Quantity <span class="req">*</span></th>
-                <th class="text-right">Cost Each <span class="req">*</span></th>
+                <th class="text-right">Unit Cost <span class="req">*</span></th>
                 <th class="text-right">Total Cost</th>
                 <th>Expire Date</th>
                 <th>Inventory Account <span class="req">*</span> <span class="badge rmp-dr">Debit</span></th>
@@ -2448,6 +4558,828 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
   </div>
 </div>
 
+<?php
+$wbGoods    = dt_pdo()->query('SELECT finishedgoodid, finishedgoodname, unit FROM finishedgoods ORDER BY finishedgoodname')->fetchAll(PDO::FETCH_ASSOC);
+$wbGoodOpts = '<option value="">Select finished good</option>';
+foreach ($wbGoods as $g) {
+    $wbGoodOpts .= '<option value="' . (int)$g['finishedgoodid'] . '" data-unit="' . dt_e($g['unit']) . '">' . dt_e($g['finishedgoodname']) . '</option>';
+}
+?>
+<!-- ===================== Work in Process batch modal: materials, other costs, transfers, close ===================== -->
+<div class="modal fade" id="modal-wb" tabindex="-1" role="dialog" aria-labelledby="wbTitle" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title"><span id="wbTitle">Work in Process</span> <span class="badge ml-2" id="wbStatus"></span></h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p class="design-note mb-2" id="wbInfo"></p>
+        <div class="wb-sum">
+          <div class="wb-box"><div class="lbl">Materials Cost</div><div class="val" id="wbSumMat">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Other Costs</div><div class="val" id="wbSumCost">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Total Cost</div><div class="val" id="wbSumTotal">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Transferred</div><div class="val" id="wbSumTrf">$0.00</div></div>
+          <div class="wb-box warn"><div class="lbl">Cost Left in WIP</div><div class="val" id="wbSumRem">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Output / Expected</div><div class="val" id="wbSumQty">0</div></div>
+        </div>
+
+        <ul class="nav nav-tabs" id="wbTabs" role="tablist">
+          <li class="nav-item"><a class="nav-link active" data-toggle="tab" href="#wbPaneMat" role="tab" aria-selected="true"><i class="fas fa-seedling mr-1" aria-hidden="true"></i>Materials Used</a></li>
+          <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneCost" role="tab" aria-selected="false"><i class="fas fa-coins mr-1" aria-hidden="true"></i>Other Costs</a></li>
+          <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneTrf" role="tab" aria-selected="false"><i class="fas fa-box-open mr-1" aria-hidden="true"></i>Transfers to Finished Goods</a></li>
+        </ul>
+
+        <div class="tab-content">
+          <!-- ===== Materials ===== -->
+          <div class="tab-pane fade show active" id="wbPaneMat" role="tabpanel">
+            <div class="mb-2 wb-open-only"><button type="button" class="btn btn-success btn-sm" id="wbMatAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Use Raw Material</button></div>
+            <div class="rmp-panel wb-panel" id="wbMatPanel" hidden>
+              <div class="rmp-panel-title">Use a raw material in this batch</div>
+              <div class="form-row">
+                <div class="form-group col-md-4">
+                  <label for="wm-material">Raw Material <span class="req">*</span></label>
+                  <select class="form-control" id="wm-material"><?= dt_rmp_mat_opts($rmpMaterials, $rmpUnits, 'Select raw material') ?></select>
+                  <div class="invalid-feedback">Raw material is required.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wm-quantity">Quantity <span class="req">*</span></label>
+                  <div class="input-group">
+                    <input type="number" class="form-control" id="wm-quantity" min="0" max="999999.9999" step="0.0001" inputmode="decimal">
+                    <div class="input-group-append"><span class="input-group-text rmp-unit" id="wm-unit">unit</span></div>
+                  </div>
+                  <div class="invalid-feedback">Quantity must be above 0.</div>
+                </div>
+                <div class="form-group col-md-2"><label for="wm-cost">Unit Cost</label><input type="text" class="form-control" id="wm-cost" value="0.00" readonly tabindex="-1"></div>
+                <div class="form-group col-md-3"><label for="wm-total">Total Cost</label><input type="text" class="form-control" id="wm-total" value="0.00" readonly tabindex="-1"></div>
+              </div>
+              <div class="rmp-balbox mb-2" id="wmInfo" aria-live="polite" hidden></div>
+              <div class="form-row">
+                <div class="form-group col-md-3">
+                  <label for="wm-date">Date <span class="req">*</span></label>
+                  <input type="date" class="form-control" id="wm-date">
+                  <div class="invalid-feedback">A valid date is required.</div>
+                </div>
+                <div class="form-group col-md-4">
+                  <label for="wm-inventory">Inventory Account <span class="req">*</span> <span class="badge rmp-cr">Credit</span></label>
+                  <select class="form-control" id="wm-inventory"><?= dt_rmp_opts($rmpInventory, 'Select account') ?></select>
+                  <div class="invalid-feedback">Inventory account is required.</div>
+                </div>
+                <div class="form-group col-md-5"><label for="wm-note">Note</label><input type="text" class="form-control" id="wm-note" maxlength="255"></div>
+              </div>
+              <p class="helper-line mb-2">Journal: Debit Work in Process, Credit the inventory account, at the average cost of the stock.</p>
+              <button type="button" class="btn btn-success btn-sm wb-save" id="wmSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+              <button type="button" class="btn btn-secondary btn-sm wb-cancel">Cancel</button>
+            </div>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm wb-table">
+                <thead><tr><th>#</th><th>Date</th><th>Raw Material</th><th class="text-right">Quantity</th><th class="text-right">Unit Cost</th><th class="text-right">Total Cost</th><th class="text-center">Action</th></tr></thead>
+                <tbody id="wbMatBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- ===== Other costs ===== -->
+          <div class="tab-pane fade" id="wbPaneCost" role="tabpanel">
+            <div class="mb-2 wb-open-only"><button type="button" class="btn btn-success btn-sm" id="wbCostAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Cost</button></div>
+            <div class="rmp-panel wb-panel" id="wbCostPanel" hidden>
+              <div class="rmp-panel-title">Add a cost to this batch (labour, transport, other)</div>
+              <div class="form-row">
+                <div class="form-group col-md-4">
+                  <label for="wc-payee">Payee <span class="req">*</span></label>
+                  <input type="text" class="form-control" id="wc-payee" maxlength="150">
+                  <div class="invalid-feedback">Payee is required.</div>
+                </div>
+                <div class="form-group col-md-5">
+                  <label for="wc-description">Description <span class="req">*</span></label>
+                  <input type="text" class="form-control" id="wc-description" maxlength="255" placeholder="e.g. Labour, Shipping cost">
+                  <div class="invalid-feedback">Description is required.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wc-date">Date <span class="req">*</span></label>
+                  <input type="date" class="form-control" id="wc-date">
+                  <div class="invalid-feedback">A valid date is required.</div>
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group col-md-3">
+                  <label for="wc-amount">Amount <span class="req">*</span></label>
+                  <input type="number" class="form-control" id="wc-amount" min="0" step="0.01" inputmode="decimal">
+                  <div class="invalid-feedback">Amount must be above 0.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wc-paid">Paid Now</label>
+                  <input type="number" class="form-control" id="wc-paid" min="0" step="0.01" inputmode="decimal" value="0.00">
+                  <div class="invalid-feedback">Paid cannot be below 0 or above the Amount.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wc-paidfrom">Paid From Account <span class="badge rmp-cr">Credit</span></label>
+                  <select class="form-control" id="wc-paidfrom"><?= dt_rmp_opts($rmpPaidFrom, 'Select account') ?></select>
+                  <div class="invalid-feedback">Paid From Account is required when something is paid.</div>
+                </div>
+                <div class="form-group col-md-3"><label for="wc-balance">Unpaid (Payable)</label><input type="text" class="form-control" id="wc-balance" value="0.00" readonly tabindex="-1"></div>
+              </div>
+              <div class="form-row">
+                <div class="form-group col-md-5">
+                  <label for="wc-payable">Payable Account (for the unpaid part) <span class="badge rmp-cr">Credit</span></label>
+                  <select class="form-control" id="wc-payable"><?= dt_rmp_opts($rmpPayable, 'Select account') ?></select>
+                  <div class="invalid-feedback">Payable Account is required when a balance remains.</div>
+                </div>
+                <div class="form-group col-md-7"><label for="wc-note">Note</label><input type="text" class="form-control" id="wc-note" maxlength="255"></div>
+              </div>
+              <p class="helper-line mb-2">Journal: Debit Work in Process, Credit cash or bank (paid part) and/or the payable account (unpaid part).</p>
+              <button type="button" class="btn btn-success btn-sm wb-save" id="wcSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+              <button type="button" class="btn btn-secondary btn-sm wb-cancel">Cancel</button>
+            </div>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm wb-table">
+                <thead><tr><th>#</th><th>Date</th><th>Payee</th><th>Description</th><th class="text-right">Amount</th><th class="text-right">Paid</th><th class="text-right">Unpaid</th><th class="text-center">Action</th></tr></thead>
+                <tbody id="wbCostBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- ===== Transfers ===== -->
+          <div class="tab-pane fade" id="wbPaneTrf" role="tabpanel">
+            <div class="mb-2 wb-open-only"><button type="button" class="btn btn-success btn-sm" id="wbTrfAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Transfer to Finished Goods</button></div>
+            <div class="rmp-panel wb-panel" id="wbTrfPanel" hidden>
+              <div class="rmp-panel-title">Move output of this batch to Finished Goods</div>
+              <div class="form-row">
+                <div class="form-group col-md-4">
+                  <label for="wt-good">Finished Good <span class="req">*</span></label>
+                  <div class="input-group">
+                    <select class="form-control" id="wt-good"><?= $wbGoodOpts ?></select>
+                    <div class="input-group-append"><button type="button" class="btn btn-success" id="wtGoodAdd" title="New finished good" aria-label="New finished good"><i class="fas fa-plus" aria-hidden="true"></i></button></div>
+                  </div>
+                  <div class="invalid-feedback">Finished good is required.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wt-quantity">Quantity <span class="req">*</span></label>
+                  <div class="input-group">
+                    <input type="number" class="form-control" id="wt-quantity" min="0" max="999999.9999" step="0.0001" inputmode="decimal">
+                    <div class="input-group-append"><span class="input-group-text rmp-unit" id="wt-unit">unit</span></div>
+                  </div>
+                  <div class="invalid-feedback">Quantity must be above 0.</div>
+                </div>
+                <div class="form-group col-md-2">
+                  <label for="wt-date">Date <span class="req">*</span></label>
+                  <input type="date" class="form-control" id="wt-date">
+                  <div class="invalid-feedback">A valid date is required.</div>
+                </div>
+                <div class="form-group col-md-3"><label for="wt-note">Note</label><input type="text" class="form-control" id="wt-note" maxlength="255"></div>
+              </div>
+              <div class="custom-control custom-checkbox mb-2">
+                <input type="checkbox" class="custom-control-input" id="wt-final">
+                <label class="custom-control-label" for="wt-final">Final transfer (takes all the cost left, so the batch can be closed)</label>
+              </div>
+              <div class="rmp-balbox mb-2" id="wtEst" aria-live="polite">Enter the quantity to see the cost.</div>
+              <p class="helper-line mb-2">Journal: Debit Finished Goods Inventory, Credit Work in Process.</p>
+              <button type="button" class="btn btn-success btn-sm wb-save" id="wtSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+              <button type="button" class="btn btn-secondary btn-sm wb-cancel">Cancel</button>
+              <div class="rmp-panel wb-panel mt-3" id="wtNewPanel" hidden>
+                <div class="rmp-panel-title">New finished good</div>
+                <div class="form-row">
+                  <div class="form-group col-md-7"><label for="wtgName">Name <span class="req">*</span></label><input type="text" class="form-control" id="wtgName" maxlength="150"><div class="invalid-feedback"></div></div>
+                  <div class="form-group col-md-5"><label for="wtgUnit">Unit <span class="req">*</span></label><input type="text" class="form-control" id="wtgUnit" maxlength="30" placeholder="e.g. bag, kg"><div class="invalid-feedback"></div></div>
+                </div>
+                <button type="button" class="btn btn-success btn-sm wb-save" id="wtgSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="wtgCancel">Cancel</button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm wb-table">
+                <thead><tr><th>#</th><th>Date</th><th>Finished Good</th><th class="text-right">Quantity</th><th class="text-right">Cost Each</th><th class="text-right">Total Cost</th><th>Type</th><th class="text-center">Action</th></tr></thead>
+                <tbody id="wbTrfBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary btn-sm mr-auto wb-open-only" id="wbClose"><i class="fas fa-lock mr-1" aria-hidden="true"></i> Close Batch</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<?php
+$fgsCustomers  = dt_pdo()->query('SELECT customerid, name FROM customers ORDER BY name')->fetchAll(PDO::FETCH_KEY_PAIR);
+$fgsReceivable = farm_receivable_accounts(dt_pdo());
+?>
+<!-- ===================== Finished Goods: Quotation modal (new and edit) ===================== -->
+<div class="modal fade" id="modal-fgq" tabindex="-1" role="dialog" aria-labelledby="modalTitle-fgq" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-fgq" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-fgq">Make Quotation</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="fgq-customer">Customer <span class="req">*</span></label>
+            <select class="form-control" id="fgq-customer" required><?= dt_rmp_opts($fgsCustomers, 'Select customer') ?></select>
+            <div class="invalid-feedback">Customer is required.</div>
+          </div>
+          <div class="form-group col-md-2">
+            <label for="fgq-date">Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="fgq-date" required>
+            <div class="invalid-feedback">Date is required.</div>
+          </div>
+          <div class="form-group col-md-2">
+            <label for="fgq-valid">Valid Until</label>
+            <input type="date" class="form-control" id="fgq-valid">
+            <div class="invalid-feedback">Valid Until cannot be before the date.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="fgq-reference">Reference</label>
+            <input type="text" class="form-control" id="fgq-reference" maxlength="50">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="fgq-note">Note</label>
+          <input type="text" class="form-control" id="fgq-note" maxlength="255">
+        </div>
+
+        <h3 class="rmp-section">Quoted Items</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-lines">
+            <thead>
+              <tr>
+                <th>Finished Good <span class="req">*</span></th>
+                <th class="text-right">Quantity <span class="req">*</span></th>
+                <th class="text-right">Unit Price <span class="req">*</span></th>
+                <th class="text-right">Total Price</th>
+                <th class="text-center"><span class="sr-only">Remove</span></th>
+              </tr>
+            </thead>
+            <tbody id="fgqLines"></tbody>
+          </table>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="fgqAddLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Item</button>
+
+        <div class="form-row mt-3">
+          <div class="form-group col-md-3 ml-auto">
+            <label for="fgq-total">Total Amount</label>
+            <input type="text" class="form-control text-right" id="fgq-total" value="0.00" readonly tabindex="-1" style="background:var(--surface);font-weight:600;">
+          </div>
+        </div>
+        <p class="helper-line">A quotation does not change stock and writes no journal entry.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="fgqSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<template id="fgqLineTpl">
+  <tr class="fgq-line">
+    <td><select class="form-control rmp-mat fgq-good" aria-label="Finished good"><?= $wbGoodOpts ?></select></td>
+    <td><div class="input-group"><input type="number" class="form-control rmp-qty fgq-qty" min="0" max="999999.9999" step="0.0001" inputmode="decimal" aria-label="Quantity"><div class="input-group-append"><span class="input-group-text rmp-unit" aria-label="Unit">unit</span></div></div></td>
+    <td><input type="number" class="form-control rmp-cost fgq-price" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" aria-label="Price each"></td>
+    <td><input type="text" class="form-control rmp-total fgq-linetotal" value="0.00" readonly tabindex="-1" aria-label="Total price"></td>
+    <td class="text-center"><button type="button" class="btn btn-danger act-btn fgq-del" title="Remove item" aria-label="Remove item"><i class="fas fa-times" aria-hidden="true"></i></button></td>
+  </tr>
+</template>
+
+<!-- ===================== Finished Goods: Quotations list modal ===================== -->
+<div class="modal fade" id="fgqListModal" tabindex="-1" role="dialog" aria-labelledby="fgqListTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgqListTitle">Finished Goods Quotations</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <table id="fgqTable" class="table table-hover table-bordered">
+          <thead>
+            <tr>
+              <th class="px60">#</th>
+              <th class="px120">Date</th>
+              <th>Customer</th>
+              <th class="px120">Reference</th>
+              <th class="px120">Valid Until</th>
+              <th class="px120">Total</th>
+              <th class="px-fgq-act text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: delete quotation modal ===================== -->
+<div class="modal fade" id="fgqDeleteModal" tabindex="-1" role="dialog" aria-labelledby="fgqDeleteTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgqDeleteTitle">Delete Quotation</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p>Delete quotation <b id="fqNo"></b> for <b id="fqCustomer"></b>? This cannot be undone.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmFgqDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: Adjustments list modal ===================== -->
+<div class="modal fade" id="fgaListModal" tabindex="-1" role="dialog" aria-labelledby="fgaListTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgaListTitle">Finished Goods Adjustments</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-3">
+          <button type="button" class="btn btn-primary btn-sm" id="fgaNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Adjustment</button>
+          <span class="design-note ml-2">Increase adds stock (found or counted extra). Decrease removes stock (damaged, expired, spilled).</span>
+        </div>
+        <table id="fgaTable" class="table table-hover table-bordered">
+          <thead>
+            <tr>
+              <th class="px60">#</th>
+              <th class="px120">Date</th>
+              <th>Finished Good</th>
+              <th class="px120">Type</th>
+              <th class="px120">Quantity</th>
+              <th class="px120">Unit Cost</th>
+              <th class="px120">Total Cost</th>
+              <th>Reason</th>
+              <th class="px-fga-act text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: Adjustment modal (new and edit) ===================== -->
+<div class="modal fade" id="modal-fga" tabindex="-1" role="dialog" aria-labelledby="modalTitle-fga" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-fga" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-fga">New Finished Goods Adjustment</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="fga-good">Finished Good <span class="req">*</span></label>
+            <select class="form-control" id="fga-good" required><?= $wbGoodOpts ?></select>
+            <div class="invalid-feedback">Finished Good is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fga-type">Type <span class="req">*</span></label>
+            <select class="form-control" id="fga-type" required>
+              <option value="">Select type</option>
+              <option value="Increase">Increase</option>
+              <option value="Decrease">Decrease</option>
+            </select>
+            <div class="invalid-feedback">Type is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fga-date">Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="fga-date" required>
+            <div class="invalid-feedback">Date is required.</div>
+          </div>
+        </div>
+
+        <div class="rmp-balbox" id="fgaInfo" aria-live="polite" hidden></div>
+
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="fga-quantity">Quantity <span class="req">*</span></label>
+            <div class="input-group">
+              <input type="number" class="form-control" id="fga-quantity" min="0" max="999999.9999" step="0.0001" inputmode="decimal">
+              <div class="input-group-append"><span class="input-group-text rmp-unit" id="fga-unit" aria-label="Unit">unit</span></div>
+            </div>
+            <div class="invalid-feedback">Quantity must be above 0.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="fga-cost">Unit Cost</label>
+            <input type="number" class="form-control" id="fga-cost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00">
+            <div class="invalid-feedback">Unit Cost must be 0 or more.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="fga-total">Total Cost</label>
+            <input type="text" class="form-control" id="fga-total" value="0.00" readonly tabindex="-1">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="fga-reason">Reason <span class="req">*</span></label>
+            <input type="text" class="form-control" id="fga-reason" maxlength="100" list="fgaReasons" placeholder="e.g. Damaged, Expired, Spillage, Count correction" required>
+            <datalist id="fgaReasons">
+              <option value="Damaged"></option>
+              <option value="Expired"></option>
+              <option value="Spillage"></option>
+              <option value="Theft or loss"></option>
+              <option value="Count correction"></option>
+              <option value="Found stock"></option>
+            </datalist>
+            <div class="invalid-feedback">Reason is required.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="fga-note">Note</label>
+            <input type="text" class="form-control" id="fga-note" maxlength="255">
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="fga-inventory">Finished Goods Inventory Account <span class="req">*</span> <span class="badge" id="fga-inv-badge" hidden></span></label>
+            <select class="form-control" id="fga-inventory" required><?= dt_rmp_opts($farmAccounts['fg'], 'Select account') ?></select>
+            <div class="invalid-feedback">Inventory Account is required.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="fga-counter"><span id="fga-counter-label">Gain / Loss Account</span> <span class="req">*</span> <span class="badge" id="fga-counter-badge" hidden></span></label>
+            <select class="form-control" id="fga-counter" required><option value="">Select type first</option></select>
+            <div class="invalid-feedback">This account is required.</div>
+          </div>
+        </div>
+
+        <h3 class="rmp-section">Journal Entry Preview</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-journal">
+            <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+            <tbody id="fgaJournal"></tbody>
+            <tfoot><tr><th>Total</th><th class="text-right" id="fga-dr-total">0.00</th><th class="text-right" id="fga-cr-total">0.00</th></tr></tfoot>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="fgaSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: delete adjustment modal ===================== -->
+<div class="modal fade" id="fgaDeleteModal" tabindex="-1" role="dialog" aria-labelledby="fgaDeleteTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgaDeleteTitle">Delete Adjustment</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p>Delete adjustment <b id="faNo"></b> (<b id="faName"></b>)? This cannot be undone.</p>
+        <p class="helper-line mt-2">The stock goes back to what it was before this adjustment. Its journal entry is removed.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmFgaDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: Sale modal (new and edit) ===================== -->
+<div class="modal fade" id="modal-fgs" tabindex="-1" role="dialog" aria-labelledby="modalTitle-fgs" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-fgs" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-fgs">Add New Sale</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="fgs-customer">Customer <span class="req">*</span></label>
+            <select class="form-control" id="fgs-customer" required><?= dt_rmp_opts($fgsCustomers, 'Select customer') ?></select>
+            <div class="invalid-feedback">Customer is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgs-date">Sale Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="fgs-date" required>
+            <div class="invalid-feedback">Sale Date is required.</div>
+          </div>
+          <div class="form-group col-md-5">
+            <label for="fgs-reference">Reference</label>
+            <input type="text" class="form-control" id="fgs-reference" maxlength="50">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="fgs-note">Note</label>
+          <input type="text" class="form-control" id="fgs-note" maxlength="255">
+        </div>
+
+        <h3 class="rmp-section">Sold Items</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-lines">
+            <thead>
+              <tr>
+                <th>Finished Good <span class="req">*</span></th>
+                <th class="text-right">Quantity <span class="req">*</span></th>
+                <th class="text-right">Unit Price <span class="req">*</span></th>
+                <th class="text-right">Total Price</th>
+                <th class="text-center"><span class="sr-only">Remove</span></th>
+              </tr>
+            </thead>
+            <tbody id="fgsLines"></tbody>
+          </table>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="fgsAddLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Item</button>
+
+        <h3 class="rmp-section mt-4">Payment and Accounts</h3>
+        <div class="form-row">
+          <div class="form-group col-md-3">
+            <label for="fgs-total">Total Amount</label>
+            <input type="text" class="form-control" id="fgs-total" value="0.00" readonly tabindex="-1">
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgs-received">Received Amount</label>
+            <input type="number" class="form-control" id="fgs-received" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0.00">
+            <div class="invalid-feedback">Received Amount cannot be below 0 or above the Total Amount.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgs-receivedin">Received In Account <span class="badge rmp-dr">Debit</span></label>
+            <select class="form-control" id="fgs-receivedin"><?= dt_rmp_opts($rmpPaidFrom, 'Select account') ?></select>
+            <div class="invalid-feedback">Received In Account is required when the received amount is above 0.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgs-balance">Balance (Unpaid)</label>
+            <input type="text" class="form-control" id="fgs-balance" value="0.00" readonly tabindex="-1">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="fgs-receivable">Receivable Account (for the unpaid part) <span class="badge rmp-dr">Debit</span></label>
+            <select class="form-control" id="fgs-receivable"><?= dt_rmp_opts($fgsReceivable, 'Select account') ?></select>
+            <div class="invalid-feedback">Receivable Account is required when a balance remains.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="fgs-revenue">Sales Revenue Account <span class="req">*</span> <span class="badge rmp-cr">Credit</span></label>
+            <select class="form-control" id="fgs-revenue" required><?= dt_rmp_opts($farmAccounts['gain'], 'Select account') ?></select>
+            <div class="invalid-feedback">Sales Revenue Account is required.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="fgs-cogs">Cost of Goods Sold Account <span class="req">*</span> <span class="badge rmp-dr">Debit</span></label>
+            <select class="form-control" id="fgs-cogs" required><?= dt_rmp_opts($farmAccounts['loss'], 'Select account') ?></select>
+            <div class="invalid-feedback">Cost of Goods Sold Account is required.</div>
+          </div>
+        </div>
+
+        <h3 class="rmp-section">Journal Entry Preview</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-journal">
+            <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+            <tbody id="fgsJournal"></tbody>
+            <tfoot><tr><th>Total</th><th class="text-right" id="fgs-dr-total">0.00</th><th class="text-right" id="fgs-cr-total">0.00</th></tr></tfoot>
+          </table>
+        </div>
+        <p class="helper-line">When saved, the cost of the goods sold (average cost of the stock) is also posted automatically: Debit Cost of Goods Sold, Credit Finished Goods Inventory.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="fgsSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<template id="fgsLineTpl">
+  <tr class="fgs-line">
+    <td><select class="form-control rmp-mat fgs-good" aria-label="Finished good"><?= $wbGoodOpts ?></select></td>
+    <td><div class="input-group"><input type="number" class="form-control rmp-qty fgs-qty" min="0" max="999999.9999" step="0.0001" inputmode="decimal" aria-label="Quantity"><div class="input-group-append"><span class="input-group-text rmp-unit" aria-label="Unit">unit</span></div></div></td>
+    <td><input type="number" class="form-control rmp-cost fgs-price" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" aria-label="Price each"></td>
+    <td><input type="text" class="form-control rmp-total fgs-linetotal" value="0.00" readonly tabindex="-1" aria-label="Total price"></td>
+    <td class="text-center"><button type="button" class="btn btn-danger act-btn fgs-del" title="Remove item" aria-label="Remove item"><i class="fas fa-times" aria-hidden="true"></i></button></td>
+  </tr>
+</template>
+
+<!-- ===================== Finished Goods: Sales list modal ===================== -->
+<div class="modal fade" id="fgsListModal" tabindex="-1" role="dialog" aria-labelledby="fgsListTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgsListTitle">Finished Goods Sales</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <table id="fgsTable" class="table table-hover table-bordered">
+          <thead>
+            <tr>
+              <th class="px60">#</th>
+              <th class="px120">Date</th>
+              <th>Customer</th>
+              <th class="px120">Reference</th>
+              <th class="px120">Total</th>
+              <th class="px120">Received</th>
+              <th class="px140">Balance due</th>
+              <th class="px120">Stage</th>
+              <th class="px-fgs-act text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: delete sale modal ===================== -->
+<div class="modal fade" id="fgsDeleteModal" tabindex="-1" role="dialog" aria-labelledby="fgsDeleteTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgsDeleteTitle">Delete Sale</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p>Delete sale <b id="fsNo"></b> to <b id="fsCustomer"></b>? This cannot be undone.</p>
+        <p class="helper-line mt-2">The finished goods go back into stock. Its journal entry is removed.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmFgsDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: Purchase modal (new and edit) ===================== -->
+<div class="modal fade" id="modal-fgp" tabindex="-1" role="dialog" aria-labelledby="modalTitle-fgp" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-fgp" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-fgp">Purchase Finished Goods</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="fgp-supplier">Supplier <span class="req">*</span></label>
+            <select class="form-control" id="fgp-supplier" required><?= dt_rmp_opts($rmpSuppliers, 'Select supplier') ?></select>
+            <div class="invalid-feedback">Supplier is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgp-date">Purchase Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="fgp-date" required>
+            <div class="invalid-feedback">Purchase Date is required.</div>
+          </div>
+          <div class="form-group col-md-5">
+            <label for="fgp-reference">Reference (supplier invoice no.)</label>
+            <input type="text" class="form-control" id="fgp-reference" maxlength="50">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="fgp-note">Note</label>
+          <input type="text" class="form-control" id="fgp-note" maxlength="255">
+        </div>
+
+        <h3 class="rmp-section">Purchased Items</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-lines">
+            <thead>
+              <tr>
+                <th>Finished Good <span class="req">*</span></th>
+                <th class="text-right">Quantity <span class="req">*</span></th>
+                <th class="text-right">Unit Cost <span class="req">*</span></th>
+                <th class="text-right">Total Cost</th>
+                <th>Finished Goods Inventory Account <span class="req">*</span> <span class="badge rmp-dr">Debit</span></th>
+                <th class="text-center"><span class="sr-only">Remove</span></th>
+              </tr>
+            </thead>
+            <tbody id="fgpLines"></tbody>
+          </table>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="fgpAddLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Item</button>
+
+        <h3 class="rmp-section mt-4">Payment</h3>
+        <div class="form-row">
+          <div class="form-group col-md-3">
+            <label for="fgp-total">Total Amount</label>
+            <input type="text" class="form-control" id="fgp-total" value="0.00" readonly tabindex="-1">
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgp-paid">Paid Amount</label>
+            <input type="number" class="form-control" id="fgp-paid" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0.00">
+            <div class="invalid-feedback">Paid Amount cannot be below 0 or above the Total Amount.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgp-paidfrom">Paid From Account <span class="badge rmp-cr">Credit</span></label>
+            <select class="form-control" id="fgp-paidfrom"><?= dt_rmp_opts($rmpPaidFrom, 'Select account') ?></select>
+            <div class="invalid-feedback">Paid From Account is required when the paid amount is above 0.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fgp-balance">Balance (Unpaid)</label>
+            <input type="text" class="form-control" id="fgp-balance" value="0.00" readonly tabindex="-1">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="fgp-payable">Payable Account (for the unpaid part) <span class="badge rmp-cr">Credit</span></label>
+            <select class="form-control" id="fgp-payable"><?= dt_rmp_opts($rmpPayable, 'Select account') ?></select>
+            <div class="invalid-feedback">Payable Account is required when a balance remains.</div>
+          </div>
+        </div>
+
+        <h3 class="rmp-section">Journal Entry Preview</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-journal">
+            <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+            <tbody id="fgpJournal"></tbody>
+            <tfoot><tr><th>Total</th><th class="text-right" id="fgp-dr-total">0.00</th><th class="text-right" id="fgp-cr-total">0.00</th></tr></tfoot>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="fgpSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<template id="fgpLineTpl">
+  <tr class="fgp-line">
+    <td><select class="form-control rmp-mat fgp-good" aria-label="Finished good"><?= $wbGoodOpts ?></select></td>
+    <td><div class="input-group"><input type="number" class="form-control rmp-qty fgp-qty" min="0" max="999999.9999" step="0.0001" inputmode="decimal" aria-label="Quantity"><div class="input-group-append"><span class="input-group-text rmp-unit" aria-label="Unit">unit</span></div></div></td>
+    <td><input type="number" class="form-control rmp-cost fgp-cost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" aria-label="Cost each"></td>
+    <td><input type="text" class="form-control rmp-total fgp-total" value="0.00" readonly tabindex="-1" aria-label="Total cost"></td>
+    <td><select class="form-control rmp-acc fgp-acc" aria-label="Finished goods inventory account"><?= dt_rmp_opts($farmAccounts['fg'], 'Select account') ?></select></td>
+    <td class="text-center"><button type="button" class="btn btn-danger act-btn fgp-del" title="Remove item" aria-label="Remove item"><i class="fas fa-times" aria-hidden="true"></i></button></td>
+  </tr>
+</template>
+
+<!-- ===================== Finished Goods: Purchases list modal ===================== -->
+<div class="modal fade" id="fgpListModal" tabindex="-1" role="dialog" aria-labelledby="fgpListTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgpListTitle">Finished Goods Purchases</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <table id="fgpTable" class="table table-hover table-bordered">
+          <thead>
+            <tr>
+              <th class="px60">#</th>
+              <th class="px120">Date</th>
+              <th>Supplier</th>
+              <th class="px120">Reference</th>
+              <th class="px120">Total</th>
+              <th class="px120">Paid</th>
+              <th class="px140">Balance due</th>
+              <th class="px120">Stage</th>
+              <th class="px-fgp-act text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: delete purchase modal ===================== -->
+<div class="modal fade" id="fgpDeleteModal" tabindex="-1" role="dialog" aria-labelledby="fgpDeleteTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgpDeleteTitle">Delete Purchase</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p>Delete purchase <b id="fdNo"></b> from <b id="fdSupplier"></b>? This cannot be undone.</p>
+        <p class="helper-line mt-2">The finished goods it added come out of stock. Its journal entry is removed.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmFgpDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <a class="scroll-to-top" href="#main" aria-label="Back to top"><i class="fas fa-angle-up" aria-hidden="true"></i></a>
 
 <!-- CDN: jQuery, Bootstrap 4.6 bundle, DataTables + Buttons (export), Toastr -->
@@ -2548,7 +5480,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 })();
 </script>
 
-<!-- ===================== Page JavaScript: Raw Materials (saved) ===================== -->
+<!-- ===================== Page JavaScript: Raw Materials and Work in Process (saved) ===================== -->
 <script nonce="<?= $n ?>">
     var TABS = <?= json_encode(array_map(static fn (array $t): array => [
         'title' => $t['title'], 'add' => $t['add'], 'noun' => $t['noun'],
@@ -2586,7 +5518,7 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
       var exp = { columns: ':not(:last-child)' };
       DT[p] = $(this).DataTable({
         columnDefs: [{ targets: last, orderable: false, searchable: false }],
-        order: [[1, 'asc']],
+        order: [[1, p === 'wp' ? 'desc' : 'asc']],   // Work in Process: newest batch first (Batch No column)
         pageLength: 10,
         lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
         dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" +
@@ -2605,6 +5537,16 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 
     // Tables inside hidden tabs need their column widths recalculated when the tab opens
     $('a[data-toggle="tab"]').on('shown.bs.tab', function () { $.each(DT, function (p, t) { t.columns.adjust(); }); });
+
+    /* ---------- Remember the active tab (stays on it after refresh, save or delete) ---------- */
+    $('#farmTabs a[data-toggle="tab"]').on('shown.bs.tab', function (e) {
+      try { sessionStorage.setItem('farm_tab', String($(e.target).attr('id')).replace('tab-', '')); } catch (err) {}
+    });
+    (function () {
+      var saved = null;
+      try { saved = sessionStorage.getItem('farm_tab'); } catch (err) {}
+      if (saved && saved !== 'rm' && $('#tab-' + saved).length) { $('#tab-' + saved).tab('show'); }
+    })();
 
     /* Refresh the Raw Materials table (available quantity and purchase cost) without reloading the page */
     function farmRefreshStock() {
@@ -2633,21 +5575,31 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
       clearInvalid(p);
       $('#' + p + '-id').val(vals ? (id || 1) : 0);
       $.each(TABS[p].keys, function (i, k) { if (vals) { $('#' + p + '-' + k).val(vals[k]); } });
+      if (p === 'wp' && !vals) { $('#wp-startdate').val(rmpToday()); }   // new batch: start date defaults to today
       $('#modalTitle-' + p).text(vals ? 'Edit ' + TABS[p].noun : TABS[p].add);
       $('#modal-' + p).modal('show');
     }
     function rowId($tr) { return parseInt($tr.attr('data-id'), 10) || 0; }
+    function tabOf(el) { return $(el).closest('table').attr('data-p'); }
 
-    /* Only Raw Materials opens its modals for now; Work in Process and Finished Goods stay closed until their section */
-    $('.btn-add[data-p="rm"]').on('click', function () { openModal('rm', null, 0); });
-    $('#tbl-rm tbody').on('click', '.btn-edit', function () {
+    /* Raw Materials and Work in Process open their modals; Finished Goods stays closed until its section */
+    $('.btn-add[data-p="rm"], .btn-add[data-p="wp"], .btn-add[data-p="fg"]').on('click', function () { openModal($(this).attr('data-p'), null, 0); });
+    $('#tbl-rm tbody, #tbl-wp tbody, #tbl-fg tbody').on('click', '.btn-edit', function () {
       var $tr = $(this).closest('tr');
-      openModal('rm', JSON.parse($tr.attr('data-vals')), rowId($tr));
+      openModal(tabOf(this), JSON.parse($tr.attr('data-vals')), rowId($tr));
     });
     $('.modal').on('shown.bs.modal', function () { $(this).find('.form-control').first().trigger('focus'); });
     $('.farm-form .form-control').on('input change', function () { $(this).removeClass('is-invalid'); });
 
-    // Submit: client check of required fields, then Raw Materials is saved on the server
+    // Show a server message under the field it belongs to
+    function markServerError($bad, message) {
+      var $fb = $bad.next('.invalid-feedback');
+      if ($fb.data('msg') === undefined) { $fb.data('msg', $fb.text()); }
+      $fb.text(message);
+      $bad.addClass('is-invalid').trigger('focus');
+    }
+
+    // Submit: client check of required fields, then Raw Materials and Work in Process are saved on the server
     $('.farm-form').on('submit', function (e) {
       e.preventDefault();
       var p = $(this).attr('data-p'), ok = true;
@@ -2657,20 +5609,39 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
       });
       if (!ok) { return; }
 
-      if (p !== 'rm') {
+      if (p !== 'rm' && p !== 'wp') {
+        if (p === 'fg') { fgSave(this); return; }
         toastr.info('Design only: nothing was saved.');
         $('#modal-' + p).modal('hide');
         return;
       }
 
-      var $btn = $(this).find('[type="submit"]'), $name = $('#rm-rawmaterialname');
+      var $btn = $(this).find('[type="submit"]');
       $btn.prop('disabled', true);
+
+      if (p === 'wp') {
+        farmPost({
+          action: 'wipsave', id: $('#wp-id').val(), name: $.trim($('#wp-batchname').val()), startdate: $('#wp-startdate').val(),
+          expectedoutput: $.trim($('#wp-expectedoutput').val()), note: $.trim($('#wp-note').val()),
+          enddate: $('#wp-enddate').val(), unit: $.trim($('#wp-unit').val())
+        }).done(function (res) {
+          if (!res.success) {
+            var $field = res.field ? $('#wp-' + res.field) : $();
+            if ($field.length) { markServerError($field, res.message); }
+            toastr.error(res.message);
+            return;
+          }
+          toastr.success(res.message);
+          $('#modal-wp').modal('hide');
+          farmReload();
+        }).always(function () { $btn.prop('disabled', false); });
+        return;
+      }
+
+      var $name = $('#rm-rawmaterialname');
       farmPost({ action: 'materialsave', id: $('#rm-id').val(), name: $.trim($name.val()), unit: $.trim($('#rm-unit').val()) }).done(function (res) {
         if (!res.success) {
-          var $bad = res.field === 'unit' ? $('#rm-unit') : $name, $fb = $bad.next('.invalid-feedback');
-          if ($fb.data('msg') === undefined) { $fb.data('msg', $fb.text()); }
-          $fb.text(res.message);
-          $bad.addClass('is-invalid').trigger('focus');
+          markServerError(res.field === 'unit' ? $('#rm-unit') : $name, res.message);
           toastr.error(res.message);
           return;
         }
@@ -2841,23 +5812,24 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
       }).always(function () { $btn.prop('disabled', false); });
     });
 
-    /* ---------- Delete modal ---------- */
-    $('#tbl-rm tbody').on('click', '.btn-del', function () {
-      var $tr = $(this).closest('tr'), vals = JSON.parse($tr.attr('data-vals'));
-      $('#del-rm').data('id', rowId($tr));
-      $('#delName-rm').text(vals[TABS.rm.keys[0]]);
-      $('#del-rm').modal('show');
+    /* ---------- Delete modal (Raw Materials and Work in Process) ---------- */
+    $('#tbl-rm tbody, #tbl-wp tbody, #tbl-fg tbody').on('click', '.btn-del', function () {
+      var p = tabOf(this), $tr = $(this).closest('tr'), vals = JSON.parse($tr.attr('data-vals'));
+      $('#del-' + p).data('id', rowId($tr));
+      $('#delName-' + p).text(vals[TABS[p].keys[0]]);
+      $('#del-' + p).modal('show');
     });
     $('.btn-confirm-del').on('click', function () {
       var p = $(this).attr('data-p'), $btn = $(this);
-      if (p !== 'rm') {
+      if (p !== 'rm' && p !== 'wp') {
+        if (p === 'fg') { fgDelete($btn); return; }
         toastr.info('Design only: nothing was deleted.');
         $('#del-' + p).modal('hide');
         return;
       }
       $btn.prop('disabled', true);
-      farmPost({ action: 'materialdelete', id: $('#del-rm').data('id') }).done(function (res) {
-        $('#del-rm').modal('hide');
+      farmPost({ action: p === 'wp' ? 'wipdelete' : 'materialdelete', id: $('#del-' + p).data('id') }).done(function (res) {
+        $('#del-' + p).modal('hide');
         if (!res.success) { toastr.error(res.message); return; }
         toastr.success(res.message);
         farmReload();
@@ -3182,14 +6154,16 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     });
 
     /* ---------- Purchase view modal ---------- */
-    function pvTitleText() { return 'Purchase #' + PV.id + ' - ' + CFG.farm; }
+    function pvTitleText() { return (PV.data.purchase.kind === 'fgquote' ? 'Quotation #' : PV.data.purchase.kind === 'fgsale' ? 'Invoice #' : 'Purchase #') + PV.id + ' - ' + CFG.farm; }
     function pvHeaderText() {
       var p = PV.data.purchase;
-      return 'Purchase #' + p.id + ' | Supplier: ' + p.suppliername + ' | Date: ' + p.purchasedate + (p.reference ? ' | Reference: ' + p.reference : '');
+      if (p.kind === 'fgquote') { return 'Quotation #' + p.id + ' | Customer: ' + p.suppliername + ' | Date: ' + p.purchasedate + (p.validuntil ? ' | Valid Until: ' + p.validuntil : ''); }
+      return (p.kind === 'fgsale' ? 'Invoice #' : 'Purchase #') + p.id + (p.kind === 'fgsale' ? ' | Customer: ' : ' | Supplier: ') + p.suppliername + ' | Date: ' + p.purchasedate + (p.reference ? ' | Reference: ' + p.reference : '');
     }
     function pvTotalsText() {
       var p = PV.data.purchase;
-      return 'Total ' + fmMoney(p.total) + ' | Paid ' + fmMoney(p.paid) + ' | Balance due ' + fmMoney(p.balance) + ' (' + p.status + ')';
+      if (p.kind === 'fgquote') { return 'Total ' + fmMoney(p.total); }
+      return 'Total ' + fmMoney(p.total) + (p.kind === 'fgsale' ? ' | Received ' : ' | Paid ') + fmMoney(p.paid) + ' | Balance due ' + fmMoney(p.balance) + ' (' + p.status + ')';
     }
 
     function initPurchaseViewTable() {
@@ -3210,13 +6184,13 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
           { extend: 'copyHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy', exportOptions: exp,
             title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
           { extend: 'csvHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV', exportOptions: exp,
-            filename: function () { return 'Purchase-' + PV.id; },
+            filename: function () { return (PV.data.purchase.kind === 'fgquote' ? 'Quotation-' : PV.data.purchase.kind === 'fgsale' ? 'Invoice-' : 'Purchase-') + PV.id; },
             customize: function (csv) { return q(pvTitleText()) + '\n' + q(pvHeaderText()) + '\n' + csv + '\n' + q(pvTotalsText()); } },
           { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', exportOptions: exp,
-            filename: function () { return 'Purchase-' + PV.id; }, title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
+            filename: function () { return (PV.data.purchase.kind === 'fgquote' ? 'Quotation-' : PV.data.purchase.kind === 'fgsale' ? 'Invoice-' : 'Purchase-') + PV.id; }, title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
           { extend: 'pdfHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF', exportOptions: exp,
             customize: function (doc) { pdfWatermark(doc); },
-            filename: function () { return 'Purchase-' + PV.id; }, title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
+            filename: function () { return (PV.data.purchase.kind === 'fgquote' ? 'Quotation-' : PV.data.purchase.kind === 'fgsale' ? 'Invoice-' : 'Purchase-') + PV.id; }, title: pvTitleText, messageTop: pvHeaderText, messageBottom: pvTotalsText },
           { text: '<i class="fas fa-print"></i> Print', className: 'btn btn-secondary btn-sm', action: function () { printDoc('pview-open'); } }
         ],
         language: { emptyTable: 'No lines' }
@@ -3263,6 +6237,28 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
       var rows = $.map(data.lines, function (l, i) {
         return { n: i + 1, name: l.name, quantity: l.quantity + ' ' + l.unit, costeach: l.costeach, expiredate: l.expiredate || '-', totalcost: l.totalcost };
       });
+      $('#pvLinesTable thead th').eq(1).text(p.kind ? 'Finished Good' : 'Raw Material');
+      pvDT.column(4).visible(!p.kind);
+      var sale = p.kind === 'fgsale';
+      $('#purchaseViewTitle').text((sale ? 'Sale Invoice #' : 'Purchase #') + p.id);
+      $('#purchaseViewModal .inv-title h2')[0].firstChild.nodeValue = sale ? 'INVOICE #' : 'PURCHASE #';
+      $('#pvSupplier').prevAll('.lbl').text(sale ? 'Customer' : 'Supplier');
+      $('#pvAccount').prevAll('.lbl').text(sale ? 'Received into account' : 'Paid from account');
+      $('#pvPayable').prevAll('.lbl').text(sale ? 'Receivable account' : 'Payable account');
+      $('#pvPaid').prev().text(sale ? 'Received' : 'Paid');
+      $(pvDT.column(3).header()).text(sale ? 'Unit Price' : 'Unit Cost');
+      $(pvDT.column(5).header()).text(sale ? 'Total Price' : 'Total Cost');
+      var quote = p.kind === 'fgquote';
+      $('#pvPaid, #pvBalance').closest('.inv-row').prop('hidden', quote);
+      $('#pvPayable').parent().prop('hidden', quote);
+      if (quote) {
+        $('#purchaseViewTitle').text('Quotation #' + p.id);
+        $('#purchaseViewModal .inv-title h2')[0].firstChild.nodeValue = 'QUOTATION #';
+        $('#pvSupplier').prevAll('.lbl').text('Customer');
+        $('#pvAccount').text(p.validuntil || '-').prevAll('.lbl').text('Valid Until');
+        $(pvDT.column(3).header()).text('Unit Price');
+        $(pvDT.column(5).header()).text('Total Price');
+      }   // finished goods have no expire date
       pvDT.clear().rows.add(rows).draw(false);
 
       $('#pvTotal').text(fmMoney(p.total));
@@ -3289,8 +6285,18 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
       PVBACK = '';
       if (b) { $(b).modal('show'); }
     });
-    $('#btnPvEdit').on('click', function () { openPurchaseEdit(PV.id, '#purchaseViewModal'); });
-    $('#btnPvDelete').on('click', function () { askPurchaseDelete(PV.id, PV.data ? PV.data.purchase.suppliername : '', '#purchaseViewModal'); });
+    $('#btnPvEdit').on('click', function () {
+      if (PV.data && PV.data.purchase.kind === 'fgquote') { window.fgqView.edit(PV.id); return; }
+      if (PV.data && PV.data.purchase.kind === 'fgsale') { window.fgsView.edit(PV.id); return; }
+      if (PV.data && PV.data.purchase.kind === 'fg') { window.fgpView.edit(PV.id); return; }
+      openPurchaseEdit(PV.id, '#purchaseViewModal');
+    });
+    $('#btnPvDelete').on('click', function () {
+      if (PV.data && PV.data.purchase.kind === 'fgquote') { window.fgqView.del(PV.id, PV.data.purchase.suppliername); return; }
+      if (PV.data && PV.data.purchase.kind === 'fgsale') { window.fgsView.del(PV.id, PV.data.purchase.suppliername); return; }
+      if (PV.data && PV.data.purchase.kind === 'fg') { window.fgpView.del(PV.id, PV.data.purchase.suppliername); return; }
+      askPurchaseDelete(PV.id, PV.data ? PV.data.purchase.suppliername : '', '#purchaseViewModal');
+    });
 
     /* ---------- Delete purchase ---------- */
     var delPur = { id: 0, back: '', done: false, busy: false };
@@ -3635,6 +6641,1433 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
     });
 
     adjRender();
+})();
+</script>
+<!-- ===================== Work in Process batch screen: materials, other costs, transfers, close ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var WB = { id: 0, data: null, dirty: false, stock: null }, seq = 0;
+
+    function num(v) { return parseFloat(String(v == null ? '' : v).replace(/,/g, '')) || 0; }
+    function r2(v) { return Math.round((v + 1e-9) * 100) / 100; }
+    function cell(text, cls) { return $('<td>').addClass(cls || '').text(text); }
+    function trashBtn(cls, id, label) {
+        return $('<button type="button" class="btn btn-danger act-btn">').addClass(cls).attr({ 'data-id': id, title: label, 'aria-label': label })
+            .append('<i class="fas fa-trash" aria-hidden="true"></i>');
+    }
+    function emptyRow($tb, cols, msg) {
+        $tb.append($('<tr>').append($('<td class="text-center text-muted">').attr('colspan', cols).text(msg)));
+    }
+
+    /* ---------- Load and draw the batch ---------- */
+    function render(d) {
+        var b = d.batch, t = d.totals, open = b.status === 'Open';
+        WB.data = d;
+        $('#wbTitle').text(b.no + ' - ' + b.name);
+        $('#wbStatus').text(b.status).removeClass('st-active st-inactive').addClass(open ? 'st-active' : 'st-inactive');
+        $('#wbInfo').text('Start date: ' + b.startdate + (b.enddate ? ' | End date: ' + b.enddate : '') + (b.expected ? ' | Expected output: ' + b.expected + (b.unit ? ' ' + b.unit : '') : '') + (open ? '' : ' | Closed on ' + b.closeddate));
+        $('#wbSumMat').text(fmMoney(t.materials));
+        $('#wbSumCost').text(fmMoney(t.costs));
+        $('#wbSumTotal').text(fmMoney(t.total));
+        $('#wbSumTrf').text(fmMoney(t.transferred));
+        $('#wbSumRem').text(fmMoney(t.remaining));
+        $('#wbSumQty').text(t.qty + ' / ' + (b.expected || '-') + (b.unit ? ' ' + b.unit : ''));
+        $('#modal-wb .wb-open-only').prop('hidden', !open);
+        $('#wm-date, #wc-date, #wt-date').attr('min', b.startdate);
+
+        var $m = $('#wbMatBody').empty();
+        if (!d.materials.length) { emptyRow($m, 7, 'No raw materials used yet'); }
+        $.each(d.materials, function (i, r) {
+            $m.append($('<tr>').append(cell(i + 1), cell(r.date, 'text-nowrap'), cell(r.name), cell(r.quantity + ' ' + r.unit, 'text-right'),
+                cell(fmMoney(r.costeach), 'text-right'), cell(fmMoney(r.totalcost), 'text-right'),
+                $('<td class="text-center">').append(open ? trashBtn('wb-del-mat', r.id, 'Remove material line') : '')));
+        });
+
+        var $c = $('#wbCostBody').empty();
+        if (!d.costs.length) { emptyRow($c, 8, 'No other costs yet'); }
+        $.each(d.costs, function (i, r) {
+            $c.append($('<tr>').append(cell(i + 1), cell(r.date, 'text-nowrap'), cell(r.payee), cell(r.description), cell(fmMoney(r.amount), 'text-right'),
+                cell(fmMoney(r.paid), 'text-right'), cell(fmMoney(r.balance), 'text-right'),
+                $('<td class="text-center">').append(open ? trashBtn('wb-del-cost', r.id, 'Remove cost line') : '')));
+        });
+
+        var $t = $('#wbTrfBody').empty();
+        if (!d.transfers.length) { emptyRow($t, 8, 'No transfers yet'); }
+        $.each(d.transfers, function (i, r) {
+            $t.append($('<tr>').append(cell(i + 1), cell(r.date, 'text-nowrap'), cell(r.name), cell(r.quantity + ' ' + r.unit, 'text-right'),
+                cell(fmMoney(r.costeach), 'text-right'), cell(fmMoney(r.totalcost), 'text-right'),
+                $('<td>').append($('<span class="badge">').addClass(r.final ? 'st-active' : 'st-soon').text(r.final ? 'Final' : 'Partial')),
+                $('<td class="text-center">').append(open ? trashBtn('wb-del-trf', r.id, 'Delete transfer') : '')));
+        });
+        wtEstimate();
+    }
+
+    function load() {
+        return farmPost({ action: 'wipdetail', id: WB.id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            render(res.data);
+        });
+    }
+
+    $('#tbl-wp tbody').on('click', '.btn-manage', function () {
+        WB.id = rowId($(this).closest('tr'));
+        WB.dirty = false;
+        resetPanels();
+        load().done(function (res) { if (res && res.success) { $('#modal-wb').modal('show'); } });
+    });
+    // Costs and stock changed: the page table behind the modal is refreshed when the modal closes
+    $('#modal-wb').on('hidden.bs.modal', function () { if (WB.dirty) { farmReload(); } });
+
+    /* ---------- Panels ---------- */
+    function resetPanels() {
+        $('#wbMatPanel, #wbCostPanel, #wbTrfPanel, #wtNewPanel').prop('hidden', true);
+        $('#modal-wb .is-invalid').removeClass('is-invalid');
+    }
+    function openPanel(sel, init) {
+        resetPanels();
+        init();
+        $(sel).prop('hidden', false).find('input:not([readonly]):not([type="checkbox"]), select').first().trigger('focus');
+    }
+    $('#modal-wb').on('click', '.wb-cancel', function () { resetPanels(); });
+    $('#modal-wb').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+    // Enter inside a panel saves that panel, never anything else
+    $('#modal-wb').on('keydown', '.wb-panel input', function (e) {
+        if (e.key !== 'Enter') { return; }
+        e.preventDefault();
+        $(this).closest('.wb-panel').find('.wb-save').first().trigger('click');
+    });
+
+    function save($btn, data, panel) {
+        $btn.prop('disabled', true);
+        farmPost(data).done(function (res) {
+            if (!res.success) {
+                if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            WB.dirty = true;
+            $(panel).prop('hidden', true);
+            load();
+        }).always(function () { $btn.prop('disabled', false); });
+    }
+    function checker() {
+        var o = { ok: true, first: null };
+        o.bad = function ($e) { $e.addClass('is-invalid'); if (!o.first) { o.first = $e; } o.ok = false; };
+        return o;
+    }
+
+    /* ---------- Materials used ---------- */
+    function wmRecalc() {
+        var q = num($('#wm-quantity').val()), s = WB.stock, total = 0, each = 0;
+        if (s && s.qty > 0 && q > 0) {
+            total = Math.abs(q - s.qty) < 0.00005 ? s.cost : q * s.cost / s.qty;   // the last unit takes the whole stock value
+            total = r2(Math.max(0, total));
+            each = r2(total / q);
+        } else if (s) {
+            each = s.avg;
+        }
+        $('#wm-cost').val(each.toFixed(2));
+        $('#wm-total').val(total.toFixed(2));
+    }
+    $('#wbMatAdd').on('click', function () {
+        openPanel('#wbMatPanel', function () {
+            WB.stock = null; seq++;
+            $('#wm-material, #wm-quantity, #wm-note').val('');
+            $('#wm-date').val(rmpToday());
+            $('#wm-cost, #wm-total').val('0.00');
+            $('#wm-unit').text('unit');
+            $('#wmInfo').prop('hidden', true).empty();
+            var only = $('#wm-inventory option').filter(function () { return this.value; });
+            $('#wm-inventory').val(only.length === 1 ? only.val() : '');
+        });
+    });
+    $('#wm-material').on('change', function () {
+        var m = $(this).val(), my = ++seq, $box = $('#wmInfo');
+        WB.stock = null;
+        wmRecalc();
+        if (!m) { $box.prop('hidden', true).empty(); $('#wm-unit').text('unit'); return; }
+        farmPost({ action: 'adjustmentinfo', rawmaterialid: m, id: 0 }).done(function (res) {
+            if (my !== seq) { return; }
+            if (!res.success) { $box.prop('hidden', false).text(res.message); return; }
+            var d = res.data;
+            WB.stock = { qty: num(d.qty), cost: num(d.cost), avg: num(d.avg), unit: d.unit };
+            $('#wm-unit').text(d.unit || 'unit');
+            $box.prop('hidden', false).empty().append(
+                $('<span class="rmp-balline">').text('Available quantity: ').append($('<strong>').text(d.qtytext + ' ' + d.unit)),
+                $('<span class="rmp-balline">').text('Average cost: ').append($('<strong>').text(fmMoney(d.avg) + ' per ' + d.unit))
+            );
+            wmRecalc();
+        });
+    });
+    $('#wm-quantity').on('input change', wmRecalc);
+    $('#wmSave').on('click', function () {
+        var c = checker(), q = num($('#wm-quantity').val());
+        $('#wbMatPanel .is-invalid').removeClass('is-invalid');
+        if (!$('#wm-material').val()) { c.bad($('#wm-material')); }
+        if (!(q > 0)) { c.bad($('#wm-quantity')); }
+        else if (WB.stock && q - WB.stock.qty > 0.00005) { c.bad($('#wm-quantity')); toastr.warning('Not enough stock: only ' + WB.stock.qty + ' ' + WB.stock.unit + ' available.'); }
+        if (!$('#wm-date').val()) { c.bad($('#wm-date')); }
+        if (!$('#wm-inventory').val()) { c.bad($('#wm-inventory')); }
+        if (!c.ok) { c.first.trigger('focus'); return; }
+        save($(this), {
+            action: 'wipmatsave', batchid: WB.id, rawmaterialid: $('#wm-material').val(), quantity: $('#wm-quantity').val(),
+            usagedate: $('#wm-date').val(), inventoryaccountid: $('#wm-inventory').val(), note: $.trim($('#wm-note').val())
+        }, '#wbMatPanel');
+    });
+
+    /* ---------- Other costs ---------- */
+    function wcRecalc() {
+        var a = num($('#wc-amount').val()), p = num($('#wc-paid').val());
+        $('#wc-balance').val(r2(a - p).toFixed(2));
+    }
+    $('#wbCostAdd').on('click', function () {
+        openPanel('#wbCostPanel', function () {
+            $('#wc-payee, #wc-description, #wc-amount, #wc-note, #wc-paidfrom').val('');
+            $('#wc-paid').val('0.00');
+            $('#wc-date').val(rmpToday());
+            $('#wc-balance').val('0.00');
+            var only = $('#wc-payable option').filter(function () { return this.value; });
+            $('#wc-payable').val(only.length === 1 ? only.val() : '');
+        });
+    });
+    $('#wc-amount, #wc-paid').on('input change', wcRecalc);
+    $('#wcSave').on('click', function () {
+        var c = checker(), a = num($('#wc-amount').val()), p = num($('#wc-paid').val());
+        $('#wbCostPanel .is-invalid').removeClass('is-invalid');
+        if ($.trim($('#wc-payee').val()) === '') { c.bad($('#wc-payee')); }
+        if ($.trim($('#wc-description').val()) === '') { c.bad($('#wc-description')); }
+        if (!(a > 0)) { c.bad($('#wc-amount')); }
+        if (!$('#wc-date').val()) { c.bad($('#wc-date')); }
+        if (p < 0 || p > a) { c.bad($('#wc-paid')); }
+        else {
+            if (p > 0 && !$('#wc-paidfrom').val()) { c.bad($('#wc-paidfrom')); }
+            if (a - p > 0 && !$('#wc-payable').val()) { c.bad($('#wc-payable')); }
+        }
+        if (!c.ok) { c.first.trigger('focus'); return; }
+        save($(this), {
+            action: 'wipcostsave', batchid: WB.id, payee: $.trim($('#wc-payee').val()), description: $.trim($('#wc-description').val()),
+            amount: $('#wc-amount').val(), paidamount: $('#wc-paid').val(), costdate: $('#wc-date').val(),
+            paidfromaccountid: $('#wc-paidfrom').val(), payableaccountid: $('#wc-payable').val(), note: $.trim($('#wc-note').val())
+        }, '#wbCostPanel');
+    });
+
+    /* ---------- Transfers to Finished Goods ---------- */
+    function wtEstimate() {
+        var d = WB.data, $e = $('#wtEst');
+        if (!d) { return; }
+        var rem = num(d.totals.remaining), q = num($('#wt-quantity').val()), fin = $('#wt-final').prop('checked');
+        var exp = num(d.batch.expected), done = num(d.totals.qty), cost = null, msg = '';
+        if (!(q > 0)) { $e.text('Enter the quantity to see the cost.'); return; }
+        if (fin) { cost = Math.max(0, rem); }
+        else if (rem <= 0) { msg = 'No cost is left in this batch. Add materials or costs first, or tick Final transfer.'; }
+        else if (exp <= 0) { msg = 'Set the Expected Output of the batch first (Edit), or tick Final transfer.'; }
+        else if (exp - done <= 0.00005) { msg = 'The expected output was already transferred. Tick Final transfer to move the cost that is left.'; }
+        else { cost = r2(rem * Math.min(1, q / (exp - done))); }
+        if (cost === null) { $e.text(msg); return; }
+        $e.text('Cost moved out of WIP: ' + fmMoney(cost) + ' (' + fmMoney(r2(cost / q)) + ' each). Cost left after this: ' + fmMoney(r2(rem - cost)) + '.');
+    }
+    $('#wbTrfAdd').on('click', function () {
+        openPanel('#wbTrfPanel', function () {
+            $('#wt-good, #wt-quantity, #wt-note').val('');
+            $('#wt-final').prop('checked', false);
+            $('#wt-date').val(rmpToday());
+            $('#wt-unit').text('unit');
+            $('#wtEst').text('Enter the quantity to see the cost.');
+        });
+    });
+    $('#wt-good').on('change', function () { $('#wt-unit').text($(this).find('option:selected').attr('data-unit') || 'unit'); });
+    // List this batch's product and select it (runs after the form is reset)
+    $('#wbTrfAdd').on('click', function () {
+        var $s = $('#wt-good');
+        var name = $.trim(WB.data.batch.name.replace(/\s*batch.*$/i, '')) || WB.data.batch.name;
+        $s.find('option[value="new"]').remove();
+        var $match = $s.find('option').filter(function () { return this.value && this.text.toLowerCase() === name.toLowerCase(); });
+        if (!$match.length) { $match = $('<option value="new">').text(name).appendTo($s); }
+        $s.val($match.val()).trigger('change');
+    });
+    $('#wt-quantity, #wt-final').on('input change', wtEstimate);
+
+    $('#wtGoodAdd').on('click', function () {
+        var open = $('#wtNewPanel').prop('hidden');
+        $('#wtNewPanel input').val('').removeClass('is-invalid');
+        $('#wtNewPanel').prop('hidden', !open);
+        if (open) { $('#wtgName').trigger('focus'); }
+    });
+    $('#wtgCancel').on('click', function () { $('#wtNewPanel').prop('hidden', true); });
+    $('#wtgSave').on('click', function () {
+        var $btn = $(this), name = $.trim($('#wtgName').val()), unit = $.trim($('#wtgUnit').val());
+        $('#wtNewPanel input').removeClass('is-invalid');
+        if (!name) { $('#wtgName').addClass('is-invalid').next('.invalid-feedback').text('Name is required.'); $('#wtgName').trigger('focus'); return; }
+        if (!unit) { $('#wtgUnit').addClass('is-invalid').next('.invalid-feedback').text('Unit is required.'); $('#wtgUnit').trigger('focus'); return; }
+        $btn.prop('disabled', true);
+        farmPost({ action: 'fgsave', name: name, unit: unit }).done(function (res) {
+            if (!res.success) {
+                var $f = res.field === 'unit' ? $('#wtgUnit') : $('#wtgName');
+                $f.addClass('is-invalid').next('.invalid-feedback').text(res.message);
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            var o = new Option(res.name, res.id);
+            o.setAttribute('data-unit', res.unit || '');
+            $('#wt-good').append(o).val(String(res.id)).trigger('change');
+            $('#wtNewPanel').prop('hidden', true);
+            $('#wt-quantity').trigger('focus');
+        }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    $('#wtSave').on('click', function () {
+        var $o = $('#wt-good option:selected'), $btn = $(this);
+        if ($o.val() !== 'new') { return; }
+        if (!(num($('#wt-quantity').val()) > 0)) { $('#wt-quantity').addClass('is-invalid').trigger('focus'); return; }
+        var unit = $.trim(window.prompt('Unit for ' + $o.text() + ':', '') || '');
+        if (!unit) { return; }
+        $btn.prop('disabled', true);
+        farmPost({ action: 'fgsave', name: $o.text(), unit: unit }).done(function (res) {
+            $btn.prop('disabled', false);
+            if (!res.success) { toastr.error(res.message); return; }
+            $o.val(res.id).attr('data-unit', res.unit);
+            $('#wt-good').trigger('change');
+            WB.dirty = true;
+            $btn.trigger('click');   // now transfer it
+        }).fail(function () { $btn.prop('disabled', false); });
+    });
+    $('#wtSave').on('click', function () {
+        if ($('#wt-good').val() === 'new') { return; }
+        var c = checker(), q = num($('#wt-quantity').val());
+        $('#wbTrfPanel .is-invalid').removeClass('is-invalid');
+        if (!$('#wt-good').val()) { c.bad($('#wt-good')); }
+        if (!(q > 0)) { c.bad($('#wt-quantity')); }
+        if (!$('#wt-date').val()) { c.bad($('#wt-date')); }
+        if (!c.ok) { c.first.trigger('focus'); return; }
+        save($(this), {
+            action: 'wiptransfersave', batchid: WB.id, finishedgoodid: $('#wt-good').val(), quantity: $('#wt-quantity').val(),
+            transferdate: $('#wt-date').val(), isfinal: $('#wt-final').prop('checked') ? 1 : 0, note: $.trim($('#wt-note').val())
+        }, '#wbTrfPanel');
+    });
+
+    /* ---------- Remove lines and close the batch ---------- */
+    function removeLine(action, id, text) {
+        if (!window.confirm(text)) { return; }
+        farmPost({ action: action, id: id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            toastr.success(res.message);
+            WB.dirty = true;
+            load();
+        });
+    }
+    $('#wbMatBody').on('click', '.wb-del-mat', function () { removeLine('wipmatdelete', $(this).attr('data-id'), 'Remove this raw material line? The stock goes back and its journal entry is removed.'); });
+    $('#wbCostBody').on('click', '.wb-del-cost', function () { removeLine('wipcostdelete', $(this).attr('data-id'), 'Remove this cost line? Its journal entry is removed.'); });
+    $('#wbTrfBody').on('click', '.wb-del-trf', function () { removeLine('wiptransferdelete', $(this).attr('data-id'), 'Delete this transfer? The finished goods stock goes back and its journal entry is removed.'); });
+
+    $('#wbClose').on('click', function () {
+        var rem = WB.data ? num(WB.data.totals.remaining) : 0;
+        if (rem > 0) { toastr.warning('Cannot close: ' + fmMoney(rem) + ' is still in the batch. Make a Final transfer first.'); return; }
+        if (!window.confirm('Close this batch? A closed batch is locked and nothing can be added to it.')) { return; }
+        var $btn = $(this).prop('disabled', true);
+        farmPost({ action: 'wipclose', id: WB.id, closeddate: rmpToday() }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            toastr.success(res.message);
+            WB.dirty = true;
+            resetPanels();
+            load();
+        }).always(function () { $btn.prop('disabled', false); });
+    });
+})();
+</script>
+<script nonce="<?= $n ?>">
+/* ===================== Finished Goods: save and delete ===================== */
+function fgSave(form) {
+    var $btn = $(form).find('[type="submit"]').prop('disabled', true);
+    farmPost({
+        action: 'fgitemsave', id: $('#fg-id').val(), name: $.trim($('#fg-finishedgoodname').val()),
+        unit: $.trim($('#fg-unit').val())
+    }).done(function (res) {
+        if (!res.success) {
+            var $field = res.field ? $('#fg-' + res.field) : $();
+            if ($field.length) { markServerError($field, res.message); }
+            toastr.error(res.message);
+            return;
+        }
+        toastr.success(res.message);
+        $('#modal-fg').modal('hide');
+        farmReload();
+    }).always(function () { $btn.prop('disabled', false); });
+}
+
+function fgDelete($btn) {
+    $btn.prop('disabled', true);
+    farmPost({ action: 'fgitemdelete', id: $('#del-fg').data('id') }).done(function (res) {
+        $('#del-fg').modal('hide');
+        if (!res.success) { toastr.error(res.message); return; }
+        toastr.success(res.message);
+        farmReload();
+    }).always(function () { $btn.prop('disabled', false); });
+}
+</script>
+<script nonce="<?= $n ?>">
+/* ===================== Finished Goods: purchases (new, list, edit, delete) ===================== */
+(function () {
+    'use strict';
+    var editId = 0, back = '', opening = false, listDT = null, del = { id: 0, back: '', busy: false };
+    var tpl = document.getElementById('fgpLineTpl');
+
+    function cents(v) { return Math.round((parseFloat(v) || 0) * 100); }
+    function m2(c) { return (c / 100).toFixed(2); }
+    function nm(sel) { return sel.value ? sel.options[sel.selectedIndex].text : 'Account not selected'; }
+    function onlyOption($s) {
+        var o = $s.find('option').filter(function () { return this.value; });
+        if (o.length === 1) { $s.val(o.val()); }
+    }
+
+    function addLine() {
+        var r = $(tpl.content.firstElementChild.cloneNode(true));
+        onlyOption(r.find('.fgp-acc'));
+        $('#fgpLines').append(r);
+        return r;
+    }
+
+    function render() {
+        var deb = {}, dr = 0, cr = 0, $b = $('#fgpJournal').empty();
+        function row(n, d, c) {
+            $b.append($('<tr>').append(
+                $('<td>').toggleClass('rmp-credit-name', c > 0).text(n),
+                $('<td class="text-right">').text(d > 0 ? m2(d) : ''),
+                $('<td class="text-right">').text(c > 0 ? m2(c) : '')
+            ));
+            dr += d; cr += c;
+        }
+        $('#fgpLines .fgp-line').each(function () {
+            var a = cents($(this).find('.fgp-total').val());
+            if (a <= 0) { return; }
+            var n = nm($(this).find('.fgp-acc')[0]);
+            deb[n] = (deb[n] || 0) + a;
+        });
+        var debTotal = 0;
+        $.each(deb, function (n, a) { debTotal += a; });
+        var paid = cents($('#fgp-paid').val()), unpaid = debTotal - paid;
+        if (debTotal === 0) {
+            $b.append($('<tr>').append($('<td colspan="3">').text('Enter the items to see the entry.')));
+        } else if (paid < 0 || unpaid < 0) {
+            $b.append($('<tr>').append($('<td colspan="3" class="text-danger">').text('Paid Amount cannot be below 0 or above the Total Amount.')));
+        } else {
+            $.each(deb, function (n, a) { row(n, a, 0); });
+            if (paid > 0) { row(nm($('#fgp-paidfrom')[0]), 0, paid); }
+            if (unpaid > 0) { row(nm($('#fgp-payable')[0]), 0, unpaid); }
+        }
+        $('#fgp-dr-total').text(m2(dr));
+        $('#fgp-cr-total').text(m2(cr));
+    }
+
+    function recalc() {
+        var total = 0;
+        $('#fgpLines .fgp-line').each(function () {
+            var q = parseFloat($(this).find('.fgp-qty').val()) || 0, c = parseFloat($(this).find('.fgp-cost').val()) || 0;
+            var t = Math.round((q * c + 1e-9) * 100) / 100;
+            $(this).find('.fgp-total').val(t.toFixed(2));
+            total += t;
+        });
+        total = Math.round(total * 100) / 100;
+        var paid = parseFloat($('#fgp-paid').val()) || 0;
+        $('#fgp-total').val(total.toFixed(2));
+        $('#fgp-balance').val((Math.round((total - paid) * 100) / 100).toFixed(2));
+        render();
+    }
+
+    function resetForm() {
+        $('#form-fgp')[0].reset();
+        $('#form-fgp .is-invalid').removeClass('is-invalid');
+        $('#fgpLines').empty();
+        addLine();
+        $('#fgp-date').val(rmpToday());
+        recalc();
+    }
+
+    $('#fgPurchase').on('click', function () {
+        editId = 0; back = '';
+        $('#modalTitle-fgp').text('Purchase Finished Goods');
+        resetForm();
+        $('#modal-fgp').modal('show');
+    });
+
+    $('#fgpAddLine').on('click', function () { addLine().find('.fgp-good').trigger('focus'); });
+    $('#fgpLines').on('input change', '.fgp-qty, .fgp-cost', recalc);
+    $('#fgpLines').on('change', '.fgp-good', function () {
+        $(this).closest('tr').find('.rmp-unit').text($(this).find('option:selected').attr('data-unit') || 'unit');
+    });
+    $('#fgpLines').on('change', '.fgp-acc', render);
+    $('#fgpLines').on('click', '.fgp-del', function () {
+        if ($('#fgpLines .fgp-line').length === 1) { toastr.warning('A purchase needs at least one item.'); return; }
+        $(this).closest('tr').remove();
+        recalc();
+    });
+    $('#fgp-paid').on('input change', recalc);
+    $('#fgp-paidfrom, #fgp-payable').on('change', render);
+    $('#form-fgp').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+
+    /* ---------- Save ---------- */
+    $('#form-fgp').on('submit', function (e) {
+        e.preventDefault();
+        var ok = true, first = null;
+        function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+        $(this).find('.is-invalid').removeClass('is-invalid');
+
+        if ($('#fgp-supplier').val() === '') { bad($('#fgp-supplier')); }
+        if ($('#fgp-date').val() === '')     { bad($('#fgp-date')); }
+
+        var items = [];
+        $('#fgpLines .fgp-line').each(function () {
+            var r = $(this), q = parseFloat(r.find('.fgp-qty').val()), c = parseFloat(r.find('.fgp-cost').val());
+            if (r.find('.fgp-good').val() === '') { bad(r.find('.fgp-good')); }
+            if (!(q > 0))                         { bad(r.find('.fgp-qty')); }
+            if (isNaN(c) || c < 0)                { bad(r.find('.fgp-cost')); }
+            if (r.find('.fgp-acc').val() === '')  { bad(r.find('.fgp-acc')); }
+            items.push({ finishedgoodid: r.find('.fgp-good').val(), quantity: r.find('.fgp-qty').val(), costeach: r.find('.fgp-cost').val(), debitaccountid: r.find('.fgp-acc').val() });
+        });
+
+        var total = parseFloat($('#fgp-total').val()) || 0, paid = parseFloat($('#fgp-paid').val());
+        if (isNaN(paid) || paid < 0 || paid > total) { bad($('#fgp-paid')); }
+        else {
+            if (paid > 0 && $('#fgp-paidfrom').val() === '')        { bad($('#fgp-paidfrom')); }
+            if (total - paid > 0 && $('#fgp-payable').val() === '') { bad($('#fgp-payable')); }
+        }
+        if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+
+        var editing = editId > 0, data = {
+            action: editing ? 'fgpurchaseupdate' : 'fgpurchasesave',
+            supplierid: $('#fgp-supplier').val(), purchasedate: $('#fgp-date').val(),
+            reference: $.trim($('#fgp-reference').val()), note: $.trim($('#fgp-note').val()),
+            paidamount: $('#fgp-paid').val(), paidfromaccountid: $('#fgp-paidfrom').val(), payableaccountid: $('#fgp-payable').val(),
+            items: JSON.stringify(items)
+        };
+        if (editing) { data.id = editId; }
+
+        var $btn = $('#fgpSubmit').prop('disabled', true);
+        farmPost(data).done(function (res) {
+            if (!res.success) {
+                if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            back = '';
+            $('#modal-fgp').modal('hide');
+            farmReload();
+        }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    $('#modal-fgp').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var b = back;
+        back = '';
+        if (b) { $(b).modal('show'); }
+    });
+
+    /* ---------- Edit ---------- */
+    function openEdit(id) {
+        if (opening) { return; }
+        opening = true;
+        farmPost({ action: 'fgpurchaseedit', id: id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            var p = res.data.purchase;
+            editId = id; back = '#fgpListModal';
+            $('#modalTitle-fgp').text('Edit Finished Goods Purchase #' + id);
+            $('#form-fgp')[0].reset();
+            $('#form-fgp .is-invalid').removeClass('is-invalid');
+            $('#fgpLines').empty();
+            rmpSet($('#fgp-supplier'), p.supplierid);
+            $('#fgp-date').val(p.purchasedate);
+            $('#fgp-reference').val(p.reference);
+            $('#fgp-note').val(p.note);
+            $.each(res.data.items, function (i, it) {
+                var r = addLine();
+                rmpSet(r.find('.fgp-good'), it.finishedgoodid);
+                r.find('.fgp-good').trigger('change');
+                r.find('.fgp-qty').val(it.quantity);
+                r.find('.fgp-cost').val(it.costeach);
+                rmpSet(r.find('.fgp-acc'), it.debitaccountid);
+            });
+            $('#fgp-paid').val(p.paidamount);
+            rmpSet($('#fgp-paidfrom'), p.paidfromaccountid);
+            rmpSet($('#fgp-payable'), p.payableaccountid);
+            recalc();
+            gotoModal('#modal-fgp');
+        }).always(function () { opening = false; });
+    }
+
+    /* ---------- List ---------- */
+    function actions(row) {
+        var n = Number(row.id);
+        return '<button type="button" class="btn btn-info act-btn btn-fgp-view" data-id="' + n + '" title="View / Print invoice" aria-label="View invoice #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-secondary act-btn btn-fgp-edit" data-id="' + n + '" title="Edit purchase" aria-label="Edit purchase #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-danger act-btn btn-fgp-del" data-id="' + n + '" title="Delete purchase" aria-label="Delete purchase #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+
+    function initList() {
+        var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7], orthogonal: 'export' };
+        listDT = $('#fgpTable').DataTable({
+            ajax: {
+                url: 'farms.php', type: 'POST',
+                data: function (d) { d.action = 'fgpurchaseslist'; d.csrf_token = CSRF; },
+                cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The purchases list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+            },
+            columns: [
+                { data: 'id' },
+                { data: 'purchasedate', className: 'text-nowrap' },
+                { data: 'suppliername', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: 'reference', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                moneyCol('total'), moneyCol('paid'), moneyCol('balance'),
+                { data: 'status', render: function (d, type) { return type === 'display' ? '<span class="badge ' + statusCls(d) + '">' + esc(d) + '</span>' : d; } },
+                { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return actions(row); } }
+            ],
+            order: [[0, 'desc']],
+            pageLength: 10,
+            lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+            dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" + "<'table-scroll'tr>" + "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+            buttons: [
+                { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Finished Goods Purchases', exportOptions: exp },
+                { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Finished-Goods-Purchases', exportOptions: exp },
+                { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Finished Goods Purchases', filename: 'Finished-Goods-Purchases', exportOptions: exp },
+                { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Finished Goods Purchases', filename: 'Finished-Goods-Purchases', orientation: 'landscape', exportOptions: exp },
+                { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Finished Goods Purchases', exportOptions: exp }
+            ],
+            language: { search: 'Search:', searchPlaceholder: 'Search purchases...', emptyTable: 'No purchases found' }
+        });
+    }
+
+    $('#fgPurchases').on('click', function () { $('#fgpListModal').modal('show'); });
+    $('#fgpListModal').on('shown.bs.modal', function () {
+        if (!listDT) { initList(); return; }
+        listDT.ajax.reload(null, false);
+        listDT.columns.adjust();
+    });
+    $('#fgpTable tbody').on('click', '.btn-fgp-edit', function () { openEdit(Number($(this).attr('data-id'))); });
+    $('#fgpTable tbody').on('click', '.btn-fgp-view', function () {
+        if (pvLoading) { return; }
+        pvLoading = true;
+        farmPost({ action: 'fgpurchaseget', id: Number($(this).attr('data-id')) }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            PVBACK = '#fgpListModal';
+            renderPurchaseView(res.data);
+            gotoModal('#purchaseViewModal');
+        }).always(function () { pvLoading = false; });
+    });
+    window.fgpView = {
+        edit: openEdit,
+        del: function (id, supplier) {
+            del = { id: id, back: '#fgpListModal', busy: false };
+            $('#fdNo').text('#' + id);
+            $('#fdSupplier').text(supplier || '');
+            gotoModal('#fgpDeleteModal');
+        }
+    };
+    $('#fgpTable tbody').on('click', '.btn-fgp-del', function () {
+        var d = listDT.row($(this).closest('tr')).data();
+        del = { id: Number(d.id), back: '#fgpListModal', busy: false };
+        $('#fdNo').text('#' + d.id);
+        $('#fdSupplier').text(d.suppliername || '');
+        gotoModal('#fgpDeleteModal');
+    });
+
+    /* ---------- Delete ---------- */
+    $('#fgpDeleteModal').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var t = del.back;
+        del.id = 0;
+        if (t) { $(t).modal('show'); }
+    });
+    $('#btnConfirmFgpDelete').on('click', function () {
+        if (del.busy || !del.id) { return; }
+        del.busy = true;
+        var $btn = $(this).prop('disabled', true), ok = false;
+        farmPost({ action: 'fgpurchasedelete', id: del.id }).done(function (res) {
+            if (res.success) { ok = true; toastr.success(res.message); } else { toastr.error(res.message); }
+            $('#fgpDeleteModal').modal('hide');
+            if (ok) { farmReload(); }
+        }).fail(function () {
+            $('#fgpDeleteModal').modal('hide');
+        }).always(function () { del.busy = false; $btn.prop('disabled', false); });
+    });
+
+    render();
+})();
+</script>
+<script nonce="<?= $n ?>">
+/* ===================== Finished Goods: sales (new, list, edit, delete) ===================== */
+(function () {
+    'use strict';
+    var editId = 0, back = '', opening = false, listDT = null, del = { id: 0, back: '', busy: false };
+    var tpl = document.getElementById('fgsLineTpl');
+
+    function cents(v) { return Math.round((parseFloat(v) || 0) * 100); }
+    function m2(c) { return (c / 100).toFixed(2); }
+    function nm(sel) { return sel.value ? sel.options[sel.selectedIndex].text : 'Account not selected'; }
+    function onlyOption($s) {
+        var o = $s.find('option').filter(function () { return this.value; });
+        if (o.length === 1) { $s.val(o.val()); }
+    }
+
+    function addLine() {
+        var r = $(tpl.content.firstElementChild.cloneNode(true));
+        $('#fgsLines').append(r);
+        return r;
+    }
+
+    function render() {
+        var $b = $('#fgsJournal').empty(), dr = 0, cr = 0;
+        var total = cents($('#fgs-total').val()), paid = cents($('#fgs-received').val()), unpaid = total - paid;
+        function row(n, d, c) {
+            $b.append($('<tr>').append(
+                $('<td>').toggleClass('rmp-credit-name', c > 0).text(n),
+                $('<td class="text-right">').text(d > 0 ? m2(d) : ''),
+                $('<td class="text-right">').text(c > 0 ? m2(c) : '')
+            ));
+            dr += d; cr += c;
+        }
+        if (total <= 0) {
+            $b.append($('<tr>').append($('<td colspan="3">').text('Enter the items to see the entry.')));
+        } else if (paid < 0 || unpaid < 0) {
+            $b.append($('<tr>').append($('<td colspan="3" class="text-danger">').text('Received Amount cannot be below 0 or above the Total Amount.')));
+        } else {
+            if (paid > 0)   { row(nm($('#fgs-receivedin')[0]), paid, 0); }
+            if (unpaid > 0) { row(nm($('#fgs-receivable')[0]), unpaid, 0); }
+            row(nm($('#fgs-revenue')[0]), 0, total);
+        }
+        $('#fgs-dr-total').text(m2(dr));
+        $('#fgs-cr-total').text(m2(cr));
+    }
+
+    function recalc() {
+        var total = 0;
+        $('#fgsLines .fgs-line').each(function () {
+            var q = parseFloat($(this).find('.fgs-qty').val()) || 0, p = parseFloat($(this).find('.fgs-price').val()) || 0;
+            var t = Math.round((q * p + 1e-9) * 100) / 100;
+            $(this).find('.fgs-linetotal').val(t.toFixed(2));
+            total += t;
+        });
+        total = Math.round(total * 100) / 100;
+        var paid = parseFloat($('#fgs-received').val()) || 0;
+        $('#fgs-total').val(total.toFixed(2));
+        $('#fgs-balance').val((Math.round((total - paid) * 100) / 100).toFixed(2));
+        render();
+    }
+
+    function resetForm() {
+        $('#form-fgs')[0].reset();
+        $('#form-fgs .is-invalid').removeClass('is-invalid');
+        $('#fgsLines').empty();
+        addLine();
+        $('#fgs-date').val(rmpToday());
+        onlyOption($('#fgs-receivable')); onlyOption($('#fgs-revenue')); onlyOption($('#fgs-cogs'));
+        recalc();
+    }
+
+    $('#fgSale').on('click', function () {
+        editId = 0; back = '';
+        $('#modalTitle-fgs').text('Add New Sale');
+        resetForm();
+        $('#modal-fgs').modal('show');
+    });
+
+    $('#fgsAddLine').on('click', function () { addLine().find('.fgs-good').trigger('focus'); });
+    $('#fgsLines').on('input change', '.fgs-qty, .fgs-price', recalc);
+    $('#fgsLines').on('change', '.fgs-good', function () {
+        $(this).closest('tr').find('.rmp-unit').text($(this).find('option:selected').attr('data-unit') || 'unit');
+    });
+    $('#fgsLines').on('click', '.fgs-del', function () {
+        if ($('#fgsLines .fgs-line').length === 1) { toastr.warning('A sale needs at least one item.'); return; }
+        $(this).closest('tr').remove();
+        recalc();
+    });
+    $('#fgs-received').on('input change', recalc);
+    $('#fgs-receivedin, #fgs-receivable, #fgs-revenue, #fgs-cogs').on('change', render);
+    $('#form-fgs').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+
+    /* ---------- Save ---------- */
+    $('#form-fgs').on('submit', function (e) {
+        e.preventDefault();
+        var ok = true, first = null;
+        function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+        $(this).find('.is-invalid').removeClass('is-invalid');
+
+        if ($('#fgs-customer').val() === '') { bad($('#fgs-customer')); }
+        if ($('#fgs-date').val() === '')     { bad($('#fgs-date')); }
+
+        var items = [];
+        $('#fgsLines .fgs-line').each(function () {
+            var r = $(this), q = parseFloat(r.find('.fgs-qty').val()), p = parseFloat(r.find('.fgs-price').val());
+            if (r.find('.fgs-good').val() === '') { bad(r.find('.fgs-good')); }
+            if (!(q > 0))                         { bad(r.find('.fgs-qty')); }
+            if (isNaN(p) || p < 0)                { bad(r.find('.fgs-price')); }
+            items.push({ finishedgoodid: r.find('.fgs-good').val(), quantity: r.find('.fgs-qty').val(), priceeach: r.find('.fgs-price').val() });
+        });
+
+        var total = parseFloat($('#fgs-total').val()) || 0, paid = parseFloat($('#fgs-received').val());
+        if (isNaN(paid) || paid < 0 || paid > total) { bad($('#fgs-received')); }
+        else {
+            if (paid > 0 && $('#fgs-receivedin').val() === '')        { bad($('#fgs-receivedin')); }
+            if (total - paid > 0 && $('#fgs-receivable').val() === '') { bad($('#fgs-receivable')); }
+        }
+        if ($('#fgs-revenue').val() === '') { bad($('#fgs-revenue')); }
+        if ($('#fgs-cogs').val() === '')    { bad($('#fgs-cogs')); }
+        if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+
+        var editing = editId > 0, data = {
+            action: editing ? 'fgsaleupdate' : 'fgsalesave',
+            customerid: $('#fgs-customer').val(), saledate: $('#fgs-date').val(),
+            reference: $.trim($('#fgs-reference').val()), note: $.trim($('#fgs-note').val()),
+            receivedamount: $('#fgs-received').val(), receivedaccountid: $('#fgs-receivedin').val(), receivableaccountid: $('#fgs-receivable').val(),
+            revenueaccountid: $('#fgs-revenue').val(), cogsaccountid: $('#fgs-cogs').val(),
+            items: JSON.stringify(items)
+        };
+        if (editing) { data.id = editId; }
+
+        var $btn = $('#fgsSubmit').prop('disabled', true);
+        farmPost(data).done(function (res) {
+            if (!res.success) {
+                if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            back = '';
+            $('#modal-fgs').modal('hide');
+            farmReload();
+        }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    $('#modal-fgs').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var b = back;
+        back = '';
+        if (b) { $(b).modal('show'); }
+    });
+
+    /* ---------- Edit ---------- */
+    function openEdit(id) {
+        if (opening) { return; }
+        opening = true;
+        farmPost({ action: 'fgsaleedit', id: id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            var p = res.data.sale;
+            editId = id; back = '#fgsListModal';
+            $('#modalTitle-fgs').text('Edit Finished Goods Sale #' + id);
+            $('#form-fgs')[0].reset();
+            $('#form-fgs .is-invalid').removeClass('is-invalid');
+            $('#fgsLines').empty();
+            rmpSet($('#fgs-customer'), p.customerid);
+            $('#fgs-date').val(p.saledate);
+            $('#fgs-reference').val(p.reference);
+            $('#fgs-note').val(p.note);
+            $.each(res.data.items, function (i, it) {
+                var r = addLine();
+                rmpSet(r.find('.fgs-good'), it.finishedgoodid);
+                r.find('.fgs-good').trigger('change');
+                r.find('.fgs-qty').val(it.quantity);
+                r.find('.fgs-price').val(it.priceeach);
+            });
+            $('#fgs-received').val(p.receivedamount);
+            rmpSet($('#fgs-receivedin'), p.receivedaccountid);
+            rmpSet($('#fgs-receivable'), p.receivableaccountid);
+            rmpSet($('#fgs-revenue'), p.revenueaccountid);
+            rmpSet($('#fgs-cogs'), p.cogsaccountid);
+            recalc();
+            gotoModal('#modal-fgs');
+        }).always(function () { opening = false; });
+    }
+
+    /* ---------- List ---------- */
+    function actions(row) {
+        var n = Number(row.id);
+        return '<button type="button" class="btn btn-info act-btn btn-fgs-view" data-id="' + n + '" title="View / Print invoice" aria-label="View invoice #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-secondary act-btn btn-fgs-edit" data-id="' + n + '" title="Edit sale" aria-label="Edit sale #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-danger act-btn btn-fgs-del" data-id="' + n + '" title="Delete sale" aria-label="Delete sale #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+
+    function initList() {
+        var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7], orthogonal: 'export' };
+        listDT = $('#fgsTable').DataTable({
+            ajax: {
+                url: 'farms.php', type: 'POST',
+                data: function (d) { d.action = 'fgsaleslist'; d.csrf_token = CSRF; },
+                cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The sales list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+            },
+            columns: [
+                { data: 'id' },
+                { data: 'saledate', className: 'text-nowrap' },
+                { data: 'customername', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: 'reference', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                moneyCol('total'), moneyCol('paid'), moneyCol('balance'),
+                { data: 'status', render: function (d, type) { return type === 'display' ? '<span class="badge ' + statusCls(d) + '">' + esc(d) + '</span>' : d; } },
+                { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return actions(row); } }
+            ],
+            order: [[0, 'desc']],
+            pageLength: 10,
+            lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+            dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" + "<'table-scroll'tr>" + "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+            buttons: [
+                { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Finished Goods Sales', exportOptions: exp },
+                { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Finished-Goods-Sales', exportOptions: exp },
+                { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Finished Goods Sales', filename: 'Finished-Goods-Sales', exportOptions: exp },
+                { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Finished Goods Sales', filename: 'Finished-Goods-Sales', orientation: 'landscape', exportOptions: exp },
+                { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Finished Goods Sales', exportOptions: exp }
+            ],
+            language: { search: 'Search:', searchPlaceholder: 'Search sales...', emptyTable: 'No sales found' }
+        });
+    }
+
+    $('#fgSales').on('click', function () { $('#fgsListModal').modal('show'); });
+    $('#fgsListModal').on('shown.bs.modal', function () {
+        if (!listDT) { initList(); return; }
+        listDT.ajax.reload(null, false);
+        listDT.columns.adjust();
+    });
+    $('#fgsTable tbody').on('click', '.btn-fgs-edit', function () { openEdit(Number($(this).attr('data-id'))); });
+    $('#fgsTable tbody').on('click', '.btn-fgs-view', function () {
+        if (pvLoading) { return; }
+        pvLoading = true;
+        farmPost({ action: 'fgsaleget', id: Number($(this).attr('data-id')) }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            PVBACK = '#fgsListModal';
+            renderPurchaseView(res.data);
+            gotoModal('#purchaseViewModal');
+        }).always(function () { pvLoading = false; });
+    });
+    window.fgsView = {
+        edit: openEdit,
+        del: function (id, customer) {
+            del = { id: id, back: '#fgsListModal', busy: false };
+            $('#fsNo').text('#' + id);
+            $('#fsCustomer').text(customer || '');
+            gotoModal('#fgsDeleteModal');
+        }
+    };
+    $('#fgsTable tbody').on('click', '.btn-fgs-del', function () {
+        var d = listDT.row($(this).closest('tr')).data();
+        del = { id: Number(d.id), back: '#fgsListModal', busy: false };
+        $('#fsNo').text('#' + d.id);
+        $('#fsCustomer').text(d.customername || '');
+        gotoModal('#fgsDeleteModal');
+    });
+
+    /* ---------- Delete ---------- */
+    $('#fgsDeleteModal').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var t = del.back;
+        del.id = 0;
+        if (t) { $(t).modal('show'); }
+    });
+    $('#btnConfirmFgsDelete').on('click', function () {
+        if (del.busy || !del.id) { return; }
+        del.busy = true;
+        var $btn = $(this).prop('disabled', true), ok = false;
+        farmPost({ action: 'fgsaledelete', id: del.id }).done(function (res) {
+            if (res.success) { ok = true; toastr.success(res.message); } else { toastr.error(res.message); }
+            $('#fgsDeleteModal').modal('hide');
+            if (ok) { farmReload(); }
+        }).fail(function () {
+            $('#fgsDeleteModal').modal('hide');
+        }).always(function () { del.busy = false; $btn.prop('disabled', false); });
+    });
+
+    render();
+})();
+</script>
+<script nonce="<?= $n ?>">
+/* ===================== Finished Goods: quotations (new, list, edit, delete) ===================== */
+(function () {
+    'use strict';
+    var editId = 0, back = '', opening = false, listDT = null, del = { id: 0, back: '', busy: false };
+    var tpl = document.getElementById('fgqLineTpl');
+
+    function addLine() {
+        var r = $(tpl.content.firstElementChild.cloneNode(true));
+        $('#fgqLines').append(r);
+        return r;
+    }
+    function recalc() {
+        var total = 0;
+        $('#fgqLines .fgq-line').each(function () {
+            var q = parseFloat($(this).find('.fgq-qty').val()) || 0, p = parseFloat($(this).find('.fgq-price').val()) || 0;
+            var t = Math.round((q * p + 1e-9) * 100) / 100;
+            $(this).find('.fgq-linetotal').val(t.toFixed(2));
+            total += t;
+        });
+        $('#fgq-total').val((Math.round(total * 100) / 100).toFixed(2));
+    }
+    function resetForm() {
+        $('#form-fgq')[0].reset();
+        $('#form-fgq .is-invalid').removeClass('is-invalid');
+        $('#fgqLines').empty();
+        addLine();
+        $('#fgq-date').val(rmpToday());
+        recalc();
+    }
+
+    $('#fgQuotation').on('click', function () {
+        editId = 0; back = '';
+        $('#modalTitle-fgq').text('Make Quotation');
+        resetForm();
+        $('#modal-fgq').modal('show');
+    });
+    $('#fgqAddLine').on('click', function () { addLine().find('.fgq-good').trigger('focus'); });
+    $('#fgqLines').on('input change', '.fgq-qty, .fgq-price', recalc);
+    $('#fgqLines').on('change', '.fgq-good', function () {
+        $(this).closest('tr').find('.rmp-unit').text($(this).find('option:selected').attr('data-unit') || 'unit');
+    });
+    $('#fgqLines').on('click', '.fgq-del', function () {
+        if ($('#fgqLines .fgq-line').length === 1) { toastr.warning('A quotation needs at least one item.'); return; }
+        $(this).closest('tr').remove();
+        recalc();
+    });
+    $('#form-fgq').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+
+    $('#form-fgq').on('submit', function (e) {
+        e.preventDefault();
+        var ok = true, first = null;
+        function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+        $(this).find('.is-invalid').removeClass('is-invalid');
+
+        if ($('#fgq-customer').val() === '') { bad($('#fgq-customer')); }
+        if ($('#fgq-date').val() === '')     { bad($('#fgq-date')); }
+        if ($('#fgq-valid').val() !== '' && $('#fgq-valid').val() < $('#fgq-date').val()) { bad($('#fgq-valid')); }
+
+        var items = [];
+        $('#fgqLines .fgq-line').each(function () {
+            var r = $(this), q = parseFloat(r.find('.fgq-qty').val()), p = parseFloat(r.find('.fgq-price').val());
+            if (r.find('.fgq-good').val() === '') { bad(r.find('.fgq-good')); }
+            if (!(q > 0))                         { bad(r.find('.fgq-qty')); }
+            if (isNaN(p) || p < 0)                { bad(r.find('.fgq-price')); }
+            items.push({ finishedgoodid: r.find('.fgq-good').val(), quantity: r.find('.fgq-qty').val(), priceeach: r.find('.fgq-price').val() });
+        });
+        if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+
+        var editing = editId > 0, data = {
+            action: editing ? 'fgquoteupdate' : 'fgquotesave',
+            customerid: $('#fgq-customer').val(), quotationdate: $('#fgq-date').val(), validuntil: $('#fgq-valid').val(),
+            reference: $.trim($('#fgq-reference').val()), note: $.trim($('#fgq-note').val()), items: JSON.stringify(items)
+        };
+        if (editing) { data.id = editId; }
+
+        var $btn = $('#fgqSubmit').prop('disabled', true);
+        farmPost(data).done(function (res) {
+            if (!res.success) {
+                if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            if (editing) {
+                $('#modal-fgq').modal('hide');            // the hidden handler returns to the list
+                if (listDT) { listDT.ajax.reload(null, false); }
+            } else {
+                back = '';
+                $('#modal-fgq').modal('hide');
+            }
+        }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    $('#modal-fgq').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var b = back;
+        back = '';
+        if (b) { $(b).modal('show'); }
+    });
+
+    function openEdit(id) {
+        if (opening) { return; }
+        opening = true;
+        farmPost({ action: 'fgquoteedit', id: id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            var q = res.data.quotation;
+            editId = id; back = '#fgqListModal';
+            $('#modalTitle-fgq').text('Edit Quotation #' + id);
+            $('#form-fgq')[0].reset();
+            $('#form-fgq .is-invalid').removeClass('is-invalid');
+            $('#fgqLines').empty();
+            rmpSet($('#fgq-customer'), q.customerid);
+            $('#fgq-date').val(q.quotationdate);
+            $('#fgq-valid').val(q.validuntil);
+            $('#fgq-reference').val(q.reference);
+            $('#fgq-note').val(q.note);
+            $.each(res.data.items, function (i, it) {
+                var r = addLine();
+                rmpSet(r.find('.fgq-good'), it.finishedgoodid);
+                r.find('.fgq-good').trigger('change');
+                r.find('.fgq-qty').val(it.quantity);
+                r.find('.fgq-price').val(it.priceeach);
+            });
+            recalc();
+            gotoModal('#modal-fgq');
+        }).always(function () { opening = false; });
+    }
+
+    function actions(row) {
+        var n = Number(row.id);
+        return '<button type="button" class="btn btn-info act-btn btn-fgq-view" data-id="' + n + '" title="View / Print quotation" aria-label="View quotation #' + n + '"><i class="fas fa-file-invoice" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-secondary act-btn btn-fgq-edit" data-id="' + n + '" title="Edit quotation" aria-label="Edit quotation #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-danger act-btn btn-fgq-del" data-id="' + n + '" title="Delete quotation" aria-label="Delete quotation #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initList() {
+        var exp = { columns: [0, 1, 2, 3, 4, 5], orthogonal: 'export' };
+        listDT = $('#fgqTable').DataTable({
+            ajax: {
+                url: 'farms.php', type: 'POST',
+                data: function (d) { d.action = 'fgquoteslist'; d.csrf_token = CSRF; },
+                cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The quotations list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+            },
+            columns: [
+                { data: 'id' },
+                { data: 'quotationdate', className: 'text-nowrap' },
+                { data: 'customername', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: 'reference', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: 'validuntil', className: 'text-nowrap', render: function (d, type) { return d ? d : (type === 'display' ? '-' : ''); } },
+                moneyCol('total'),
+                { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return actions(row); } }
+            ],
+            order: [[0, 'desc']],
+            pageLength: 10,
+            lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+            dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" + "<'table-scroll'tr>" + "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+            buttons: [
+                { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Finished Goods Quotations', exportOptions: exp },
+                { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Finished-Goods-Quotations', exportOptions: exp },
+                { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Finished Goods Quotations', filename: 'Finished-Goods-Quotations', exportOptions: exp },
+                { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Finished Goods Quotations', filename: 'Finished-Goods-Quotations', orientation: 'landscape', exportOptions: exp },
+                { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Finished Goods Quotations', exportOptions: exp }
+            ],
+            language: { search: 'Search:', searchPlaceholder: 'Search quotations...', emptyTable: 'No quotations found' }
+        });
+    }
+
+    $('#fgQuotations').on('click', function () { $('#fgqListModal').modal('show'); });
+    $('#fgqListModal').on('shown.bs.modal', function () {
+        if (!listDT) { initList(); return; }
+        listDT.ajax.reload(null, false);
+        listDT.columns.adjust();
+    });
+    $('#fgqTable tbody').on('click', '.btn-fgq-edit', function () { openEdit(Number($(this).attr('data-id'))); });
+    $('#fgqTable tbody').on('click', '.btn-fgq-view', function () {
+        if (pvLoading) { return; }
+        pvLoading = true;
+        farmPost({ action: 'fgquoteget', id: Number($(this).attr('data-id')) }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            PVBACK = '#fgqListModal';
+            renderPurchaseView(res.data);
+            gotoModal('#purchaseViewModal');
+        }).always(function () { pvLoading = false; });
+    });
+    window.fgqView = {
+        edit: openEdit,
+        del: function (id, customer) {
+            del = { id: id, back: '#fgqListModal', busy: false };
+            $('#fqNo').text('#' + id);
+            $('#fqCustomer').text(customer || '');
+            gotoModal('#fgqDeleteModal');
+        }
+    };
+    $('#fgqTable tbody').on('click', '.btn-fgq-del', function () {
+        var d = listDT.row($(this).closest('tr')).data();
+        del = { id: Number(d.id), back: '#fgqListModal', busy: false };
+        $('#fqNo').text('#' + d.id);
+        $('#fqCustomer').text(d.customername || '');
+        gotoModal('#fgqDeleteModal');
+    });
+    $('#fgqDeleteModal').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var t = del.back;
+        del.id = 0;
+        if (t) { $(t).modal('show'); }
+    });
+    $('#btnConfirmFgqDelete').on('click', function () {
+        if (del.busy || !del.id) { return; }
+        del.busy = true;
+        var $btn = $(this).prop('disabled', true);
+        farmPost({ action: 'fgquotedelete', id: del.id }).done(function (res) {
+            if (res.success) { toastr.success(res.message); if (listDT) { listDT.ajax.reload(null, false); } } else { toastr.error(res.message); }
+            $('#fgqDeleteModal').modal('hide');
+        }).fail(function () {
+            $('#fgqDeleteModal').modal('hide');
+        }).always(function () { del.busy = false; $btn.prop('disabled', false); });
+    });
+})();
+
+/* ===================== Finished Goods: adjustments (list, new, edit, delete) ===================== */
+(function () {
+    'use strict';
+    var editId = 0, back = '', opening = false, seq = 0, info = null, listDT = null, del = { id: 0, back: '', busy: false };
+
+    function typeCls(t) { return t === 'Increase' ? 'adj-inc' : 'adj-dec'; }
+    function r2(v) { return Math.round((v + 1e-9) * 100) / 100; }
+
+    function actions(row) {
+        var n = Number(row.id);
+        return '<button type="button" class="btn btn-secondary act-btn btn-fga-edit" data-id="' + n + '" title="Edit adjustment" aria-label="Edit adjustment #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-danger act-btn btn-fga-del" data-id="' + n + '" title="Delete adjustment" aria-label="Delete adjustment #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initList() {
+        var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7], orthogonal: 'export' };
+        listDT = $('#fgaTable').DataTable({
+            ajax: {
+                url: 'farms.php', type: 'POST',
+                data: function (d) { d.action = 'fgadjslist'; d.csrf_token = CSRF; },
+                cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The adjustments list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+            },
+            columns: [
+                { data: 'id' },
+                { data: 'adjustmentdate', className: 'text-nowrap' },
+                { data: 'name', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: 'adjustmenttype', render: function (d, type) { return type === 'display' ? '<span class="badge ' + typeCls(d) + '">' + esc(d) + '</span>' : d; } },
+                { data: 'quantity', className: 'text-right text-nowrap', render: function (d, type, row) { return type === 'display' ? esc(d + ' ' + row.unit) : d + ' ' + row.unit; } },
+                moneyCol('costeach'), moneyCol('totalcost'),
+                { data: 'reason', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return actions(row); } }
+            ],
+            order: [[0, 'desc']],
+            pageLength: 10,
+            lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+            dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" + "<'table-scroll'tr>" + "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+            buttons: [
+                { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Finished Goods Adjustments', exportOptions: exp },
+                { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Finished-Goods-Adjustments', exportOptions: exp },
+                { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Finished Goods Adjustments', filename: 'Finished-Goods-Adjustments', exportOptions: exp },
+                { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Finished Goods Adjustments', filename: 'Finished-Goods-Adjustments', orientation: 'landscape', exportOptions: exp },
+                { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Finished Goods Adjustments', exportOptions: exp }
+            ],
+            language: { search: 'Search:', searchPlaceholder: 'Search adjustments...', emptyTable: 'No adjustments found' }
+        });
+    }
+
+    $('#fgAdjustments').on('click', function () { $('#fgaListModal').modal('show'); });
+    $('#fgaListModal').on('shown.bs.modal', function () {
+        if (!listDT) { initList(); return; }
+        listDT.ajax.reload(null, false);
+        listDT.columns.adjust();
+    });
+    $('#fgaNew').on('click', function () { openNew('#fgaListModal'); });
+    $('#fgaTable tbody').on('click', '.btn-fga-edit', function () { openEdit(Number($(this).attr('data-id')), '#fgaListModal'); });
+    $('#fgaTable tbody').on('click', '.btn-fga-del', function () {
+        var d = listDT.row($(this).closest('tr')).data();
+        del = { id: Number(d.id), back: '#fgaListModal', busy: false };
+        $('#faNo').text('#' + d.id);
+        $('#faName').text(d.name + ' ' + d.adjustmenttype + ' ' + d.quantity + ' ' + d.unit);
+        gotoModal('#fgaDeleteModal');
+    });
+
+    /* ---------- Form ---------- */
+    function setCounter(keep) {
+        var t = $('#fga-type').val(), $s = $('#fga-counter'), cur = keep == null ? $s.val() : keep;
+        $s.empty().append(new Option(t === 'Decrease' ? 'Select loss account' : (t === 'Increase' ? 'Select gain account' : 'Select type first'), ''));
+        $.each(ADJ.accounts[t] || [], function (i, a) { $s.append(new Option(a.name, a.id)); });
+        $s.val(cur == null || cur === 0 || cur === '0' ? '' : String(cur));
+        if ($s.val() === null) { $s.val(''); }
+        $('#fga-counter-label').text(t === 'Decrease' ? 'Loss Account (Expense)' : (t === 'Increase' ? 'Gain Account (Revenue)' : 'Gain / Loss Account'));
+        $('#fga-inv-badge').prop('hidden', !t).text(t === 'Increase' ? 'Debit' : 'Credit').toggleClass('rmp-dr', t === 'Increase').toggleClass('rmp-cr', t === 'Decrease');
+        $('#fga-counter-badge').prop('hidden', !t).text(t === 'Increase' ? 'Credit' : 'Debit').toggleClass('rmp-cr', t === 'Increase').toggleClass('rmp-dr', t === 'Decrease');
+    }
+
+    function recalc() {
+        var t = $('#fga-type').val(), q = parseFloat($('#fga-quantity').val()) || 0, total = 0;
+        if (t === 'Decrease') {
+            if (info && info.qty > 0 && q > 0) {
+                total = Math.abs(q - info.qty) < 0.00005 ? info.cost : q * info.cost / info.qty;
+                total = r2(Math.max(0, total));
+                $('#fga-cost').val(r2(total / q).toFixed(2));
+            } else {
+                $('#fga-cost').val(info ? info.avg.toFixed(2) : '0.00');
+            }
+        } else {
+            total = r2(q * (parseFloat($('#fga-cost').val()) || 0));
+        }
+        $('#fga-total').val(total.toFixed(2));
+        render();
+    }
+
+    function render() {
+        var t = $('#fga-type').val(), total = Math.round((parseFloat($('#fga-total').val()) || 0) * 100);
+        var inv = $('#fga-inventory')[0], ctr = $('#fga-counter')[0], $b = $('#fgaJournal').empty(), dr = 0, cr = 0;
+        function nm(sel, ph) { return sel.value ? sel.options[sel.selectedIndex].text : ph; }
+        function row(name, d, c) {
+            $b.append($('<tr>').append(
+                $('<td>').toggleClass('rmp-credit-name', c > 0).text(name),
+                $('<td class="text-right">').text(d > 0 ? (d / 100).toFixed(2) : ''),
+                $('<td class="text-right">').text(c > 0 ? (c / 100).toFixed(2) : '')
+            ));
+            dr += d; cr += c;
+        }
+        if (!t || total <= 0) {
+            $b.append($('<tr>').append($('<td colspan="3">').text(!t ? 'Choose the type and enter the quantity to see the entry.' : 'No journal entry is written when the total cost is 0.')));
+        } else if (t === 'Increase') {
+            row(nm(inv, 'Inventory account not selected'), total, 0);
+            row(nm(ctr, 'Gain account not selected'), 0, total);
+        } else {
+            row(nm(ctr, 'Loss account not selected'), total, 0);
+            row(nm(inv, 'Inventory account not selected'), 0, total);
+        }
+        $('#fga-dr-total').text((dr / 100).toFixed(2));
+        $('#fga-cr-total').text((cr / 100).toFixed(2));
+    }
+
+    function loadInfo() {
+        var g = $('#fga-good').val(), my = ++seq, $box = $('#fgaInfo');
+        info = null;
+        if (!g) {
+            $box.prop('hidden', true).empty();
+            $('#fga-unit').text('unit');
+            recalc();
+            return $.Deferred().resolve().promise();
+        }
+        return farmPost({ action: 'fgadjinfo', finishedgoodid: g, id: editId }).done(function (res) {
+            if (my !== seq) { return; }
+            if (!res.success) { $box.prop('hidden', false).text(res.message); return; }
+            var d = res.data;
+            info = { qty: parseFloat(d.qty) || 0, cost: parseFloat(d.cost) || 0, avg: parseFloat(d.avg) || 0, unit: d.unit };
+            $('#fga-unit').text(d.unit || 'unit');
+            $box.prop('hidden', false).empty();
+            $.each([['Available quantity', d.qtytext + ' ' + d.unit], ['Average cost', fmMoney(d.avg) + ' per ' + d.unit], ['Stock value', fmMoney(d.cost)]], function (i, r) {
+                $box.append($('<span class="rmp-balline">').text(r[0] + ': ').append($('<strong>').text(r[1])));
+            });
+            recalc();
+        });
+    }
+
+    function syncCost() { $('#fga-cost').prop('readonly', $('#fga-type').val() === 'Decrease'); }
+
+    $('#fga-good').on('change', loadInfo);
+    $('#fga-type').on('change', function () {
+        if ($(this).val() === 'Increase' && $('#fga-cost').prop('readonly')) { $('#fga-cost').val('0.00'); }
+        syncCost();
+        setCounter('');
+        recalc();
+    });
+    $('#fga-quantity, #fga-cost').on('input change', recalc);
+    $('#fga-inventory, #fga-counter').on('change', render);
+    $('#form-fga').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+
+    function resetForm() {
+        seq++;
+        info = null;
+        $('#form-fga')[0].reset();
+        $('#form-fga .is-invalid').removeClass('is-invalid');
+        $('#fgaInfo').prop('hidden', true).empty();
+        $('#fga-unit').text('unit');
+        $('#fga-cost').prop('readonly', false).val('0.00');
+        setCounter('');
+    }
+
+    function openNew(b) {
+        editId = 0; back = b || '';
+        resetForm();
+        $('#modalTitle-fga').text('New Finished Goods Adjustment');
+        $('#fga-date').val(rmpToday());
+        var o = $('#fga-inventory option').filter(function () { return this.value; });
+        if (o.length === 1) { $('#fga-inventory').val(o.val()); }
+        recalc();
+        gotoModal('#modal-fga');
+    }
+
+    function openEdit(id, b) {
+        if (opening) { return; }
+        opening = true;
+        farmPost({ action: 'fgadjget', id: id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            var a = res.data;
+            editId = id; back = b || '';
+            resetForm();
+            $('#modalTitle-fga').text('Edit Finished Goods Adjustment #' + id);
+            rmpSet($('#fga-good'), a.finishedgoodid);
+            $('#fga-type').val(a.adjustmenttype);
+            syncCost();
+            setCounter(a.counteraccountid);
+            $('#fga-date').val(a.adjustmentdate);
+            $('#fga-quantity').val(a.quantity);
+            $('#fga-cost').val(a.costeach);
+            $('#fga-reason').val(a.reason);
+            $('#fga-note').val(a.note);
+            rmpSet($('#fga-inventory'), a.inventoryaccountid);
+            recalc();
+            loadInfo();
+            gotoModal('#modal-fga');
+        }).always(function () { opening = false; });
+    }
+
+    $('#modal-fga').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var b = back;
+        back = '';
+        if (b) { $(b).modal('show'); }
+    });
+
+    /* ---------- Save ---------- */
+    $('#form-fga').on('submit', function (e) {
+        e.preventDefault();
+        var ok = true, first = null, t = $('#fga-type').val();
+        function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+        $(this).find('.is-invalid').removeClass('is-invalid');
+
+        if ($('#fga-good').val() === '')  { bad($('#fga-good')); }
+        if (t === '')                     { bad($('#fga-type')); }
+        if ($('#fga-date').val() === '')  { bad($('#fga-date')); }
+        if (!(parseFloat($('#fga-quantity').val()) > 0)) { bad($('#fga-quantity')); }
+        if (t === 'Increase') {
+            var c = parseFloat($('#fga-cost').val());
+            if (isNaN(c) || c < 0) { bad($('#fga-cost')); }
+        }
+        if ($.trim($('#fga-reason').val()) === '') { bad($('#fga-reason')); }
+        if ($('#fga-inventory').val() === '')      { bad($('#fga-inventory')); }
+        if ($('#fga-counter').val() === '')        { bad($('#fga-counter')); }
+        if (t === 'Decrease' && info && (parseFloat($('#fga-quantity').val()) || 0) - info.qty > 0.00005) {
+            bad($('#fga-quantity'));
+            toastr.warning('Not enough stock: only ' + info.qty + ' ' + info.unit + ' available.');
+        }
+        if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+
+        var $btn = $('#fgaSubmit').prop('disabled', true);
+        farmPost({
+            action: 'fgadjsave', id: editId, finishedgoodid: $('#fga-good').val(), adjustmenttype: t,
+            quantity: $('#fga-quantity').val(), costeach: $('#fga-cost').val(), adjustmentdate: $('#fga-date').val(),
+            reason: $.trim($('#fga-reason').val()), note: $.trim($('#fga-note').val()),
+            inventoryaccountid: $('#fga-inventory').val(), counteraccountid: $('#fga-counter').val()
+        }).done(function (res) {
+            if (!res.success) {
+                if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            back = '';
+            $('#modal-fga').modal('hide');
+            farmReload();
+        }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ---------- Delete ---------- */
+    $('#fgaDeleteModal').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var t = del.back;
+        del.id = 0;
+        if (t) { $(t).modal('show'); }
+    });
+    $('#btnConfirmFgaDelete').on('click', function () {
+        if (del.busy || !del.id) { return; }
+        del.busy = true;
+        var $btn = $(this).prop('disabled', true), ok = false;
+        farmPost({ action: 'fgadjdelete', id: del.id }).done(function (res) {
+            if (res.success) { ok = true; toastr.success(res.message); } else { toastr.error(res.message); }
+            $('#fgaDeleteModal').modal('hide');
+            if (ok) { farmReload(); }
+        }).fail(function () {
+            $('#fgaDeleteModal').modal('hide');
+        }).always(function () { del.busy = false; $btn.prop('disabled', false); });
+    });
+
+    render();
 })();
 </script>
 </body>
