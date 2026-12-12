@@ -193,7 +193,7 @@ $farmTabs = [
         // and Status (badge) before Action. The note is only in the form.
         'hideCols'  => ['unit', 'note'],
         'prefixCol' => 'Batch No',
-        'extraCols' => ['Materials Cost', 'Other Costs', 'Total Cost', 'Status'],
+        'extraCols' => ['Materials Cost', 'Other Costs', 'Total Cost', 'Transferred', 'Cost Left', 'Quantity Left', 'Status'],
         'leftCols'  => ['Status'],
         'extras'    => [],
     ],
@@ -3746,9 +3746,11 @@ $farmTabs['rm']['extras'] = array_map(static fn (array $r): array => [
 // Work in Process table rows (one value per field, same order as the fields), the id of each row, the costs of each batch
 // (view workinprocesssummary: materials, other costs, total) and its Status badge
 $wipRows = $pdo->query('SELECT b.workinprocessbatchid, b.batchname, b.startdate, b.enddate, b.expectedoutput, b.unit, b.status, b.note,
-        COALESCE(s.materialscost, 0) AS materialscost, COALESCE(s.othercosts, 0) AS othercosts, COALESCE(s.totalcost, 0) AS totalcost
+        COALESCE(s.materialscost, 0) AS materialscost, COALESCE(s.othercosts, 0) AS othercosts, COALESCE(s.totalcost, 0) AS totalcost, COALESCE(w.tcost, 0) AS transferredcost, COALESCE(w.tqty, 0) AS transferredqty
     FROM workinprocessbatches b
     LEFT JOIN workinprocesssummary s ON s.workinprocessbatchid = b.workinprocessbatchid
+    LEFT JOIN (SELECT workinprocessbatchid, SUM(totalcost) AS tcost, SUM(quantity) AS tqty
+        FROM wiptransfers GROUP BY workinprocessbatchid) w ON w.workinprocessbatchid = b.workinprocessbatchid
     ORDER BY b.workinprocessbatchid DESC')->fetchAll(PDO::FETCH_ASSOC);
 $farmTabs['wp']['rows']   = array_map(static fn (array $r): array => [
     (string)$r['batchname'], (string)$r['startdate'], (string)($r['enddate'] ?? ''), $r['expectedoutput'] === null ? '' : farm_qty_plain($r['expectedoutput']), (string)($r['unit'] ?? ''), (string)($r['note'] ?? ''),
@@ -3758,6 +3760,13 @@ $farmTabs['wp']['extras'] = array_map(static fn (array $r): array => [
     [(float)$r['materialscost'], '$' . number_format((float)$r['materialscost'], 2)],
     [(float)$r['othercosts'],    '$' . number_format((float)$r['othercosts'], 2)],
     [(float)$r['totalcost'],     '$' . number_format((float)$r['totalcost'], 2)],
+    [(float)$r['transferredcost'], '$' . number_format((float)$r['transferredcost'], 2)],
+    [(farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, '$' . number_format((farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, 2)],
+    $r['status'] === 'Closed'
+        ? [0, trim('0 ' . $r['unit'])]
+        : ($r['expectedoutput'] === null
+            ? [-1, '-']
+            : [$left = max(0.0, round((float)$r['expectedoutput'] - (float)$r['transferredqty'], 4)), trim(dt_qty($left) . ' ' . $r['unit'])]),
     [(string)$r['status'], (string)$r['status'], dt_status_cls((string)$r['status'])],
 ], $wipRows);
 
@@ -4748,7 +4757,7 @@ foreach ($wbGoods as $g) {
             </div>
             <div class="table-scroll">
               <table class="table table-bordered table-sm wb-table">
-                <thead><tr><th>#</th><th>Date</th><th>Finished Good</th><th class="text-right">Quantity</th><th class="text-right">Cost Each</th><th class="text-right">Total Cost</th><th>Type</th><th class="text-center">Action</th></tr></thead>
+                <thead><tr><th>#</th><th>Date</th><th>Finished Good</th><th class="text-right">Quantity</th><th class="text-right">Unit Cost</th><th class="text-right">Total Cost</th><th>Type</th><th class="text-center">Action</th></tr></thead>
                 <tbody id="wbTrfBody"></tbody>
               </table>
             </div>
