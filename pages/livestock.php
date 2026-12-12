@@ -487,6 +487,8 @@ const DT_LIVESTOCK_REFS = [
     ['invoiceitems', 'livestockid', 'invoice line'],
     ['quotationitems', 'livestockid', 'quotation line'],
     ['salereturnitems', 'livestockid', 'sale return line'],
+    ['livestockadjustments', 'livestockid', 'stock adjustment'],
+    ['livestockexpenses', 'livestockid', 'livestock expense'],
 ];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
@@ -2016,6 +2018,38 @@ function dt_lock_accounts(PDO $pdo, array $ids): void
  * @throws PDOException On a database error other than a missing table or column.
  */
 function dt_account_balances(PDO $pdo, ?int $only = null): array
+{
+    /* Same sources as before, plus the PAID part of livestock expenses (column paidamount, not amount). */
+    $sources  = array_merge(array_unique(DT_BALANCE_SOURCES, SORT_REGULAR), [['livestockexpenses', 'paidfromaccountid', -1, 'paidamount']]);
+    $balances = [];
+    foreach ($sources as $src) {
+        $table  = $src[0];
+        $column = $src[1];
+        $sign   = $src[2];
+        $amt    = $src[3] ?? 'amount';
+        $sql    = "SELECT `{$column}` AS accountid, SUM(`{$amt}`) AS total FROM `{$table}` WHERE `{$column}` IS NOT NULL"
+            . ($only !== null ? " AND `{$column}` = :id" : '') . " GROUP BY `{$column}`";
+        $params = $only !== null ? ['id' => $only] : [];
+        try {
+            $rows = dt_q($pdo, $sql, $params)->fetchAll();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[livestock balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        foreach ($rows as $r) {
+            $id            = (int)$r['accountid'];
+            $balances[$id] = ($balances[$id] ?? 0) + $sign * dt_sum_to_minor((string)($r['total'] ?? '0'));
+        }
+    }
+
+    return $balances;
+}
+
+/** Old version (no livestock expenses), never called. */
+function dt_account_balances_old(PDO $pdo, ?int $only = null): array
 {
     $balances = [];
     foreach (array_unique(DT_BALANCE_SOURCES, SORT_REGULAR) as [$table, $column, $sign]) {
@@ -7904,6 +7938,907 @@ function dt_act_invoicedelete(PDO $pdo): array
 }
 
 /**
+ * Livestock adjustments: journal source type (journalentries.sourcetype, 15 characters).
+ */
+const DT_JOURNAL_LADJ = 'livestockadjust';
+
+/**
+ * Read and validate the posted livestock adjustment (money in minor units).
+ *
+ * @return array<string,mixed> Clean fields.
+ *
+ * @throws DtFail On invalid input.
+ */
+function dt_ladj_read(): array
+{
+    $id      = max(0, (int)($_POST['adjustmentid'] ?? 0));
+    $lid     = max(0, (int)($_POST['livestockid'] ?? 0));
+    $type    = trim((string)($_POST['adjustmenttype'] ?? ''));
+    $rawQty  = trim((string)($_POST['quantity'] ?? ''));
+    $rawDate = trim((string)($_POST['adjustmentdate'] ?? ''));
+    $rawCost = trim((string)($_POST['costeach'] ?? ''));
+    $reason  = trim((string)($_POST['reason'] ?? ''));
+    $note    = trim((string)($_POST['note'] ?? ''));
+    $inv     = max(0, (int)($_POST['inventoryaccountid'] ?? 0));
+    $ctr     = max(0, (int)($_POST['counteraccountid'] ?? 0));
+
+    if ($lid <= 0) {
+        throw new DtFail('Select a livestock item.', false, 'livestockid');
+    }
+    if (!in_array($type, ['Increase', 'Decrease'], true)) {
+        throw new DtFail('Select the adjustment type.', false, 'adjustmenttype');
+    }
+    $date = dt_parse_date($rawDate, 'Adjustment date must be a valid date.', 'adjustmentdate');
+    if (!preg_match('/^\d{1,' . DT_QTY_INT_DIGITS . '}$/D', $rawQty) || (int)$rawQty <= 0) {
+        throw new DtFail('Quantity must be a whole number greater than 0.', false, 'quantity');
+    }
+    $each = 0;
+    if ($type === 'Increase') {
+        $each = dt_parse_decimal($rawCost === '' ? '0' : $rawCost, DT_PRICE_INT_DIGITS, DT_PRICE_SCALE, false, 'Cost each must be 0 or more, with up to 2 decimals.', 'costeach');
+    }
+    if ($reason === '' || mb_strlen($reason) > 100) {
+        throw new DtFail('Reason is required (maximum 100 characters).', false, 'reason');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+
+    return [
+        'id' => $id, 'livestockid' => $lid, 'type' => $type, 'qty' => (int)$rawQty, 'each' => $each, 'date' => $date,
+        'reason' => $reason, 'note' => $note === '' ? null : $note, 'inv' => $inv, 'ctr' => $ctr,
+    ];
+}
+
+/** Adjustments list: newest first. */
+function dt_act_ladjlist(PDO $pdo): array
+{
+    $s   = BF_LIVESTOCK;
+    $out = [];
+    header('Cache-Control: no-store');
+    foreach (dt_q(
+        $pdo,
+        "SELECT a.livestockadjustmentid AS id, a.adjustmentdate, a.adjustmenttype, a.quantity, a.costeach, a.totalcost, a.reason,
+                COALESCE(l.`{$s['name']}`, '') AS name
+           FROM livestockadjustments a LEFT JOIN `{$s['table']}` l ON l.`{$s['id']}` = a.livestockid
+          ORDER BY a.adjustmentdate DESC, a.livestockadjustmentid DESC"
+    )->fetchAll() as $r) {
+        $out[] = [
+            'id'             => (int)$r['id'],
+            'adjustmentdate' => (string)$r['adjustmentdate'],
+            'name'           => (string)$r['name'],
+            'adjustmenttype' => (string)$r['adjustmenttype'],
+            'quantity'       => (int)$r['quantity'],
+            'costeach'       => dt_signed_decimal(dt_sum_to_minor((string)$r['costeach'])),
+            'totalcost'      => dt_signed_decimal(dt_sum_to_minor((string)$r['totalcost'])),
+            'reason'         => (string)$r['reason'],
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** One adjustment, to fill the form in edit mode. */
+function dt_act_ladjget(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['adjustmentid'] ?? 0));
+    $a  = dt_q($pdo, 'SELECT * FROM livestockadjustments WHERE livestockadjustmentid = :id', ['id' => $id])->fetch();
+    if (!is_array($a)) {
+        throw new DtFail('Adjustment not found.');
+    }
+
+    return ['success' => true, 'data' => [
+        'adjustmentid'       => (int)$a['livestockadjustmentid'],
+        'livestockid'        => (int)$a['livestockid'],
+        'adjustmenttype'     => (string)$a['adjustmenttype'],
+        'quantity'           => (int)$a['quantity'],
+        'costeach'           => dt_signed_decimal(dt_sum_to_minor((string)$a['costeach'])),
+        'adjustmentdate'     => (string)$a['adjustmentdate'],
+        'reason'             => (string)$a['reason'],
+        'note'               => (string)($a['note'] ?? ''),
+        'inventoryaccountid' => (int)$a['inventoryaccountid'],
+        'counteraccountid'   => (int)$a['counteraccountid'],
+    ]];
+}
+
+/**
+ * Save one adjustment (adjustmentid 0 = new, above 0 = edit): row, stock, cost each and journal entry in one transaction.
+ * Lock order: the adjustment, then the livestock rows (old and new, ascending id).
+ */
+function dt_act_ladjsave(PDO $pdo): array
+{
+    $d = dt_ladj_read();
+
+    return dt_transaction(static function (PDO $pdo) use ($d): array {
+        $s  = BF_LIVESTOCK;
+        $id = $d['id'];
+
+        $oldLid = 0;
+        $oldType = '';
+        $oldQty = 0;
+        if ($id > 0) {
+            $old = dt_q($pdo, 'SELECT livestockid, adjustmenttype, quantity FROM livestockadjustments WHERE livestockadjustmentid = :id FOR UPDATE', ['id' => $id])->fetch();
+            if (!is_array($old)) {
+                throw new DtFail('Adjustment not found.', false, 'adjustmentid');
+            }
+            $oldLid  = (int)$old['livestockid'];
+            $oldType = (string)$old['adjustmenttype'];
+            $oldQty  = (int)$old['quantity'];
+        }
+
+        $ids = [$d['livestockid']];
+        if ($oldLid > 0) {
+            $ids[] = $oldLid;
+        }
+        $animals = dt_lock_livestock_set($pdo, $ids);
+
+        $isInc = $d['type'] === 'Increase';
+        $inv   = dt_pick_account($pdo, $d['inv'], 'inventory', true, 'Inventory account', 'inventoryaccountid');
+        $ctr   = dt_pick_account($pdo, $d['ctr'], $isInc ? 'revenue' : 'cogs', true, $isInc ? 'Gain (Revenue) account' : 'Loss (Expense) account', 'counteraccountid');
+
+        /* Stock: the old effect comes out first, then the new one goes in. */
+        $stock = [];
+        foreach ($animals as $k => $a) {
+            $stock[$k] = (int)$a['stock'];
+        }
+        if ($oldLid > 0) {
+            $stock[$oldLid] += $oldType === 'Increase' ? -$oldQty : $oldQty;
+        }
+
+        $lid     = $d['livestockid'];
+        $name    = (string)$animals[$lid]['name'];
+        $before  = $stock[$lid];
+        $newCost = 0;
+        if ($isInc) {
+            $eachMinor    = $d['each'];
+            $stock[$lid] += $d['qty'];
+        } else {
+            if ($d['qty'] > $before) {
+                throw new DtFail('Not enough stock: only ' . number_format(max(0, $before)) . ' of ' . $name . ' available.', false, 'quantity');
+            }
+            $eachMinor    = dt_decimal_to_minor((string)$animals[$lid]['costeach'], 2);
+            $stock[$lid] -= $d['qty'];
+        }
+        $totalMinor = $d['qty'] * $eachMinor;
+        if ($totalMinor > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('The adjustment total is too large.', false, 'quantity');
+        }
+        if ($isInc) {
+            $newCost = dt_weighted_cost(max(0, $before), (string)$animals[$lid]['costeach'], $d['qty'], $totalMinor);
+        }
+        foreach ($stock as $k => $qty) {
+            if ($qty < 0) {
+                throw new DtFail('Cannot change: ' . number_format(-$qty) . ' animals of ' . $animals[$k]['name'] . ' were already sold or used.', false, 'quantity');
+            }
+            if ($qty > DT_MAX_STOCK) {
+                throw new DtFail('Cannot save: ' . $animals[$k]['name'] . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', false, 'quantity');
+            }
+        }
+
+        $row = [
+            'l' => $lid, 't' => $d['type'], 'q' => $d['qty'], 'c' => dt_minor_to_decimal($eachMinor, 2), 'tc' => dt_minor_to_decimal($totalMinor, 2),
+            'd' => $d['date'], 'r' => $d['reason'], 'i' => $inv, 'k' => $ctr, 'n' => $d['note'],
+        ];
+        if ($id > 0) {
+            dt_q(
+                $pdo,
+                'UPDATE livestockadjustments SET livestockid = :l, adjustmenttype = :t, quantity = :q, costeach = :c, totalcost = :tc, adjustmentdate = :d,
+                        reason = :r, inventoryaccountid = :i, counteraccountid = :k, note = :n WHERE livestockadjustmentid = :id',
+                $row + ['id' => $id]
+            );
+            dt_journal_delete($pdo, DT_JOURNAL_LADJ, $id);
+            $adjId = $id;
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO livestockadjustments (livestockid, adjustmenttype, quantity, costeach, totalcost, adjustmentdate, reason, inventoryaccountid, counteraccountid, note)
+                 VALUES (:l, :t, :q, :c, :tc, :d, :r, :i, :k, :n)',
+                $row
+            );
+            $adjId = (int)$pdo->lastInsertId();
+        }
+
+        /* Stock rows (ascending id order, same as the locks). An Increase also sets the weighted average cost each. */
+        ksort($stock);
+        foreach ($stock as $k => $qty) {
+            if ($isInc && $k === $lid) {
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q, `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['q' => $qty, 'c' => dt_minor_to_decimal($newCost, 2), 'id' => $k]);
+            } else {
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => $qty, 'id' => $k]);
+            }
+        }
+
+        /* Journal. Increase: Dr inventory, Cr gain. Decrease: Dr loss, Cr inventory. Nothing is posted when the total is 0. */
+        if ($totalMinor > 0) {
+            $lines = $isInc
+                ? [['account' => $inv, 'debit' => $totalMinor, 'credit' => 0, 'skip' => 0], ['account' => $ctr, 'debit' => 0, 'credit' => $totalMinor, 'skip' => 0]]
+                : [['account' => $ctr, 'debit' => $totalMinor, 'credit' => 0, 'skip' => 0], ['account' => $inv, 'debit' => 0, 'credit' => $totalMinor, 'skip' => 0]];
+            dt_journal_post($pdo, DT_JOURNAL_LADJ, $adjId, $d['date'], 'Livestock adjustment #' . $adjId . ' ' . $name . ' (' . $d['type'] . ')', $lines);
+        }
+
+        dt_log_livestock($pdo, $id > 0 ? 'Update' : 'Add', ($id > 0 ? 'Livestock adjustment updated' : 'Livestock adjustment added') . ': #' . $adjId . ' ' . $name . ' ' . $d['type'] . ' ' . $d['qty']);
+
+        return ['success' => true, 'message' => 'Adjustment #' . $adjId . ($id > 0 ? ' updated.' : ' saved.'), 'adjustmentid' => $adjId];
+    });
+}
+
+/** Delete one adjustment: its stock effect is reversed and its journal entry removed. Blocked when the stock would go below 0. */
+function dt_act_ladjdelete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['adjustmentid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $s = BF_LIVESTOCK;
+        $a = dt_q($pdo, 'SELECT livestockid, adjustmenttype, quantity FROM livestockadjustments WHERE livestockadjustmentid = :id FOR UPDATE', ['id' => $id])->fetch();
+        if (!is_array($a)) {
+            throw new DtFail('Adjustment not found.', false, 'adjustmentid');
+        }
+        $animal = dt_lock_livestock($pdo, (int)$a['livestockid']);
+        $qty    = (int)$a['quantity'];
+        $new    = (int)$animal['stock'] + ((string)$a['adjustmenttype'] === 'Increase' ? -$qty : $qty);
+        if ($new < 0) {
+            throw new DtFail('Cannot delete: ' . number_format(-$new) . ' animals of ' . $animal['name'] . ' were already sold or used.', true);
+        }
+        if ($new > DT_MAX_STOCK) {
+            throw new DtFail('Cannot delete: ' . $animal['name'] . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', true);
+        }
+        dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => $new, 'id' => (int)$a['livestockid']]);
+        dt_journal_delete($pdo, DT_JOURNAL_LADJ, $id);
+        dt_q($pdo, 'DELETE FROM livestockadjustments WHERE livestockadjustmentid = :id', ['id' => $id]);
+        dt_log_livestock($pdo, 'Delete', 'Livestock adjustment deleted: #' . $id . ' ' . $animal['name'] . ' ' . $a['adjustmenttype'] . ' ' . $qty);
+
+        return ['success' => true, 'message' => 'Adjustment #' . $id . ' deleted.'];
+    });
+}
+
+/**
+ * Livestock expenses: journal source type (journalentries.sourcetype is varchar(20)).
+ */
+const DT_JOURNAL_LEXP    = 'livestockexpense';
+const DT_LEXP_TYPES      = ['Medicine', 'Feed', 'Transport', 'Labour', 'Other'];
+const DT_LEXP_TREATMENTS = ['Capitalize', 'Expense'];
+const DT_MAX_PAYEE       = 100;  // fix here if livestockexpenses.payee is shorter
+const DT_MAX_LEXP_DESC   = 255;  // fix here if livestockexpenses.description is shorter
+
+/**
+ * Read and validate the posted livestock expense (money in minor units).
+ *
+ * @return array<string,mixed> Clean fields.
+ *
+ * @throws DtFail On invalid input.
+ */
+function dt_lexp_read(): array
+{
+    $id        = max(0, (int)($_POST['expenseid'] ?? 0));
+    $lid       = max(0, (int)($_POST['livestockid'] ?? 0));
+    $rawDate   = trim((string)($_POST['expensedate'] ?? ''));
+    $type      = trim((string)($_POST['expensetype'] ?? ''));
+    $treatment = trim((string)($_POST['treatment'] ?? ''));
+    $payee     = trim((string)($_POST['payee'] ?? ''));
+    $desc      = trim((string)($_POST['description'] ?? ''));
+    $rawAmount = trim((string)($_POST['amount'] ?? ''));
+    $rawPaid   = trim((string)($_POST['paidamount'] ?? ''));
+    $note      = trim((string)($_POST['note'] ?? ''));
+    $acc       = max(0, (int)($_POST['paidfromaccountid'] ?? 0));
+    $payable   = max(0, (int)($_POST['payableaccountid'] ?? 0));
+    $debit     = max(0, (int)($_POST['debitaccountid'] ?? 0));
+
+    if ($lid <= 0) {
+        throw new DtFail('Select a livestock item.', false, 'livestockid');
+    }
+    $date = dt_parse_date($rawDate, 'Expense date must be a valid date.', 'expensedate');
+    if (!in_array($type, DT_LEXP_TYPES, true)) {
+        throw new DtFail('Select the expense type.', false, 'expensetype');
+    }
+    if (!in_array($treatment, DT_LEXP_TREATMENTS, true)) {
+        throw new DtFail('Select the treatment (Capitalize or Expense).', false, 'treatment');
+    }
+    if (mb_strlen($payee) > DT_MAX_PAYEE) {
+        throw new DtFail('Payee is too long (maximum ' . DT_MAX_PAYEE . ' characters).', false, 'payee');
+    }
+    if (mb_strlen($desc) > DT_MAX_LEXP_DESC) {
+        throw new DtFail('Description is too long (maximum ' . DT_MAX_LEXP_DESC . ' characters).', false, 'description');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+    $amount = dt_parse_decimal($rawAmount, DT_TOTAL_INT_DIGITS, 2, true, 'Amount must be greater than 0, with up to 2 decimals.', 'amount');
+    $paid   = dt_parse_decimal($rawPaid === '' ? '0' : $rawPaid, DT_TOTAL_INT_DIGITS, 2, false, 'Paid amount must be 0 or more, with up to 2 decimals.', 'paidamount');
+    if ($paid > $amount) {
+        throw new DtFail('Paid amount cannot be more than the amount.', false, 'paidamount');
+    }
+    if ($paid > 0 && $acc <= 0) {
+        throw new DtFail('Select the account the payment came from.', false, 'paidfromaccountid');
+    }
+
+    return [
+        'id' => $id, 'livestockid' => $lid, 'date' => $date, 'expensetype' => $type, 'treatment' => $treatment,
+        'payee' => $payee, 'description' => $desc, 'note' => $note, 'amount' => $amount, 'paid' => $paid,
+        'accountid' => $paid > 0 ? $acc : 0, 'payable' => $payable, 'debit' => $debit,
+    ];
+}
+
+/**
+ * Take a capitalized amount out of a cost each (by value: stock x cost - amount, spread over the animals on hand, half up).
+ * Nothing changes when there is no stock left.
+ */
+function dt_lexp_uncapitalize(int $stock, int $costMinor, int $capMinor): int
+{
+    if ($stock <= 0 || $capMinor <= 0) {
+        return $costMinor;
+    }
+    $value = max(0, $stock * $costMinor - $capMinor);
+
+    return intdiv(2 * $value + $stock, 2 * $stock);
+}
+
+/** Expenses list: newest first. */
+function dt_act_lexplist(PDO $pdo): array
+{
+    $s   = BF_LIVESTOCK;
+    $out = [];
+    header('Cache-Control: no-store');
+    foreach (dt_q(
+        $pdo,
+        "SELECT e.livestockexpenseid AS id, e.expensedate, e.expensetype, e.treatment, e.payee, e.amount, e.paidamount,
+                COALESCE(l.`{$s['name']}`, '') AS name
+           FROM livestockexpenses e LEFT JOIN `{$s['table']}` l ON l.`{$s['id']}` = e.livestockid
+          ORDER BY e.expensedate DESC, e.livestockexpenseid DESC"
+    )->fetchAll() as $r) {
+        $amount = dt_sum_to_minor((string)$r['amount']);
+        $paid   = dt_sum_to_minor((string)$r['paidamount']);
+        $out[]  = [
+            'id'          => (int)$r['id'],
+            'expensedate' => (string)$r['expensedate'],
+            'name'        => (string)$r['name'],
+            'expensetype' => (string)$r['expensetype'],
+            'treatment'   => (string)$r['treatment'],
+            'payee'       => (string)($r['payee'] ?? ''),
+            'amount'      => dt_signed_decimal($amount),
+            'paid'        => dt_signed_decimal($paid),
+            'balance'     => dt_minor_to_decimal(max(0, $amount - $paid), 2),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/**
+ * One expense for the form (expenseid 0 = new, blank), with the paying accounts and the journal account lists.
+ * In edit mode the balance of the account used by this expense includes its own paid amount (it is given back on save).
+ */
+function dt_act_lexpget(PDO $pdo): array
+{
+    $id     = max(0, (int)($_POST['expenseid'] ?? 0));
+    $e      = null;
+    $payAcc = 0;
+    $payAmt = 0;
+    if ($id > 0) {
+        $a = dt_q($pdo, 'SELECT * FROM livestockexpenses WHERE livestockexpenseid = :id', ['id' => $id])->fetch();
+        if (!is_array($a)) {
+            throw new DtFail('Expense not found.');
+        }
+        $payAcc = (int)($a['paidfromaccountid'] ?? 0);
+        $payAmt = dt_sum_to_minor((string)$a['paidamount']);
+        $e      = [
+            'expenseid'         => (int)$a['livestockexpenseid'],
+            'livestockid'       => (int)$a['livestockid'],
+            'expensedate'       => (string)$a['expensedate'],
+            'expensetype'       => (string)$a['expensetype'],
+            'treatment'         => (string)$a['treatment'],
+            'payee'             => (string)($a['payee'] ?? ''),
+            'description'       => (string)($a['description'] ?? ''),
+            'amount'            => dt_signed_decimal(dt_sum_to_minor((string)$a['amount'])),
+            'paidamount'        => dt_signed_decimal($payAmt),
+            'paidfromaccountid' => $payAcc,
+            'payableaccountid'  => (int)($a['payableaccountid'] ?? 0),
+            'debitaccountid'    => (int)($a['debitaccountid'] ?? 0),
+            'note'              => (string)($a['note'] ?? ''),
+            'capitalizedamount' => dt_signed_decimal(dt_sum_to_minor((string)($a['capitalizedamount'] ?? '0'))),
+        ];
+    }
+
+    $rows = dt_q(
+        $pdo,
+        "SELECT accountid, code, accountname FROM accounts WHERE accounttype = 'Assets' AND status = 'ON' AND parentaccountid IS NOT NULL"
+    )->fetchAll();
+    usort($rows, static fn (array $x, array $y): int => strnatcmp((string)$x['code'], (string)$y['code']));
+    $balances = dt_account_balances($pdo);
+    $accounts = [];
+    foreach ($rows as $r) {
+        $aid        = (int)$r['accountid'];
+        $bal        = ($balances[$aid] ?? 0) + ($payAcc > 0 && $aid === $payAcc ? $payAmt : 0);
+        $accounts[] = ['accountid' => $aid, 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname'], 'balance' => dt_signed_decimal($bal)];
+    }
+
+    return ['success' => true, 'data' => ['expense' => $e, 'accounts' => $accounts, 'jaccounts' => dt_lookup_journal_accounts($pdo)]];
+}
+
+/**
+ * Save one expense (expenseid 0 = new, above 0 = edit): row, cost each (Capitalize), journal entry, one transaction.
+ * Lock order: the expense, the livestock rows (old and new, ascending id), the accounts (ascending id).
+ */
+function dt_act_lexpsave(PDO $pdo): array
+{
+    $d = dt_lexp_read();
+
+    return dt_transaction(static function (PDO $pdo) use ($d): array {
+        $s   = BF_LIVESTOCK;
+        $id  = $d['id'];
+        $cap = $d['treatment'] === 'Capitalize';
+
+        $oldLid = 0;
+        $oldCap = 0;
+        $oldPaid = 0;
+        $oldAcc = 0;
+        if ($id > 0) {
+            $old = dt_q(
+                $pdo,
+                'SELECT livestockid, capitalizedamount, paidamount, paidfromaccountid FROM livestockexpenses WHERE livestockexpenseid = :id FOR UPDATE',
+                ['id' => $id]
+            )->fetch();
+            if (!is_array($old)) {
+                throw new DtFail('Expense not found.', false, 'expenseid');
+            }
+            $oldLid  = (int)$old['livestockid'];
+            $oldCap  = dt_sum_to_minor((string)($old['capitalizedamount'] ?? '0'));
+            $oldPaid = dt_sum_to_minor((string)$old['paidamount']);
+            $oldAcc  = (int)($old['paidfromaccountid'] ?? 0);
+        }
+
+        $exists = (int)dt_q($pdo, "SELECT COUNT(*) FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $d['livestockid']])->fetchColumn();
+        if ($exists === 0) {
+            throw new DtFail('The selected livestock item does not exist.', false, 'livestockid');
+        }
+
+        /* Accounts (validated on the server). */
+        $due     = $d['amount'] - $d['paid'];
+        $debit   = dt_pick_account($pdo, $d['debit'], $cap ? 'inventory' : 'cogs', true, $cap ? 'Inventory (debit) account' : 'Expense (debit) account', 'debitaccountid');
+        $payable = dt_pick_account($pdo, $d['payable'], 'payable', $due > 0, 'Accounts Payable (credit) account', 'payableaccountid');
+        $accountLabel = '';
+        if ($d['paid'] > 0) {
+            $a = dt_q($pdo, 'SELECT accounttype, status, code, accountname FROM accounts WHERE accountid = :id', ['id' => $d['accountid']])->fetch();
+            if (!is_array($a)) {
+                throw new DtFail('The selected account does not exist.', false, 'paidfromaccountid');
+            }
+            if ((string)$a['accounttype'] !== 'Assets') {
+                throw new DtFail('The paying account must be an Assets account.', false, 'paidfromaccountid');
+            }
+            if (strtoupper((string)$a['status']) !== 'ON') {
+                throw new DtFail('The selected paying account is OFF in the Chart of Accounts.', false, 'paidfromaccountid');
+            }
+            $accountLabel = (string)$a['code'] . ' ' . (string)$a['accountname'];
+        }
+
+        /* Locks: livestock rows (old and new, ascending), then accounts (ascending). */
+        $ids = [$d['livestockid']];
+        if ($oldLid > 0) {
+            $ids[] = $oldLid;
+        }
+        $animals = dt_lock_livestock_set($pdo, $ids);
+        dt_lock_accounts($pdo, [$oldAcc, $d['accountid']]);
+
+        /* Cost each: the old capitalized amount comes out first, then the new one goes in (weighted average). */
+        $cost = [];
+        foreach ($animals as $k => $a) {
+            $cost[$k] = dt_decimal_to_minor((string)$a['costeach'], 2);
+        }
+        $before = $cost;
+        if ($oldCap > 0 && $oldLid > 0) {
+            $cost[$oldLid] = dt_lexp_uncapitalize((int)$animals[$oldLid]['stock'], $cost[$oldLid], $oldCap);
+        }
+        $lid    = $d['livestockid'];
+        $name   = (string)$animals[$lid]['name'];
+        $capNow = 0;
+        if ($cap) {
+            $stock = (int)$animals[$lid]['stock'];
+            if ($stock <= 0) {
+                throw new DtFail('Cannot capitalize: ' . $name . ' has no animals in stock. Choose Expense instead.', false, 'treatment');
+            }
+            $cost[$lid] = dt_weighted_cost($stock, dt_minor_to_decimal($cost[$lid], 2), 0, $d['amount']);
+            if ($cost[$lid] > DT_MAX_PRICE_MINOR) {
+                throw new DtFail('Cannot capitalize: cost each would exceed ' . DT_MAX_MONEY . '.', false, 'amount');
+            }
+            $capNow = $d['amount'];
+        }
+
+        /* Balance rule: the paid amount of this expense (if it used the same account) is given back before the check. */
+        if ($d['paid'] > 0) {
+            $available = (dt_account_balances($pdo, $d['accountid'])[$d['accountid']] ?? 0) + ($oldAcc === $d['accountid'] ? $oldPaid : 0);
+            if ($d['paid'] > $available) {
+                throw new DtFail(
+                    'Insufficient balance in ' . $accountLabel . ': available ' . dt_format_minor($available) . ', required ' . dt_format_minor($d['paid']) . '.',
+                    false,
+                    'paidamount'
+                );
+            }
+        }
+
+        /* Row. */
+        $row = [
+            'l' => $lid, 'd' => $d['date'], 't' => $d['expensetype'], 'tr' => $d['treatment'], 'p' => $d['payee'], 'ds' => $d['description'],
+            'a' => dt_minor_to_decimal($d['amount'], 2), 'pd' => dt_minor_to_decimal($d['paid'], 2),
+            'acc' => $d['paid'] > 0 ? $d['accountid'] : null, 'pay' => ($due > 0 && $payable > 0) ? $payable : null, 'deb' => $debit,
+            'n' => $d['note'], 'cp' => dt_minor_to_decimal($capNow, 2),
+        ];
+        if ($id > 0) {
+            dt_q(
+                $pdo,
+                'UPDATE livestockexpenses SET livestockid = :l, expensedate = :d, expensetype = :t, treatment = :tr, payee = :p, description = :ds,
+                        amount = :a, paidamount = :pd, paidfromaccountid = :acc, payableaccountid = :pay, debitaccountid = :deb, note = :n,
+                        capitalizedamount = :cp WHERE livestockexpenseid = :id',
+                $row + ['id' => $id]
+            );
+            dt_journal_delete($pdo, DT_JOURNAL_LEXP, $id);
+            $expId = $id;
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO livestockexpenses (livestockid, expensedate, expensetype, treatment, payee, description, amount, paidamount,
+                        paidfromaccountid, payableaccountid, debitaccountid, note, capitalizedamount)
+                 VALUES (:l, :d, :t, :tr, :p, :ds, :a, :pd, :acc, :pay, :deb, :n, :cp)',
+                $row
+            );
+            $expId = (int)$pdo->lastInsertId();
+        }
+
+        /* Cost each rows that changed (ascending id order, same as the locks). */
+        ksort($cost);
+        foreach ($cost as $k => $c) {
+            if ($c !== $before[$k]) {
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($c, 2), 'id' => $k]);
+            }
+        }
+
+        /* Journal: Dr debit account; Cr paid-from account (skip = 1, cash is counted by the balance formula); Cr payable (unpaid part). */
+        $lines = [['account' => $debit, 'debit' => $d['amount'], 'credit' => 0, 'skip' => 0]];
+        if ($d['paid'] > 0) {
+            $lines[] = ['account' => $d['accountid'], 'debit' => 0, 'credit' => $d['paid'], 'skip' => 1];
+        }
+        if ($due > 0) {
+            $lines[] = ['account' => $payable, 'debit' => 0, 'credit' => $due, 'skip' => 0];
+        }
+        dt_journal_post($pdo, DT_JOURNAL_LEXP, $expId, $d['date'], 'Livestock expense #' . $expId . ' ' . $name . ' (' . $d['expensetype'] . ')', $lines);
+
+        dt_log_livestock($pdo, $id > 0 ? 'Update' : 'Add', ($id > 0 ? 'Livestock expense updated' : 'Livestock expense added') . ': #' . $expId . ' ' . $name . ' ' . $d['expensetype'] . ' ' . dt_format_minor($d['amount']));
+
+        return ['success' => true, 'message' => 'Expense #' . $expId . ($id > 0 ? ' updated.' : ' saved.'), 'expenseid' => $expId];
+    });
+}
+
+/** Delete one expense: its capitalized amount comes out of cost each, its journal entry is removed. */
+function dt_act_lexpdelete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['expenseid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $s = BF_LIVESTOCK;
+        $e = dt_q(
+            $pdo,
+            'SELECT livestockid, expensetype, amount, capitalizedamount FROM livestockexpenses WHERE livestockexpenseid = :id FOR UPDATE',
+            ['id' => $id]
+        )->fetch();
+        if (!is_array($e)) {
+            throw new DtFail('Expense not found.', false, 'expenseid');
+        }
+        $animal = dt_lock_livestock($pdo, (int)$e['livestockid']);
+        $cap    = dt_sum_to_minor((string)($e['capitalizedamount'] ?? '0'));
+        if ($cap > 0) {
+            $cur = dt_decimal_to_minor((string)$animal['costeach'], 2);
+            $new = dt_lexp_uncapitalize((int)$animal['stock'], $cur, $cap);
+            if ($new !== $cur) {
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($new, 2), 'id' => (int)$e['livestockid']]);
+            }
+        }
+        dt_journal_delete($pdo, DT_JOURNAL_LEXP, $id);
+        dt_q($pdo, 'DELETE FROM livestockexpenses WHERE livestockexpenseid = :id', ['id' => $id]);
+        dt_log_livestock($pdo, 'Delete', 'Livestock expense deleted: #' . $id . ' ' . $animal['name'] . ' ' . $e['expensetype'] . ' ' . dt_format_minor(dt_sum_to_minor((string)$e['amount'])));
+
+        return ['success' => true, 'message' => 'Expense #' . $id . ' deleted.'];
+    });
+}
+
+/** Livestock expenses modals: list, new / edit form, delete confirmation. */
+function dt_modal_lexpenses(): void
+{
+    ?>
+  <div class="modal fade" id="lexpListModal" tabindex="-1" role="dialog" aria-labelledby="lexpListTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="lexpListTitle">Livestock Expenses</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <button type="button" class="btn btn-primary btn-sm" id="leNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Expense</button>
+            <span class="helper-line ml-2">Capitalize adds the cost to the Cost Each of the animal. Expense is charged to an expense account and does not change Cost Each.</span>
+          </div>
+          <table id="lexpTable" class="table table-hover table-bordered">
+            <thead>
+              <tr>
+                <th class="px60">#</th><th class="px120">Date</th><th>Livestock</th><th class="px120">Type</th>
+                <th class="px120">Treatment</th><th>Payee</th><th class="px120">Amount</th><th class="px120">Paid</th>
+                <th class="px120">Balance due</th><th class="px140 text-center">Action</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="lexpModal" tabindex="-1" role="dialog" aria-labelledby="leTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="leForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="leTitle">New Livestock Expense</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="leLivestock">Livestock <span class="req">*</span></label>
+              <select class="form-control" id="leLivestock"><option value="">Select livestock</option></select>
+              <div class="invalid-feedback" data-default="Select a livestock item.">Select a livestock item.</div>
+            </div>
+            <div class="form-group col-md-3">
+              <label for="leDate">Expense Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="leDate">
+              <div class="invalid-feedback" data-default="Expense date must be a valid date.">Expense date must be a valid date.</div>
+            </div>
+            <div class="form-group col-md-3">
+              <label for="leType">Type <span class="req">*</span></label>
+              <select class="form-control" id="leType">
+                <option value="">Select type</option>
+<?php foreach (DT_LEXP_TYPES as $t): ?>
+                <option value="<?= dt_e($t) ?>"><?= dt_e($t) ?></option>
+<?php endforeach; ?>
+              </select>
+              <div class="invalid-feedback" data-default="Select the expense type.">Select the expense type.</div>
+            </div>
+          </div>
+          <div class="cust-pos mb-3" id="leInfo" aria-live="polite" hidden></div>
+          <div class="form-row">
+            <div class="form-group col-md-4">
+              <label for="leTreatment">Treatment <span class="req">*</span></label>
+              <select class="form-control" id="leTreatment" aria-describedby="leTreatmentHelp">
+                <option value="">Select treatment</option>
+                <option value="Capitalize">Capitalize (adds to Cost Each)</option>
+                <option value="Expense">Expense (does not change Cost Each)</option>
+              </select>
+              <div class="helper-line" id="leTreatmentHelp">Capitalize needs animals in stock.</div>
+              <div class="invalid-feedback" data-default="Select the treatment (Capitalize or Expense).">Select the treatment (Capitalize or Expense).</div>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="lePayee">Payee</label>
+              <input type="text" class="form-control" id="lePayee" maxlength="<?= DT_MAX_PAYEE ?>">
+              <div class="invalid-feedback" data-default="Payee is too long.">Payee is too long.</div>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="leDesc">Description</label>
+              <input type="text" class="form-control" id="leDesc" maxlength="<?= DT_MAX_LEXP_DESC ?>">
+              <div class="invalid-feedback" data-default="Description is too long.">Description is too long.</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-4">
+              <label for="leAmount">Amount ($) <span class="req">*</span></label>
+              <input type="number" class="form-control" id="leAmount" min="0.01" max="999999999.99" step="0.01" inputmode="decimal">
+              <div class="invalid-feedback" data-default="Amount must be greater than 0, with up to 2 decimals.">Amount must be greater than 0, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="lePaid">Paid Amount ($)</label>
+              <input type="number" class="form-control" id="lePaid" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0">
+              <div class="invalid-feedback" data-default="Paid amount must be 0 or more, with up to 2 decimals.">Paid amount must be 0 or more, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="leDue">Balance Due ($)</label>
+              <input type="text" class="form-control" id="leDue" value="$0.00" readonly tabindex="-1">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="leAccount">Paid From Account <span class="req" id="leAccountReq" hidden>*</span></label>
+              <select class="form-control" id="leAccount"><option value="">Select account</option></select>
+              <div class="helper-line" id="leAccountHelp" aria-live="polite"></div>
+              <div class="invalid-feedback" data-default="Select the account the payment came from.">Select the account the payment came from.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="leDebit"><span id="leDebitLabel">Debit Account</span> <span class="req">*</span></label>
+              <select class="form-control" id="leDebit"><option value="">Select treatment first</option></select>
+              <div class="invalid-feedback" data-default="Select the debit account.">Select the debit account.</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="lePayable">Credit Account for the Unpaid Part (Accounts Payable)</label>
+              <select class="form-control" id="lePayable"><option value="">Select account</option></select>
+              <div class="invalid-feedback" data-default="Select the Accounts Payable (credit) account for the unpaid part.">Select the Accounts Payable (credit) account for the unpaid part.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="leNote">Note</label>
+              <input type="text" class="form-control" id="leNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback" data-default="Note is too long.">Note is too long.</div>
+            </div>
+          </div>
+          <h6 class="lines-title">Journal Entry Preview</h6>
+          <div class="table-scroll">
+            <table class="table table-bordered table-sm">
+              <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+              <tbody id="leJournal"></tbody>
+              <tfoot><tr><th>Total</th><th class="text-right" id="leDr">0.00</th><th class="text-right" id="leCr">0.00</th></tr></tfoot>
+            </table>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveLexp"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal fade" id="lexpDeleteModal" tabindex="-1" role="dialog" aria-labelledby="lexpDeleteTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="lexpDeleteTitle">Delete Expense</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <p>Delete expense <b id="ledNo"></b> (<b id="ledName"></b>)? This cannot be undone.</p>
+          <p class="helper-line mt-2">A capitalized amount comes out of the Cost Each of the animal. Its journal entry is removed and the paid amount goes back to the account.</p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger btn-sm" id="btnConfirmLexpDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
+/** Adjustments modals: list, new / edit form, delete confirmation. */
+function dt_modal_ladjustments(): void
+{
+    ?>
+  <div class="modal fade" id="ladjListModal" tabindex="-1" role="dialog" aria-labelledby="ladjListTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="ladjListTitle">Livestock Adjustments</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <button type="button" class="btn btn-primary btn-sm" id="laNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Adjustment</button>
+            <span class="helper-line ml-2">Increase adds animals (found, born, counted extra). Decrease removes animals (dead, lost, damaged).</span>
+          </div>
+          <table id="ladjTable" class="table table-hover table-bordered">
+            <thead>
+              <tr>
+                <th class="px60">#</th><th class="px120">Date</th><th>Livestock</th><th class="px120">Type</th>
+                <th class="px120">Quantity</th><th class="px120">Cost Each</th><th class="px120">Total Cost</th><th>Reason</th>
+                <th class="px140 text-center">Action</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="livestockAdjModal" tabindex="-1" role="dialog" aria-labelledby="laTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="laForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="laTitle">New Livestock Adjustment</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="laLivestock">Livestock <span class="req">*</span></label>
+              <select class="form-control" id="laLivestock"><option value="">Select livestock</option></select>
+              <div class="invalid-feedback" data-default="Select a livestock item.">Select a livestock item.</div>
+            </div>
+            <div class="form-group col-md-3">
+              <label for="laType">Type <span class="req">*</span></label>
+              <select class="form-control" id="laType"><option value="">Select type</option><option value="Increase">Increase</option><option value="Decrease">Decrease</option></select>
+              <div class="invalid-feedback" data-default="Select the adjustment type.">Select the adjustment type.</div>
+            </div>
+            <div class="form-group col-md-3">
+              <label for="laDate">Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="laDate">
+              <div class="invalid-feedback" data-default="Adjustment date must be a valid date.">Adjustment date must be a valid date.</div>
+            </div>
+          </div>
+          <div class="cust-pos mb-3" id="laInfo" aria-live="polite" hidden></div>
+          <div class="form-row">
+            <div class="form-group col-md-4">
+              <label for="laQty">Quantity (head count) <span class="req">*</span></label>
+              <input type="number" class="form-control" id="laQty" min="1" max="999999" step="1" inputmode="numeric">
+              <div class="invalid-feedback" data-default="Quantity must be a whole number greater than 0.">Quantity must be a whole number greater than 0.</div>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="laCost">Cost Each ($)</label>
+              <input type="number" class="form-control" id="laCost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00">
+              <div class="invalid-feedback" data-default="Cost each must be 0 or more, with up to 2 decimals.">Cost each must be 0 or more, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="laTotal">Total Cost ($)</label>
+              <input type="text" class="form-control" id="laTotal" value="$0.00" readonly tabindex="-1">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="laReason">Reason <span class="req">*</span></label>
+              <input type="text" class="form-control" id="laReason" maxlength="100" list="laReasons" placeholder="e.g. Dead, Lost, Count correction">
+              <datalist id="laReasons"><option value="Dead"></option><option value="Lost or stolen"></option><option value="Sick, destroyed"></option><option value="Born on the farm"></option><option value="Count correction"></option><option value="Found animals"></option></datalist>
+              <div class="invalid-feedback" data-default="Reason is required.">Reason is required.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="laNote">Note</label>
+              <input type="text" class="form-control" id="laNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback" data-default="Note is too long.">Note is too long.</div>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="laInv">Inventory Account <span class="req">*</span> <span class="badge" id="laInvBadge" hidden></span></label>
+              <select class="form-control" id="laInv"><option value="">Select account</option></select>
+              <div class="invalid-feedback" data-default="Select the inventory account.">Select the inventory account.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="laCtr"><span id="laCtrLabel">Gain / Loss Account</span> <span class="req">*</span> <span class="badge" id="laCtrBadge" hidden></span></label>
+              <select class="form-control" id="laCtr"><option value="">Select type first</option></select>
+              <div class="invalid-feedback" data-default="Select the gain or loss account.">Select the gain or loss account.</div>
+            </div>
+          </div>
+          <h6 class="lines-title">Journal Entry Preview</h6>
+          <div class="table-scroll">
+            <table class="table table-bordered table-sm">
+              <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+              <tbody id="laJournal"></tbody>
+              <tfoot><tr><th>Total</th><th class="text-right" id="laDr">0.00</th><th class="text-right" id="laCr">0.00</th></tr></tfoot>
+            </table>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveLadj"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal fade" id="ladjDeleteModal" tabindex="-1" role="dialog" aria-labelledby="ladjDeleteTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="ladjDeleteTitle">Delete Adjustment</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <p>Delete adjustment <b id="ldNo"></b> (<b id="ldName"></b>)? This cannot be undone.</p>
+          <p class="helper-line mt-2">The stock goes back to what it was before this adjustment. Its journal entry is removed.</p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger btn-sm" id="btnConfirmLadjDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
+/**
  * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping.
  *
  * @return never
@@ -7956,6 +8891,14 @@ function dt_handle_post(): never
         'supplierposition'     => 'dt_act_supplierposition',
         'openingget'           => 'dt_act_openingget',
         'depositbalance'       => 'dt_act_depositbalance',
+        'ladjlist'             => 'dt_act_ladjlist',
+        'ladjget'              => 'dt_act_ladjget',
+        'ladjsave'             => 'dt_act_ladjsave',
+        'ladjdelete'           => 'dt_act_ladjdelete',
+        'lexplist'             => 'dt_act_lexplist',
+        'lexpget'              => 'dt_act_lexpget',
+        'lexpsave'             => 'dt_act_lexpsave',
+        'lexpdelete'           => 'dt_act_lexpdelete',
         'purchasecalc'         => 'dt_act_purchasecalc',
         'purchaselookups'      => 'dt_act_purchaselookups_ja',
         'purchaseeditlookups'  => 'dt_act_purchaseeditlookups_ja',
@@ -7994,6 +8937,12 @@ function dt_handle_post(): never
         if ($e->getCode() === '23000' && in_array($action, ['typedelete', 'stagedelete'], true)) {
             $noun = $action === 'typedelete' ? 'type' : 'stage';
             dt_json(['success' => false, 'blocked' => true, 'message' => 'Cannot delete: the ' . $noun . ' is used in other records.']);
+        }
+        if (in_array($e->getCode(), ['23000', '45000'], true) && $action === 'lexpsave') {
+            dt_json(dt_fail('Cannot save: the livestock item or an account of this expense is missing or in use.'));
+        }
+        if (in_array($e->getCode(), ['23000', '45000'], true) && $action === 'lexpdelete') {
+            dt_json(['success' => false, 'blocked' => true, 'message' => 'Cannot delete: the expense is used in other records.']);
         }
         if ($e->getCode() === '23000' && $action === 'livestockquicksave') {
             dt_json(['success' => false, 'field' => 'name', 'message' => 'A livestock item with this name, type and stage already exists.']);
@@ -10244,6 +11193,8 @@ function dt_view_list(): void
                     <button type="button" class="btn btn-info btn-sm" id="btnSales"><i class="fas fa-file-invoice-dollar mr-1" aria-hidden="true"></i> Sales</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnQuotation"><i class="fas fa-file-alt mr-1" aria-hidden="true"></i> Make Quotation</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnQuotations"><i class="fas fa-list-alt mr-1" aria-hidden="true"></i> Quotations</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnAdjustments"><i class="fas fa-sliders-h mr-1" aria-hidden="true"></i> Adjustments</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnExpenses"><i class="fas fa-receipt mr-1" aria-hidden="true"></i> Expenses</button>
                     <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Livestock</button>
                   </div>
                 </div>
@@ -12635,6 +13586,8 @@ dt_modal_quotationdelete();
 dt_modal_purchases();
 dt_modal_purchaseview();
 dt_modal_purchasedelete();
+dt_modal_ladjustments();
+dt_modal_lexpenses();
 
 $cfg       = ['csrf' => $csrf, 'self' => 'livestock.php', 'maxStock' => DT_MAX_STOCK, 'maxMoney' => 9999999.99, 'maxLines' => DT_MAX_LINES, 'farm' => $co['name'], 'logo' => $co['logo'] !== '' ? $co['logo'] : $logoUrl, 'phone' => $co['phone'], 'email' => $co['email'], 'address' => $co['address']];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
@@ -18512,6 +19465,528 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     /* After the modal rebuilds its options, show the real current value */
     $('#purchaseModal, #saleModal, #quotationModal').on('show.bs.modal shown.bs.modal', function () {
       $(this).find('select.select2-hidden-accessible').trigger('change.select2');
+    });
+})();
+</script>
+<!-- ===================== Livestock Adjustments: list, new, edit, delete ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var dt = null, editId = 0, back = '', opening = false, saving = false, del = { id: 0, back: '', busy: false };
+    var FIELDS = {
+      livestockid: '#laLivestock', adjustmenttype: '#laType', adjustmentdate: '#laDate', quantity: '#laQty', costeach: '#laCost',
+      reason: '#laReason', note: '#laNote', inventoryaccountid: '#laInv', counteraccountid: '#laCtr'
+    };
+
+    function typeCls(t) { return t === 'Increase' ? 'st-active' : 'st-expired'; }
+    function liveById(id) {
+      var r = null;
+      table.rows().every(function () { if (Number(this.data().livestockid) === Number(id)) { r = this.data(); } });
+      return r;
+    }
+    function clearInvalid() {
+      $('#laForm .form-control').removeClass('is-invalid');
+      $('#laForm .invalid-feedback').each(function () { var d = $(this).attr('data-default'); if (d) { $(this).text(d); } });
+    }
+    function mark(sel, msg) {
+      var $c = $(sel).addClass('is-invalid');
+      if (msg) { $c.siblings('.invalid-feedback').first().text(msg); }
+      $c.trigger('focus');
+    }
+
+    function fillLivestock(sel) {
+      var h = '<option value="">Select livestock</option>';
+      table.rows().every(function () {
+        var r = this.data();
+        h += '<option value="' + Number(r.livestockid) + '">' + esc(r.name + ' (' + r.type + ', ' + r.stage + ')') + '</option>';
+      });
+      $('#laLivestock').html(h).val(sel ? String(sel) : '');
+    }
+
+    // Counter account follows the type: Increase = gain (Revenue), Decrease = loss (Expense)
+    function fillCounter(keep) {
+      var t = $('#laType').val(), key = t === 'Increase' ? 'revenue' : 'cogs';
+      $('#laCtr').html(jaOpts(key, t === 'Increase' ? 'Select gain account' : (t === 'Decrease' ? 'Select loss account' : 'Select type first')));
+      if (t) { jaSet('#laCtr', keep, JA.defaults[key]); }
+      $('#laCtrLabel').text(t === 'Increase' ? 'Gain Account (Revenue)' : (t === 'Decrease' ? 'Loss Account (Expense)' : 'Gain / Loss Account'));
+      $('#laInvBadge').prop('hidden', !t).text(t === 'Increase' ? 'Debit' : 'Credit').toggleClass('rmp-dr', t === 'Increase').toggleClass('rmp-cr', t === 'Decrease');
+      $('#laCtrBadge').prop('hidden', !t).text(t === 'Increase' ? 'Credit' : 'Debit').toggleClass('rmp-cr', t === 'Increase').toggleClass('rmp-dr', t === 'Decrease');
+      $('#laCost').prop('readonly', t === 'Decrease');
+    }
+
+    function recalc() {
+      var t = $('#laType').val(), q = $.trim($('#laQty').val()), r = liveById($('#laLivestock').val()), total = 0n;
+      var qOk = RE_QTY.test(q) && /[1-9]/.test(q);
+      if (t === 'Decrease') { $('#laCost').val(r ? r.costeach : '0.00'); }
+      var c = $.trim($('#laCost').val());
+      if (qOk && RE_PRICE.test(c)) { total = BigInt(q) * toMinor(c, 2); }
+      $('#laTotal').val(minorMoney(total));
+      $('#laInfo').prop('hidden', !r).text(r ? 'On hand: ' + fmtInt(r.currentstock) + ' animals | Cost each: ' + moneyS(r.costeach) + (editId ? ' (stock includes this adjustment)' : '') : '');
+
+      var inv = $('#laInv')[0], ctr = $('#laCtr')[0], $b = $('#laJournal').empty(), dr = 0n, cr = 0n;
+      function nm(sel, ph) { return sel.value ? sel.options[sel.selectedIndex].text : ph; }
+      function row(name, d, c2) {
+        $b.append($('<tr>').append(
+          $('<td>').css('padding-left', c2 > 0n ? '32px' : '').text(name),
+          $('<td class="text-right">').text(d > 0n ? minorPlain(d) : ''),
+          $('<td class="text-right">').text(c2 > 0n ? minorPlain(c2) : '')));
+        dr += d; cr += c2;
+      }
+      if (!t || total <= 0n) {
+        $b.append($('<tr>').append($('<td colspan="3">').text(!t ? 'Choose the type and enter the quantity to see the entry.' : 'No journal entry is written when the total cost is 0.')));
+      } else if (t === 'Increase') {
+        row(nm(inv, 'Inventory account not selected'), total, 0n);
+        row(nm(ctr, 'Gain account not selected'), 0n, total);
+      } else {
+        row(nm(ctr, 'Loss account not selected'), total, 0n);
+        row(nm(inv, 'Inventory account not selected'), 0n, total);
+      }
+      $('#laDr').text(minorPlain(dr));
+      $('#laCr').text(minorPlain(cr));
+    }
+
+    function resetForm() {
+      $('#laForm')[0].reset();
+      clearInvalid();
+      $('#laInv').html(jaOpts('inventory', 'Select account'));
+      jaSet('#laInv', 0, JA.defaults.inventory);
+      fillCounter('');
+    }
+
+    function openNew(b) {
+      if (opening) { return; }
+      opening = true;
+      lslLoad(true).done(function () {
+        editId = 0; back = b || '';
+        fillLivestock(0);
+        resetForm();
+        $('#laTitle').text('New Livestock Adjustment');
+        $('#laDate').val(ymd(new Date()));
+        recalc();
+        gotoModal('#livestockAdjModal');
+      }).always(function () { opening = false; });
+    }
+
+    function openEdit(id, b) {
+      if (opening) { return; }
+      opening = true;
+      lslLoad(true).done(function () {
+        api({ action: 'ladjget', adjustmentid: id }).done(function (res) {
+          if (!res.success) { toastr.error(res.message); return; }
+          var a = res.data;
+          editId = id; back = b || '';
+          fillLivestock(a.livestockid);
+          resetForm();
+          $('#laTitle').text('Edit Livestock Adjustment #' + id);
+          $('#laType').val(a.adjustmenttype);
+          fillCounter(a.counteraccountid);
+          jaSet('#laInv', a.inventoryaccountid, 0);
+          $('#laDate').val(a.adjustmentdate);
+          $('#laQty').val(a.quantity);
+          $('#laCost').val(a.costeach);
+          $('#laReason').val(a.reason);
+          $('#laNote').val(a.note);
+          recalc();
+          gotoModal('#livestockAdjModal');
+        }).always(function () { opening = false; });
+      }).fail(function () { opening = false; });
+    }
+
+    $('#laType').on('change', function () { fillCounter(''); if ($(this).val() === 'Increase') { $('#laCost').val('0.00'); } recalc(); });
+    $('#laLivestock, #laQty, #laCost, #laInv, #laCtr').on('input change', recalc);
+    $('#laForm .form-control').on('input change', function () { $(this).removeClass('is-invalid'); });
+
+    /* ---------- Save ---------- */
+    $('#laForm').on('submit', function (e) {
+      e.preventDefault();
+      if (saving) { return; }
+      clearInvalid();
+      var t = $('#laType').val(), q = $.trim($('#laQty').val()), r = liveById($('#laLivestock').val());
+      if (!$('#laLivestock').val()) { mark(FIELDS.livestockid); return; }
+      if (!t) { mark(FIELDS.adjustmenttype); return; }
+      if (!realDate($.trim($('#laDate').val()))) { mark(FIELDS.adjustmentdate); return; }
+      if (!(RE_QTY.test(q) && /[1-9]/.test(q))) { mark(FIELDS.quantity); return; }
+      if (t === 'Increase' && !RE_PRICE.test($.trim($('#laCost').val()))) { mark(FIELDS.costeach); return; }
+      if (t === 'Decrease' && !editId && r && Number(q) > Number(r.currentstock)) { mark(FIELDS.quantity, 'Not enough stock: only ' + fmtInt(r.currentstock) + ' of ' + r.name + ' available.'); return; }
+      if ($.trim($('#laReason').val()) === '') { mark(FIELDS.reason); return; }
+      if (!$('#laInv').val()) { mark(FIELDS.inventoryaccountid); return; }
+      if (!$('#laCtr').val()) { mark(FIELDS.counteraccountid); return; }
+
+      saving = true;
+      var $btn = $('#btnSaveLadj').prop('disabled', true);
+      api({
+        action: 'ladjsave', adjustmentid: editId, livestockid: $('#laLivestock').val(), adjustmenttype: t, quantity: q,
+        costeach: $.trim($('#laCost').val()), adjustmentdate: $.trim($('#laDate').val()), reason: $.trim($('#laReason').val()),
+        note: $.trim($('#laNote').val()), inventoryaccountid: $('#laInv').val(), counteraccountid: $('#laCtr').val()
+      }).done(function (res) {
+        if (res.success) {
+          toastr.success(res.message);
+          afterChange();
+          if (dt) { dt.ajax.reload(null, false); }
+          $('#livestockAdjModal').modal('hide');   // the hidden handler returns to the list
+          return;
+        }
+        if (FIELDS[res.field]) { mark(FIELDS[res.field], res.message); }
+        toastr.error(res.message);
+      }).always(function () { saving = false; $btn.prop('disabled', false); });
+    });
+
+    $('#livestockAdjModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      var b = back; back = '';
+      if (b) { $(b).modal('show'); }
+    });
+
+    /* ---------- List ---------- */
+    function actions(row) {
+      var n = Number(row.id);
+      return '<button type="button" class="btn btn-secondary act-btn btn-la-edit" data-id="' + n + '" title="Edit adjustment" aria-label="Edit adjustment #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-la-del" data-id="' + n + '" title="Delete adjustment" aria-label="Delete adjustment #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initList() {
+      var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7], orthogonal: 'export' };
+      dt = $('#ladjTable').DataTable({
+        ajax: {
+          url: URL_SELF, type: 'POST',
+          data: function (d) { d.action = 'ladjlist'; d.csrf_token = CSRF; },
+          cache: false, dataSrc: 'data',
+          error: function (xhr) { toastr.error('The adjustments list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+        },
+        columns: [
+          { data: 'id' },
+          { data: 'adjustmentdate', className: 'text-nowrap' },
+          { data: 'name', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'adjustmenttype', render: function (d, type) { return type === 'display' ? '<span class="badge ' + typeCls(d) + '">' + esc(d) + '</span>' : d; } },
+          { data: 'quantity', className: 'text-right', render: function (d, type) { return type === 'display' ? fmtInt(d) : d; } },
+          moneyCol('costeach'), moneyCol('totalcost'),
+          { data: 'reason', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return actions(row); } }
+        ],
+        order: [[0, 'desc']],
+        pageLength: 10,
+        lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>><'table-scroll'tr><'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        buttons: [
+          { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Livestock Adjustments', exportOptions: exp },
+          { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Livestock-Adjustments', exportOptions: exp },
+          { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Livestock Adjustments', filename: 'Livestock-Adjustments', exportOptions: exp },
+          { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Livestock Adjustments', filename: 'Livestock-Adjustments', orientation: 'landscape', exportOptions: exp },
+          { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Livestock Adjustments', exportOptions: exp }
+        ],
+        language: { search: 'Search:', searchPlaceholder: 'Search adjustments...', emptyTable: 'No adjustments found' }
+      });
+    }
+
+    $('#btnAdjustments').on('click', function () { $('#ladjListModal').modal('show'); });
+    $('#ladjListModal').on('shown.bs.modal', function () {
+      if (!dt) { initList(); return; }
+      dt.ajax.reload(null, false);
+      dt.columns.adjust();
+    });
+    $('#laNew').on('click', function () { openNew('#ladjListModal'); });
+    $('#ladjTable tbody').on('click', '.btn-la-edit', function () { openEdit(Number($(this).attr('data-id')), '#ladjListModal'); });
+    $('#ladjTable tbody').on('click', '.btn-la-del', function () {
+      var d = dt.row($(this).closest('tr')).data();
+      del = { id: Number(d.id), back: '#ladjListModal', busy: false };
+      $('#ldNo').text('#' + d.id);
+      $('#ldName').text(d.name + ' ' + d.adjustmenttype + ' ' + d.quantity);
+      gotoModal('#ladjDeleteModal');
+    });
+
+    /* ---------- Delete ---------- */
+    $('#ladjDeleteModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      var t = del.back; del.id = 0;
+      if (t) { $(t).modal('show'); }
+    });
+    $('#btnConfirmLadjDelete').on('click', function () {
+      if (del.busy || !del.id) { return; }
+      del.busy = true;
+      var $btn = $(this).prop('disabled', true);
+      api({ action: 'ladjdelete', adjustmentid: del.id }).done(function (res) {
+        if (res.success) { toastr.success(res.message); afterChange(); if (dt) { dt.ajax.reload(null, false); } }
+        else if (res.blocked) { toastr.warning(res.message); }
+        else { toastr.error(res.message); }
+        $('#ladjDeleteModal').modal('hide');
+      }).fail(function () {
+        $('#ladjDeleteModal').modal('hide');
+      }).always(function () { del.busy = false; $btn.prop('disabled', false); });
+    });
+
+    recalc();
+})();
+</script>
+<!-- ===================== Livestock Expenses: list, new, edit, delete ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var dt = null, editId = 0, back = '', opening = false, saving = false, ACC = {}, editLid = 0, editCap = 0n;
+    var del = { id: 0, back: '', busy: false };
+    var FIELDS = {
+      livestockid: '#leLivestock', expensedate: '#leDate', expensetype: '#leType', treatment: '#leTreatment', payee: '#lePayee',
+      description: '#leDesc', amount: '#leAmount', paidamount: '#lePaid', paidfromaccountid: '#leAccount',
+      debitaccountid: '#leDebit', payableaccountid: '#lePayable', note: '#leNote'
+    };
+
+    function clearInvalid() {
+      $('#leForm .form-control').removeClass('is-invalid');
+      $('#leForm .invalid-feedback').each(function () { var d = $(this).attr('data-default'); if (d) { $(this).text(d); } });
+    }
+    function mark(sel, msg) {
+      var $c = $(sel).addClass('is-invalid');
+      if (msg) { $c.siblings('.invalid-feedback').first().text(msg); }
+      $c.trigger('focus');
+    }
+    function liveById(id) {
+      var r = null;
+      table.rows().every(function () { if (Number(this.data().livestockid) === Number(id)) { r = this.data(); } });
+      return r;
+    }
+    function fillLivestock(sel) {
+      var h = '<option value="">Select livestock</option>';
+      table.rows().every(function () {
+        var r = this.data();
+        h += '<option value="' + Number(r.livestockid) + '">' + esc(r.name + ' (' + r.type + ', ' + r.stage + ')') + '</option>';
+      });
+      $('#leLivestock').html(h).val(sel ? String(sel) : '');
+    }
+    function fillAccounts(list) {
+      var h = '<option value="">Select account</option>';
+      ACC = {};
+      $.each(list || [], function (i, r) {
+        h += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>';
+        ACC[String(r.accountid)] = { balance: toMinorSigned(r.balance), label: r.code + ' ' + r.accountname };
+      });
+      $('#leAccount').html(h);
+    }
+    // Debit account follows the treatment: Capitalize = inventory, Expense = expense account
+    function fillDebit(keep) {
+      var tr = $('#leTreatment').val(), key = tr === 'Capitalize' ? 'inventory' : (tr === 'Expense' ? 'cogs' : '');
+      if (!key) { $('#leDebit').html('<option value="">Select treatment first</option>'); }
+      else { $('#leDebit').html(jaOpts(key, 'Select account')); jaSet('#leDebit', keep, JA.defaults[key]); }
+      $('#leDebitLabel').text(tr === 'Capitalize' ? 'Debit Account: Inventory' : (tr === 'Expense' ? 'Debit Account: Expense' : 'Debit Account'));
+    }
+    function fillPayable(keep) {
+      $('#lePayable').html(jaOpts('payable', 'Select account'));
+      jaSet('#lePayable', keep, JA.defaults.payable);
+    }
+
+    function recalc() {
+      var tr = $('#leTreatment').val(), lid = $('#leLivestock').val(), r = liveById(lid);
+      var aRaw = $.trim($('#leAmount').val()), pRaw = $.trim($('#lePaid').val()) || '0';
+      var amt = RE_PAID.test(aRaw) ? toMinor(aRaw, 2) : 0n, paid = RE_PAID.test(pRaw) ? toMinor(pRaw, 2) : 0n;
+      var due = amt - paid; if (due < 0n) { due = 0n; }
+      $('#leDue').val(minorMoney(due));
+
+      var info = '';
+      if (r) {
+        info = 'On hand: ' + fmtInt(r.currentstock) + ' animals | Cost each: ' + moneyS(r.costeach);
+        var stock = BigInt(r.currentstock);
+        if (tr === 'Capitalize' && amt > 0n && stock > 0n) {
+          var base = stock * toMinor(r.costeach, 2) - (Number(lid) === editLid ? editCap : 0n);
+          if (base < 0n) { base = 0n; }
+          info += ' | New cost each: ' + minorMoney((2n * (base + amt) + stock) / (2n * stock));
+        }
+        if (tr === 'Capitalize' && stock <= 0n) { info += ' | Capitalize needs animals in stock.'; }
+      }
+      $('#leInfo').prop('hidden', !r).text(info);
+
+      var acc = ACC[String($('#leAccount').val() || '')];
+      $('#leAccountHelp').text(acc ? 'Available balance: ' + minorMoney(acc.balance) : '');
+      $('#leAccountReq').prop('hidden', paid <= 0n);
+
+      var deb = $('#leDebit')[0], pay = $('#lePayable')[0], fr = $('#leAccount')[0], $b = $('#leJournal').empty(), dr = 0n, cr = 0n;
+      function nm(sel, ph) { return sel.value ? sel.options[sel.selectedIndex].text : ph; }
+      function row(name, d, c2) {
+        $b.append($('<tr>').append(
+          $('<td>').css('padding-left', c2 > 0n ? '32px' : '').text(name),
+          $('<td class="text-right">').text(d > 0n ? minorPlain(d) : ''),
+          $('<td class="text-right">').text(c2 > 0n ? minorPlain(c2) : '')));
+        dr += d; cr += c2;
+      }
+      if (!tr || amt <= 0n) {
+        $b.append($('<tr>').append($('<td colspan="3">').text('Choose the treatment and enter the amount to see the entry.')));
+      } else {
+        row(nm(deb, 'Debit account not selected'), amt, 0n);
+        if (paid > 0n) { row(nm(fr, 'Paid-from account not selected'), 0n, paid); }
+        if (due > 0n) { row(nm(pay, 'Payable account not selected'), 0n, due); }
+      }
+      $('#leDr').text(minorPlain(dr));
+      $('#leCr').text(minorPlain(cr));
+    }
+
+    function resetForm() {
+      $('#leForm')[0].reset();
+      clearInvalid();
+      $('#lePaid').val('0');
+    }
+
+    function openForm(id, b) {
+      if (opening) { return; }
+      opening = true;
+      api({ action: 'lexpget', expenseid: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var a = res.data, e = a.expense;
+        jaTake(a);
+        editId = id; back = b || '';
+        editLid = e ? Number(e.livestockid) : 0;
+        editCap = e ? toMinorSigned(e.capitalizedamount) : 0n;
+        fillLivestock(e ? e.livestockid : 0);
+        resetForm();
+        fillAccounts(a.accounts);
+        $('#leTitle').text(e ? 'Edit Livestock Expense #' + id : 'New Livestock Expense');
+        if (e) {
+          $('#leType').val(e.expensetype);
+          $('#leTreatment').val(e.treatment);
+          fillDebit(e.debitaccountid);
+          fillPayable(e.payableaccountid);
+          $('#leDate').val(e.expensedate);
+          $('#lePayee').val(e.payee);
+          $('#leDesc').val(e.description);
+          $('#leAmount').val(e.amount);
+          $('#lePaid').val(e.paidamount);
+          $('#leAccount').val(e.paidfromaccountid > 0 && ACC[String(e.paidfromaccountid)] ? String(e.paidfromaccountid) : '');
+          $('#leNote').val(e.note);
+        } else {
+          fillDebit('');
+          fillPayable('');
+          $('#leDate').val(ymd(new Date()));
+        }
+        recalc();
+        gotoModal('#lexpModal');
+      }).always(function () { opening = false; });
+    }
+
+    $('#leTreatment').on('change', function () { fillDebit(''); recalc(); });
+    $('#leLivestock, #leAmount, #lePaid, #leAccount, #leDebit, #lePayable').on('input change', recalc);
+    $('#leForm .form-control').on('input change', function () { $(this).removeClass('is-invalid'); });
+
+    /* ---------- Save ---------- */
+    $('#leForm').on('submit', function (e) {
+      e.preventDefault();
+      if (saving) { return; }
+      clearInvalid();
+      var tr = $('#leTreatment').val(), r = liveById($('#leLivestock').val());
+      var aRaw = $.trim($('#leAmount').val()), pRaw = $.trim($('#lePaid').val()) || '0';
+      if (!$('#leLivestock').val()) { mark(FIELDS.livestockid); return; }
+      if (!realDate($.trim($('#leDate').val()))) { mark(FIELDS.expensedate); return; }
+      if (!$('#leType').val()) { mark(FIELDS.expensetype); return; }
+      if (!tr) { mark(FIELDS.treatment); return; }
+      if (tr === 'Capitalize' && r && Number(r.currentstock) <= 0) { mark(FIELDS.treatment, 'Cannot capitalize: ' + r.name + ' has no animals in stock. Choose Expense instead.'); return; }
+      if (!RE_PAID.test(aRaw) || toMinor(aRaw, 2) <= 0n) { mark(FIELDS.amount); return; }
+      if (!RE_PAID.test(pRaw)) { mark(FIELDS.paidamount); return; }
+      var amt = toMinor(aRaw, 2), paid = toMinor(pRaw, 2);
+      if (paid > amt) { mark(FIELDS.paidamount, 'Paid amount cannot be more than the amount.'); return; }
+      if (paid > 0n && !$('#leAccount').val()) { mark(FIELDS.paidfromaccountid); return; }
+      var acc = ACC[String($('#leAccount').val() || '')];
+      if (paid > 0n && acc && paid > acc.balance) {
+        mark(FIELDS.paidamount, 'Insufficient balance in ' + acc.label + ': available ' + minorMoney(acc.balance) + ', required ' + minorMoney(paid) + '.');
+        return;
+      }
+      if (!$('#leDebit').val()) { mark(FIELDS.debitaccountid); return; }
+      if (paid < amt && !$('#lePayable').val()) { mark(FIELDS.payableaccountid); return; }
+
+      saving = true;
+      var $btn = $('#btnSaveLexp').prop('disabled', true);
+      api({
+        action: 'lexpsave', expenseid: editId, livestockid: $('#leLivestock').val(), expensedate: $.trim($('#leDate').val()),
+        expensetype: $('#leType').val(), treatment: tr, payee: $.trim($('#lePayee').val()), description: $.trim($('#leDesc').val()),
+        amount: aRaw, paidamount: pRaw, paidfromaccountid: $('#leAccount').val() || 0, payableaccountid: $('#lePayable').val() || 0,
+        debitaccountid: $('#leDebit').val() || 0, note: $.trim($('#leNote').val())
+      }).done(function (res) {
+        if (res.success) {
+          toastr.success(res.message);
+          afterChange();
+          if (dt) { dt.ajax.reload(null, false); }
+          $('#lexpModal').modal('hide');   // the hidden handler returns to the list
+          return;
+        }
+        if (FIELDS[res.field]) { mark(FIELDS[res.field], res.message); }
+        toastr.error(res.message);
+      }).always(function () { saving = false; $btn.prop('disabled', false); });
+    });
+
+    $('#lexpModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      var b = back; back = '';
+      if (b) { $(b).modal('show'); }
+    });
+
+    /* ---------- List ---------- */
+    function treatCls(t) { return t === 'Capitalize' ? 'st-active' : 'st-soon'; }
+    function actions(row) {
+      var n = Number(row.id);
+      return '<button type="button" class="btn btn-secondary act-btn btn-le-edit" data-id="' + n + '" title="Edit expense" aria-label="Edit expense #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-le-del" data-id="' + n + '" title="Delete expense" aria-label="Delete expense #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initList() {
+      var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7, 8], orthogonal: 'export' };
+      dt = $('#lexpTable').DataTable({
+        ajax: {
+          url: URL_SELF, type: 'POST',
+          data: function (d) { d.action = 'lexplist'; d.csrf_token = CSRF; },
+          cache: false, dataSrc: 'data',
+          error: function (xhr) { toastr.error('The expenses list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+        },
+        columns: [
+          { data: 'id' },
+          { data: 'expensedate', className: 'text-nowrap' },
+          { data: 'name', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'expensetype', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'treatment', render: function (d, type) { return type === 'display' ? '<span class="badge ' + treatCls(d) + '">' + esc(d) + '</span>' : d; } },
+          { data: 'payee', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          moneyCol('amount'), moneyCol('paid'), moneyCol('balance'),
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return actions(row); } }
+        ],
+        order: [[0, 'desc']],
+        pageLength: 10,
+        lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>><'table-scroll'tr><'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        buttons: [
+          { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Livestock Expenses', exportOptions: exp },
+          { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Livestock-Expenses', exportOptions: exp },
+          { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Livestock Expenses', filename: 'Livestock-Expenses', exportOptions: exp },
+          { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Livestock Expenses', filename: 'Livestock-Expenses', orientation: 'landscape', exportOptions: exp },
+          { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Livestock Expenses', exportOptions: exp }
+        ],
+        language: { search: 'Search:', searchPlaceholder: 'Search expenses...', emptyTable: 'No expenses found' }
+      });
+    }
+
+    $('#btnExpenses').on('click', function () { $('#lexpListModal').modal('show'); });
+    $('#lexpListModal').on('shown.bs.modal', function () {
+      if (!dt) { initList(); return; }
+      dt.ajax.reload(null, false);
+      dt.columns.adjust();
+    });
+    $('#leNew').on('click', function () { openForm(0, '#lexpListModal'); });
+    $('#lexpTable tbody').on('click', '.btn-le-edit', function () { openForm(Number($(this).attr('data-id')), '#lexpListModal'); });
+    $('#lexpTable tbody').on('click', '.btn-le-del', function () {
+      var d = dt.row($(this).closest('tr')).data();
+      del = { id: Number(d.id), back: '#lexpListModal', busy: false };
+      $('#ledNo').text('#' + d.id);
+      $('#ledName').text(d.name + ' ' + d.expensetype + ' ' + moneyS(d.amount));
+      gotoModal('#lexpDeleteModal');
+    });
+
+    /* ---------- Delete ---------- */
+    $('#lexpDeleteModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      var t = del.back; del.id = 0;
+      if (t) { $(t).modal('show'); }
+    });
+    $('#btnConfirmLexpDelete').on('click', function () {
+      if (del.busy || !del.id) { return; }
+      del.busy = true;
+      var $btn = $(this).prop('disabled', true);
+      api({ action: 'lexpdelete', expenseid: del.id }).done(function (res) {
+        if (res.success) { toastr.success(res.message); afterChange(); if (dt) { dt.ajax.reload(null, false); } }
+        else if (res.blocked) { toastr.warning(res.message); }
+        else { toastr.error(res.message); }
+        $('#lexpDeleteModal').modal('hide');
+      }).fail(function () {
+        $('#lexpDeleteModal').modal('hide');
+      }).always(function () { del.busy = false; $btn.prop('disabled', false); });
     });
 })();
 </script>

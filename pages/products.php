@@ -121,6 +121,7 @@ const DT_PRODUCT_REFS_V2 = [
     ['invoiceitems', 'productid', 'invoice line'],
     ['quotationitems', 'productid', 'quotation line'],
     ['salereturnitems', 'productid', 'sale return line'],
+    ['productadjustments', 'productid', 'stock adjustment'],
 ];
 const DT_MAX_NOTE      = 255;
 
@@ -2784,6 +2785,365 @@ function dt_act_purchasesave(PDO $pdo): array
  *
  * @return never
  */
+/* ================================================================
+ * PRODUCT ADJUSTMENTS (table productadjustments, journal sourcetype 'productadjust')
+ * Increase: Dr inventory, Cr gain (Revenue). Decrease: Dr loss (Expense), Cr inventory (at the current unit cost).
+ * ============================================================== */
+const DT_PADJ_SOURCE = 'productadjust';
+
+/** Inventory, gain (Increase) and loss (Decrease) accounts for the adjustment form. */
+function dt_padj_accounts(PDO $pdo): array
+{
+    $out  = ['inventory' => dt_inventory_account_list($pdo, []), 'Increase' => [], 'Decrease' => []];
+    $rows = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accountname, a.accounttype FROM accounts a
+          WHERE a.status = 'ON' AND a.accounttype IN ('Revenue', 'Expense')
+            AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid)"
+    )->fetchAll();
+    usort($rows, static fn (array $a, array $b): int => strnatcmp((string)$a['code'], (string)$b['code']));
+    foreach ($rows as $r) {
+        $item = ['accountid' => (int)$r['accountid'], 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname']];
+        if ((string)$r['accounttype'] === 'Revenue') {
+            if (stripos((string)$r['accountname'], 'receivable') === false) {
+                $out['Increase'][] = $item;
+            }
+        } else {
+            $out['Decrease'][] = $item;
+        }
+    }
+
+    return $out;
+}
+
+/** Products (stock and unit cost) and accounts for the adjustment form. */
+function dt_padj_lookups(PDO $pdo): array
+{
+    $s        = BF_PRODUCTS;
+    $products = [];
+    foreach (dt_q(
+        $pdo,
+        "SELECT `{$s['id']}` AS productid, `{$s['name']}` AS name, `{$s['sales']}` AS salesunit, `{$s['stock']}` AS quantity, `{$s['cost']}` AS unitcost
+           FROM `{$s['table']}` ORDER BY `{$s['name']}` ASC"
+    )->fetchAll() as $r) {
+        $products[] = [
+            'productid' => (int)$r['productid'], 'name' => (string)$r['name'], 'salesunit' => (string)$r['salesunit'],
+            'quantity'  => (int)$r['quantity'], 'unitcost' => dt_signed_decimal(dt_sum_to_minor((string)$r['unitcost'])),
+        ];
+    }
+
+    return ['products' => $products, 'accounts' => dt_padj_accounts($pdo)];
+}
+
+function dt_act_padjlookups(PDO $pdo): array
+{
+    return ['success' => true, 'data' => dt_padj_lookups($pdo)];
+}
+
+function dt_act_padjlist(PDO $pdo): array
+{
+    header('Cache-Control: no-store');
+    $out = [];
+    foreach (dt_q(
+        $pdo,
+        'SELECT a.productadjustmentid AS id, a.adjustmentdate, a.adjustmenttype, a.quantity, a.unitcost, a.totalcost, a.reason,
+                COALESCE(p.productname, \'\') AS name, COALESCE(p.salesunit, \'\') AS unit
+           FROM productadjustments a LEFT JOIN products p ON p.productid = a.productid
+          ORDER BY a.adjustmentdate DESC, a.productadjustmentid DESC'
+    )->fetchAll() as $r) {
+        $out[] = [
+            'id' => (int)$r['id'], 'adjustmentdate' => (string)$r['adjustmentdate'], 'name' => (string)$r['name'],
+            'adjustmenttype' => (string)$r['adjustmenttype'], 'quantity' => (int)$r['quantity'], 'unit' => (string)$r['unit'],
+            'unitcost' => dt_signed_decimal(dt_sum_to_minor((string)$r['unitcost'])),
+            'totalcost' => dt_signed_decimal(dt_sum_to_minor((string)$r['totalcost'])), 'reason' => (string)$r['reason'],
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** One adjustment plus the lookups, to fill the form in edit mode. */
+function dt_act_padjget(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $a  = dt_q(
+        $pdo,
+        'SELECT productadjustmentid, productid, adjustmenttype, quantity, unitcost, adjustmentdate, reason, note, inventoryaccountid, counteraccountid
+           FROM productadjustments WHERE productadjustmentid = :i',
+        ['i' => $id]
+    )->fetch();
+    if (!is_array($a)) {
+        throw new DtFail('Adjustment not found.');
+    }
+    $data        = dt_padj_lookups($pdo);
+    $data['adj'] = [
+        'id' => (int)$a['productadjustmentid'], 'productid' => (int)$a['productid'], 'adjustmenttype' => (string)$a['adjustmenttype'],
+        'quantity' => (int)$a['quantity'], 'unitcost' => dt_signed_decimal(dt_sum_to_minor((string)$a['unitcost'])),
+        'adjustmentdate' => (string)$a['adjustmentdate'], 'reason' => (string)$a['reason'], 'note' => (string)($a['note'] ?? ''),
+        'inventoryaccountid' => (int)$a['inventoryaccountid'], 'counteraccountid' => (int)$a['counteraccountid'],
+    ];
+
+    return ['success' => true, 'data' => $data];
+}
+
+/** Add (id = 0) or edit (id > 0) a product adjustment: stock, row and journal entry in one transaction. */
+function dt_act_padjsave(PDO $pdo): array
+{
+    $id      = max(0, (int)($_POST['id'] ?? 0));
+    $pid     = max(0, (int)($_POST['productid'] ?? 0));
+    $type    = trim((string)($_POST['adjustmenttype'] ?? ''));
+    $rawQty  = trim((string)($_POST['quantity'] ?? ''));
+    $rawCost = trim((string)($_POST['unitcost'] ?? ''));
+    $reason  = trim((string)($_POST['reason'] ?? ''));
+    $note    = trim((string)($_POST['note'] ?? ''));
+    $inv     = max(0, (int)($_POST['inventoryaccountid'] ?? 0));
+    $ctr     = max(0, (int)($_POST['counteraccountid'] ?? 0));
+
+    if ($pid <= 0) {
+        throw new DtFail('Product is required.', false, 'productid');
+    }
+    if (!in_array($type, ['Increase', 'Decrease'], true)) {
+        throw new DtFail('Select the adjustment type.', false, 'adjustmenttype');
+    }
+    $date = dt_parse_required_date(trim((string)($_POST['adjustmentdate'] ?? '')), 'Adjustment date must be a valid date.', 'adjustmentdate');
+    if (!ctype_digit($rawQty) || strlen($rawQty) > 7 || (int)$rawQty <= 0 || (int)$rawQty > DT_MAX_STOCK) {
+        throw new DtFail('Quantity must be a whole number from 1 to ' . number_format(DT_MAX_STOCK) . '.', false, 'quantity');
+    }
+    $qty  = (int)$rawQty;
+    $cost = 0;
+    if ($type === 'Increase') {
+        $cost = dt_parse_decimal($rawCost === '' ? '0' : $rawCost, DT_PRICE_INT_DIGITS, DT_PRICE_SCALE, false, 'Unit cost must be 0 or more, with up to 2 decimals.', 'unitcost');
+    }
+    if ($reason === '' || mb_strlen($reason) > 100) {
+        throw new DtFail('Reason is required (maximum 100 characters).', false, 'reason');
+    }
+    if (mb_strlen($note) > DT_MAX_NOTE) {
+        throw new DtFail('Note is too long (maximum ' . DT_MAX_NOTE . ' characters).', false, 'note');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($id, $pid, $type, $qty, $cost, $date, $reason, $note, $inv, $ctr): array {
+        $s       = BF_PRODUCTS;
+        $oldPid  = 0;
+        $oldQty  = 0;
+        $oldType = '';
+        if ($id > 0) {
+            $old = dt_q($pdo, 'SELECT productid, adjustmenttype, quantity FROM productadjustments WHERE productadjustmentid = :i FOR UPDATE', ['i' => $id])->fetch();
+            if (!is_array($old)) {
+                throw new DtFail('Adjustment not found.');
+            }
+            $oldPid  = (int)$old['productid'];
+            $oldQty  = (int)$old['quantity'];
+            $oldType = (string)$old['adjustmenttype'];
+        }
+        $products = dt_lock_product_set_v2($pdo, array_values(array_filter([$pid, $oldPid])), []);
+        $stock    = [];
+        foreach ($products as $k => $p) {
+            $stock[(int)$k] = (int)$p['stock'];
+        }
+        $name = (string)$products[$pid]['name'];
+
+        /* Take the old effect out, then apply the new one. */
+        if ($id > 0) {
+            $stock[$oldPid] += $oldType === 'Increase' ? -$oldQty : $oldQty;
+            if ($stock[$oldPid] < 0) {
+                throw new DtFail('Cannot change: units of ' . $products[$oldPid]['name'] . ' from this adjustment were already sold or used.', false, 'quantity');
+            }
+        }
+        if ($type === 'Decrease') {
+            if ($qty > $stock[$pid]) {
+                throw new DtFail('Only ' . number_format(max(0, $stock[$pid])) . ' of ' . $name . ' available.', false, 'quantity');
+            }
+            $cost         = dt_decimal_to_minor((string)$products[$pid]['cost'], 2);
+            $stock[$pid] -= $qty;
+        } else {
+            $stock[$pid] += $qty;
+            if ($stock[$pid] > DT_MAX_STOCK) {
+                throw new DtFail('Cannot adjust: ' . $name . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', false, 'quantity');
+            }
+        }
+        $total = $qty * $cost;
+        if ($total > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('The adjustment total is too large.', false, 'quantity');
+        }
+        $invAcc = dt_pick_account($pdo, $inv, 'inventory', true, 'Inventory account', 'inventoryaccountid');
+        $ctrAcc = dt_pick_account($pdo, $ctr, $type === 'Increase' ? 'revenue' : 'cogs', true, $type === 'Increase' ? 'Gain account (credit)' : 'Loss account (debit)', 'counteraccountid');
+
+        $row = [
+            'p' => $pid, 'd' => $date, 't' => $type, 'q' => $qty, 'c' => dt_minor_to_decimal($cost, 2), 'tc' => dt_minor_to_decimal($total, 2),
+            'r' => $reason, 'n' => $note === '' ? null : $note, 'i' => $invAcc, 'k' => $ctrAcc,
+        ];
+        if ($id > 0) {
+            dt_q(
+                $pdo,
+                'UPDATE productadjustments SET productid = :p, adjustmentdate = :d, adjustmenttype = :t, quantity = :q, unitcost = :c, totalcost = :tc,
+                        reason = :r, note = :n, inventoryaccountid = :i, counteraccountid = :k WHERE productadjustmentid = :id',
+                $row + ['id' => $id]
+            );
+            dt_journal_delete($pdo, DT_PADJ_SOURCE, $id);
+            $adjId = $id;
+        } else {
+            dt_q(
+                $pdo,
+                'INSERT INTO productadjustments (productid, adjustmentdate, adjustmenttype, quantity, unitcost, totalcost, reason, note, inventoryaccountid, counteraccountid)
+                 VALUES (:p, :d, :t, :q, :c, :tc, :r, :n, :i, :k)',
+                $row
+            );
+            $adjId = (int)$pdo->lastInsertId();
+        }
+
+        $lines = $type === 'Increase'
+            ? [['account' => $invAcc, 'debit' => $total, 'credit' => 0, 'skip' => 0], ['account' => $ctrAcc, 'debit' => 0, 'credit' => $total, 'skip' => 0]]
+            : [['account' => $ctrAcc, 'debit' => $total, 'credit' => 0, 'skip' => 0], ['account' => $invAcc, 'debit' => 0, 'credit' => $total, 'skip' => 0]];
+        dt_journal_post($pdo, DT_PADJ_SOURCE, $adjId, $date, 'Product adjustment #' . $adjId . ' ' . $name . ' (' . $type . ')', $lines);
+
+        /* Stock; a NEW Increase also updates the weighted average unit cost. */
+        $avg = null;
+        if ($id === 0 && $type === 'Increase') {
+            $avg = dt_weighted_cost((int)$products[$pid]['stock'], (string)$products[$pid]['cost'], $qty, $total);
+        }
+        ksort($stock);
+        foreach ($stock as $k => $q) {
+            if ($k === $pid && $avg !== null) {
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q, `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['q' => $q, 'c' => dt_minor_to_decimal($avg, 2), 'id' => $k]);
+            } else {
+                dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => $q, 'id' => $k]);
+            }
+        }
+        dt_log_product($pdo, $id > 0 ? 'Update' : 'Add', 'Product adjustment ' . ($id > 0 ? 'updated' : 'added') . ': #' . $adjId . ' ' . $name . ' ' . $type . ' ' . $qty);
+
+        return ['success' => true, 'message' => 'Adjustment #' . $adjId . ($id > 0 ? ' updated.' : ' saved.'), 'id' => $adjId];
+    });
+}
+
+/** Delete an adjustment: its stock effect is reversed and its journal entry removed. */
+function dt_act_padjdelete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $s = BF_PRODUCTS;
+        $a = dt_q($pdo, 'SELECT productid, adjustmenttype, quantity FROM productadjustments WHERE productadjustmentid = :i FOR UPDATE', ['i' => $id])->fetch();
+        if (!is_array($a)) {
+            throw new DtFail('Adjustment not found.');
+        }
+        $pr    = dt_lock_product_v2($pdo, (int)$a['productid']);
+        $stock = (int)$pr['stock'] + ((string)$a['adjustmenttype'] === 'Increase' ? -(int)$a['quantity'] : (int)$a['quantity']);
+        if ($stock < 0) {
+            throw new DtFail('Cannot delete: units of ' . $pr['name'] . ' from this adjustment were already sold or used.', true);
+        }
+        if ($stock > DT_MAX_STOCK) {
+            throw new DtFail('Cannot delete: ' . $pr['name'] . ' stock would exceed ' . number_format(DT_MAX_STOCK) . '.', true);
+        }
+        dt_journal_delete($pdo, DT_PADJ_SOURCE, $id);
+        dt_q($pdo, 'DELETE FROM productadjustments WHERE productadjustmentid = :i', ['i' => $id]);
+        dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => $stock, 'id' => (int)$a['productid']]);
+        dt_log_product($pdo, 'Delete', 'Product adjustment deleted: #' . $id . ' ' . $pr['name'] . ' ' . $a['adjustmenttype'] . ' ' . $a['quantity']);
+
+        return ['success' => true, 'message' => 'Adjustment #' . $id . ' deleted.'];
+    });
+}
+
+/** Modals: adjustments list and the adjustment form. */
+function dt_modal_padj(): void
+{
+    ?>
+  <div class="modal fade" id="padjListModal" tabindex="-1" role="dialog" aria-labelledby="padjListTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="padjListTitle">Product Adjustments</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <button type="button" class="btn btn-primary btn-sm" id="btnPadjNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Adjustment</button>
+            <span class="helper-line ml-2">Increase adds stock (found or counted extra). Decrease removes stock (damaged, expired, lost).</span>
+          </div>
+          <table id="padjTable" class="table table-hover table-bordered">
+            <thead><tr><th>#</th><th>Date</th><th>Product</th><th>Type</th><th>Quantity</th><th>Unit Cost</th><th>Total Cost</th><th>Reason</th><th class="text-center">Action</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal fade" id="padjModal" tabindex="-1" role="dialog" aria-labelledby="padjModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="padjForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="padjModalTitle">New Product Adjustment</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="form-group">
+              <label for="paProduct">Product <span class="req">*</span></label>
+              <select class="form-control" id="paProduct" required><option value="">Select product</option></select>
+              <div class="invalid-feedback">Product is required.</div>
+              <div class="helper-line" id="paHelp" aria-live="polite"></div>
+            </div>
+            <div class="form-group">
+              <label for="paType">Type <span class="req">*</span></label>
+              <select class="form-control" id="paType" required>
+                <option value="">Select type</option><option value="Increase">Increase</option><option value="Decrease">Decrease</option>
+              </select>
+              <div class="invalid-feedback">Select the adjustment type.</div>
+            </div>
+            <div class="form-group">
+              <label for="paDate">Date <span class="req">*</span></label>
+              <input type="date" class="form-control" id="paDate" required>
+              <div class="invalid-feedback">Adjustment date must be a valid date.</div>
+            </div>
+            <div class="form-group">
+              <label for="paQty">Quantity (sales units) <span class="req">*</span></label>
+              <input type="number" class="form-control" id="paQty" min="1" max="<?= DT_MAX_STOCK ?>" step="1" inputmode="numeric">
+              <div class="invalid-feedback">Quantity must be a whole number greater than 0.</div>
+            </div>
+            <div class="form-group">
+              <label for="paCost">Unit Cost ($)</label>
+              <input type="number" class="form-control" id="paCost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00">
+              <div class="invalid-feedback">Unit cost must be 0 or more, with up to 2 decimals.</div>
+            </div>
+            <div class="form-group">
+              <label for="paTotal">Total Cost</label>
+              <input type="text" class="form-control" id="paTotal" value="$0.00" readonly tabindex="-1">
+            </div>
+            <div class="form-group">
+              <label for="paReason">Reason <span class="req">*</span></label>
+              <input type="text" class="form-control" id="paReason" maxlength="100" list="paReasons" placeholder="e.g. Damaged, Expired, Count correction">
+              <datalist id="paReasons"><option value="Damaged"></option><option value="Expired"></option><option value="Spillage"></option><option value="Theft or loss"></option><option value="Count correction"></option><option value="Found stock"></option></datalist>
+              <div class="invalid-feedback">Reason is required.</div>
+            </div>
+            <div class="form-group">
+              <label for="paNote">Note</label>
+              <input type="text" class="form-control" id="paNote" maxlength="<?= DT_MAX_NOTE ?>">
+              <div class="invalid-feedback">Note is too long.</div>
+            </div>
+            <div class="form-group">
+              <label for="paInv" id="paInvLbl">Inventory Account <span class="req">*</span></label>
+              <select class="form-control" id="paInv"><option value="">Select account</option></select>
+              <div class="invalid-feedback">Select the inventory account.</div>
+            </div>
+            <div class="form-group">
+              <label for="paCtr" id="paCtrLbl">Gain / Loss Account <span class="req">*</span></label>
+              <select class="form-control" id="paCtr"><option value="">Select type first</option></select>
+              <div class="invalid-feedback">Select the gain or loss account.</div>
+            </div>
+          </div>
+          <p class="helper-line">Increase: Debit Inventory, Credit Gain. Decrease: Debit Loss, Credit Inventory (at the current unit cost). No entry is written when the total is 0.</p>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSavePadj"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
 /* ---------- Sale rules (products) ---------- */
 
 /** One invoice row with customer and totals computed in SQL. Shared by the list, the invoice, the return and the refund. */
@@ -4166,6 +4526,11 @@ function dt_handle_post(): never
         'refundlookups'   => 'dt_act_refundlookups_v2',
         'refundsave'      => 'dt_act_refundsave_v2',
         'invoicedelete'   => 'dt_act_invoicedelete_v2',
+        'padjlookups'     => 'dt_act_padjlookups',
+        'padjlist'        => 'dt_act_padjlist',
+        'padjget'         => 'dt_act_padjget',
+        'padjsave'        => 'dt_act_padjsave',
+        'padjdelete'      => 'dt_act_padjdelete',
     ];
     $action = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
@@ -5975,6 +6340,7 @@ function dt_view_list(): void
                     <button type="button" class="btn btn-info btn-sm" id="btnSales"><i class="fas fa-file-invoice-dollar mr-1" aria-hidden="true"></i> Sales</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnQuotation"><i class="fas fa-file-alt mr-1" aria-hidden="true"></i> Make Quotation</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnQuotations"><i class="fas fa-list-alt mr-1" aria-hidden="true"></i> Quotations</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnAdjustments"><i class="fas fa-sliders-h mr-1" aria-hidden="true"></i> Adjustments</button>
                     <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Product</button>
                   </div>
                 </div>
@@ -6929,6 +7295,7 @@ dt_modal_refund();
 dt_modal_invoicedelete();
 dt_modal_delete();
 dt_modal_quotation_v3();
+dt_modal_padj();
 
 $cfg       = ['csrf' => $csrf, 'self' => 'products.php', 'maxStock' => DT_MAX_STOCK, 'maxLines' => DT_MAX_LINES, 'farm' => $co['name'], 'logo' => $co['logo'] !== '' ? $co['logo'] : $logoUrl, 'phone' => $co['phone'], 'email' => $co['email'], 'address' => $co['address']];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
@@ -9211,6 +9578,174 @@ $n         = dt_n();
         }
         return prevSaValidate();
     };
+})();
+</script>
+<style nonce="<?= $n ?>">
+#padjTable { width: 100% !important; font-size: 14px; }
+#padjTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); font-weight: 600; }
+#padjTable td { vertical-align: middle; padding: .5rem .4rem; }
+#padjTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#padjTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; }
+#paTotal, #paCost[readonly] { background: var(--surface); font-weight: 600; text-align: right; }
+</style>
+<script nonce="<?= $n ?>">
+/* ===================== Product Adjustments: list, new, edit, delete ===================== */
+(function () {
+    'use strict';
+    var PA = { products: [], accounts: { inventory: [], Increase: [], Decrease: [] } }, PPA = {};
+    var listDT = null, editId = 0, saving = false, opening = false;
+    var PA_MAP = { productid: '#paProduct', adjustmenttype: '#paType', adjustmentdate: '#paDate', quantity: '#paQty', unitcost: '#paCost',
+                   reason: '#paReason', note: '#paNote', inventoryaccountid: '#paInv', counteraccountid: '#paCtr' };
+
+    function opts(list, ph) {
+      var h = '<option value="">' + esc(ph) + '</option>';
+      $.each(list || [], function (i, r) { h += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+      return h;
+    }
+    function setSel(sel, v) { $(sel).val(Number(v) > 0 ? String(v) : ''); if ($(sel).val() === null) { $(sel).val(''); } }
+
+    function setCounter(keep) {
+      var t = $('#paType').val();
+      $('#paCtr').html(opts(PA.accounts[t] || [], t === 'Decrease' ? 'Select loss account' : (t === 'Increase' ? 'Select gain account' : 'Select type first')));
+      setSel('#paCtr', keep);
+      $('#paCtrLbl').html((t === 'Decrease' ? 'Loss Account (Expense, Debit)' : (t === 'Increase' ? 'Gain Account (Revenue, Credit)' : 'Gain / Loss Account')) + ' <span class="req">*</span>');
+      $('#paInvLbl').html('Inventory Account ' + (t === 'Increase' ? '(Debit)' : (t === 'Decrease' ? '(Credit)' : '')) + ' <span class="req">*</span>');
+    }
+
+    function fill(d) {
+      PA = d; PPA = {};
+      var h = '<option value="">Select product</option>';
+      $.each(d.products, function (i, r) { PPA[String(r.productid)] = r; h += '<option value="' + Number(r.productid) + '">' + esc(r.name) + '</option>'; });
+      $('#paProduct').html(h);
+      $('#paInv').html(opts(d.accounts.inventory, 'Select account'));
+      setCounter('');
+    }
+
+    function recalc() {
+      var p = PPA[String($('#paProduct').val() || '')], t = $('#paType').val(), q = $.trim($('#paQty').val()), dec = t === 'Decrease';
+      $('#paCost').prop('readonly', dec);
+      if (dec) { $('#paCost').val(p ? p.unitcost : '0.00'); }
+      var c = $.trim($('#paCost').val());
+      var total = (RE_INT.test(q) && RE_PRICE.test(c)) ? BigInt(q) * toMinor(c, 2) : 0n;
+      $('#paTotal').val(minorMoney(total));
+      $('#paHelp').text(p ? 'On hand: ' + fmtInt(p.quantity) + ' ' + p.salesunit + (dec ? '. Uses the current unit cost.' : '') : '');
+    }
+
+    $('#paProduct').on('change', function () { $(this).removeClass('is-invalid'); if ($('#paType').val() === 'Increase' && !editId) { var p = PPA[String($(this).val() || '')]; $('#paCost').val(p ? p.unitcost : '0.00'); } recalc(); });
+    $('#paType').on('change', function () {
+      $(this).removeClass('is-invalid');
+      var p = PPA[String($('#paProduct').val() || '')];
+      if ($(this).val() === 'Increase') { $('#paCost').val(p ? p.unitcost : '0.00'); }
+      setCounter(''); recalc();
+    });
+    $('#paQty, #paCost').on('input change', function () { $(this).removeClass('is-invalid'); recalc(); });
+    $('#paDate, #paReason, #paNote, #paInv, #paCtr').on('input change', function () { $(this).removeClass('is-invalid'); });
+    $('#padjModal').on('shown.bs.modal', function () { $('#paProduct').trigger('focus'); });
+
+    function reset() {
+      $('#padjForm')[0].reset(); clr('#padjForm');
+      $('#paCost').prop('readonly', false).val('0.00');
+      saving = false; $('#btnSavePadj').prop('disabled', false);
+    }
+
+    function openNew() {
+      if (opening) { return; }
+      opening = true;
+      api({ action: 'padjlookups' }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        editId = 0; reset(); fill(res.data);
+        $('#padjModalTitle').text('New Product Adjustment');
+        $('#paDate').val(ymd(new Date()));
+        if (PA.accounts.inventory.length === 1) { setSel('#paInv', PA.accounts.inventory[0].accountid); }
+        recalc();
+        showOnly('#padjModal');
+      }).always(function () { opening = false; });
+    }
+
+    function openEdit(id) {
+      if (opening) { return; }
+      opening = true;
+      api({ action: 'padjget', id: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        var a = res.data.adj;
+        editId = id; reset(); fill(res.data);
+        $('#padjModalTitle').text('Edit Product Adjustment #' + id);
+        $('#paProduct').val(String(a.productid));
+        $('#paType').val(a.adjustmenttype);
+        setCounter(a.counteraccountid);
+        setSel('#paInv', a.inventoryaccountid);
+        $('#paDate').val(a.adjustmentdate); $('#paQty').val(a.quantity); $('#paCost').val(a.unitcost);
+        $('#paReason').val(a.reason); $('#paNote').val(a.note);
+        recalc();
+        showOnly('#padjModal');
+      }).always(function () { opening = false; });
+    }
+
+    $('#padjForm').on('submit', function (e) {
+      e.preventDefault();
+      if (saving) { return; }
+      clr('#padjForm');
+      var pid = $('#paProduct').val() || '', t = $('#paType').val() || '', p = PPA[String(pid)], q = $.trim($('#paQty').val()), c = $.trim($('#paCost').val()) || '0';
+      if (!pid) { mk($('#paProduct')); return; }
+      if (!t) { mk($('#paType')); return; }
+      if (!realDate($.trim($('#paDate').val()))) { mk($('#paDate')); return; }
+      if (!RE_INT.test(q) || !/[1-9]/.test(q) || Number(q) > CFG.maxStock) { mk($('#paQty'), 'Quantity must be a whole number from 1 to ' + fmtInt(CFG.maxStock) + '.'); return; }
+      if (t === 'Decrease' && !editId && p && Number(q) > Number(p.quantity)) { mk($('#paQty'), 'Only ' + fmtInt(p.quantity) + ' of ' + p.name + ' available.'); return; }
+      if (t === 'Increase' && !RE_PRICE.test(c)) { mk($('#paCost')); return; }
+      if ($.trim($('#paReason').val()) === '') { mk($('#paReason')); return; }
+      if (!$('#paInv').val()) { mk($('#paInv')); return; }
+      if (!$('#paCtr').val()) { mk($('#paCtr')); return; }
+      saving = true; $('#btnSavePadj').prop('disabled', true);
+      var ok = false;
+      api({ action: 'padjsave', id: editId, productid: pid, adjustmenttype: t, quantity: q, unitcost: c, adjustmentdate: $.trim($('#paDate').val()),
+            reason: $.trim($('#paReason').val()), note: $.trim($('#paNote').val()), inventoryaccountid: $('#paInv').val(), counteraccountid: $('#paCtr').val() })
+        .done(function (res) {
+          if (res.success) { ok = true; toastr.success(res.message); afterChange(); showOnly('#padjListModal'); return; }
+          if (PA_MAP[res.field]) { mk($(PA_MAP[res.field]), res.message); }
+          toastr.error(res.message);
+        }).always(function () { saving = false; if (!ok) { $('#btnSavePadj').prop('disabled', false); } });
+    });
+
+    /* ---------- List ---------- */
+    function actions(r) {
+      var n = Number(r.id);
+      return '<button type="button" class="btn btn-secondary act-btn btn-pa-edit" data-id="' + n + '" title="Edit adjustment" aria-label="Edit adjustment #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+             '<button type="button" class="btn btn-danger act-btn btn-pa-del" data-id="' + n + '" title="Delete adjustment" aria-label="Delete adjustment #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initList() {
+      listDT = $('#padjTable').DataTable({
+        ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'padjlist'; d.csrf_token = CSRF; }, cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The adjustments list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); } },
+        columns: [
+          { data: 'id' }, { data: 'adjustmentdate', className: 'text-nowrap' },
+          { data: 'name', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          { data: 'adjustmenttype', render: function (d, t) { return t === 'display' ? '<span class="badge ' + (d === 'Increase' ? 'st-active' : 'st-expired') + '">' + esc(d) + '</span>' : d; } },
+          { data: 'quantity', className: 'text-right text-nowrap', render: function (d, t, r) { return t === 'display' ? esc(fmtInt(d) + ' ' + r.unit) : d; } },
+          moneyCol('unitcost'), moneyCol('totalcost'),
+          { data: 'reason', render: function (d, t) { return t === 'display' ? esc(d) : d; } },
+          { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, t, r) { return actions(r); } }
+        ],
+        order: [[0, 'desc']], pageLength: 10, lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+        dom: "<'dt-top'<'dt-len'l><'dt-find'f>><'table-scroll'tr><'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+        language: { search: 'Search:', searchPlaceholder: 'Search adjustments...', emptyTable: 'No adjustments found' }
+      });
+    }
+    $('#btnAdjustments').on('click', function () { showOnly('#padjListModal'); });
+    $('#padjListModal').on('shown.bs.modal', function () {
+      if (!listDT) { initList(); return; }
+      listDT.ajax.reload(null, false); listDT.columns.adjust();
+    });
+    $('#btnPadjNew').on('click', openNew);
+    $('#padjTable tbody').on('click', '.btn-pa-edit', function () { openEdit(Number($(this).attr('data-id'))); });
+    $('#padjTable tbody').on('click', '.btn-pa-del', function () {
+      var d = listDT.row($(this).closest('tr')).data();
+      if (!window.confirm('Delete adjustment #' + d.id + ' (' + d.name + ' ' + d.adjustmenttype + ' ' + d.quantity + ')? The stock goes back and its journal entry is removed.')) { return; }
+      var $b = $(this).prop('disabled', true);
+      api({ action: 'padjdelete', id: d.id }).done(function (res) {
+        if (res.success) { toastr.success(res.message); afterChange(); listDT.ajax.reload(null, false); }
+        else if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); }
+      }).always(function () { $b.prop('disabled', false); });
+    });
 })();
 </script>
 <!-- end of pages/products.php -->
