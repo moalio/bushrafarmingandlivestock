@@ -15,7 +15,8 @@ declare(strict_types=1);
  * Remaining value = assets.amount - SUM(assetadjustments.amount), never stored, never below 0, compared in integer cents.
  * This page NEVER touches the accounts table or any cash / bank balance. It writes ONLY to assets, assetadjustments and activitylogs.
  *
- * One page, three tabs, POST (AJAX, JSON) actions: list, asset_options, save_asset, delete_asset,
+ * One page, four tabs: Assets, Depreciation, Supply (read-only list of the Supply assets), Supply Adjustments.
+ * POST (AJAX, JSON) actions: list, asset_options, save_asset, delete_asset,
  * save_adjustment, delete_adjustment. Lock order is always: the asset row first, then the adjustment row.
  * Same shell as pages/shareholders.php.
  *
@@ -38,6 +39,7 @@ if (!defined('DT_ALLOW_CDN')) {
 
 const DT_MAX_NAME   = 150;
 const DT_MAX_DESC   = 255;
+const DT_MAX_TYPE   = 50;
 const DT_MAX_AMOUNT = 1000000000;
 const DT_MAX_PAGE   = 1000;
 
@@ -52,6 +54,230 @@ const DT_ASSET_CLASSES = ['Current', 'Fixed'];
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
+
+/**
+ * Read and validate the depreciation and account fields of the posted asset.
+ *
+ * @throws DtFail On invalid input.
+ */
+function dt_read_asset_extra(string $type, float $amount): array
+{
+    $raw = $type === 'Supply' ? '' : trim((string)($_POST['salvagevalue'] ?? ''));
+    $raw = $raw === '' ? '0' : $raw;
+    if (!is_numeric($raw) || !is_finite((float)$raw) || (float)$raw < 0) {
+        throw new DtFail('Salvage value must be 0 or more.', false, 'salvagevalue');
+    }
+    $salvage = round((float)$raw, 2);
+    if (dt_cents($salvage) > dt_cents($amount)) {
+        throw new DtFail('Salvage value cannot be above the historical cost.', false, 'salvagevalue');
+    }
+
+    $lifeRaw = $type === 'Supply' ? '' : trim((string)($_POST['usefullife'] ?? ''));
+    $life    = null;
+    if ($lifeRaw !== '') {
+        if (!ctype_digit($lifeRaw) || (int)$lifeRaw < 1 || (int)$lifeRaw > 1200) {
+            throw new DtFail('Useful life must be a whole number from 1 to 1200.', false, 'usefullife');
+        }
+        $life = (int)$lifeRaw;
+    } elseif ($type === 'Equipment') {
+        throw new DtFail('Useful life is required for Equipment.', false, 'usefullife');
+    }
+
+    $period = (string)($_POST['depreciationperiod'] ?? 'Yearly');
+    if (!in_array($period, ['Yearly', 'Monthly'], true)) {
+        throw new DtFail('Select a valid depreciation period.');
+    }
+
+    $debit  = max(0, (int)($_POST['debitaccountid'] ?? 0));
+    $credit = max(0, (int)($_POST['creditaccountid'] ?? 0));
+    if ($debit === 0) {
+        throw new DtFail('Select the debit account.', false, 'debitaccountid');
+    }
+    if ($credit === 0) {
+        throw new DtFail('Select the credit account.', false, 'creditaccountid');
+    }
+    if ($debit === $credit) {
+        throw new DtFail('Debit and credit accounts must be different.', false, 'creditaccountid');
+    }
+
+    return ['salvage' => $salvage, 'life' => $life, 'period' => $period, 'debit' => $debit, 'credit' => $credit];
+}
+
+/**
+ * Save the depreciation and account fields. Call inside the asset transaction, after the asset row is written.
+ *
+ * @throws DtFail When an account is missing or deactivated.
+ */
+function dt_save_asset_extra(PDO $pdo, int $assetId, array $d): void
+{
+    $old = dt_q($pdo, 'SELECT debitaccountid, creditaccountid FROM assets WHERE assetid = :id', ['id' => $assetId])->fetch();
+
+    foreach (['debitaccountid' => $d['debit'], 'creditaccountid' => $d['credit']] as $field => $accountId) {
+        $status = dt_q($pdo, 'SELECT status FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetchColumn();
+        // A deactivated account is allowed only when the asset already uses it.
+        if ($status === false || ($status !== 'ON' && (int)($old[$field] ?? 0) !== $accountId)) {
+            throw new DtFail('Select an active account.', false, $field);
+        }
+    }
+
+    dt_q(
+        $pdo,
+        'UPDATE assets SET salvagevalue = :s, usefullife = :l, depreciationperiod = :p, debitaccountid = :dr, creditaccountid = :cr WHERE assetid = :id',
+        ['s' => dt_f2($d['salvage']), 'l' => $d['life'], 'p' => $d['period'], 'dr' => $d['debit'], 'cr' => $d['credit'], 'id' => $assetId]
+    );
+}
+
+/** Read and validate the depreciation fields of the posted adjustment. */
+function dt_read_depreciation_extra(): array
+{
+    $period = (string)($_POST['depreciationperiod'] ?? '');
+    if (!in_array($period, ['Monthly', 'Yearly'], true)) {
+        throw new DtFail('Select Monthly or Yearly.', false, 'depreciationperiod');
+    }
+    $count = trim((string)($_POST['periodcount'] ?? ''));
+    if (!ctype_digit($count) || (int)$count < 1 || (int)$count > 1200) {
+        throw new DtFail('Enter the number of months or years.', false, 'periodcount');
+    }
+    $debit  = max(0, (int)($_POST['debitaccountid'] ?? 0));
+    $credit = max(0, (int)($_POST['creditaccountid'] ?? 0));
+    if ($debit === 0) {
+        throw new DtFail('Select the debit account.', false, 'debitaccountid');
+    }
+    if ($credit === 0 || $credit === $debit) {
+        throw new DtFail('Select a different credit account.', false, 'creditaccountid');
+    }
+
+    return ['period' => $period, 'count' => (int)$count, 'debit' => $debit, 'credit' => $credit];
+}
+
+/** Depreciation amount for the chosen duration. Call inside the transaction, after the asset is locked. */
+function dt_depreciation_amount(PDO $pdo, array $asset, array $d, int $remainCents): float
+{
+    $info = dt_q(
+        $pdo,
+        'SELECT usefullife, depreciationperiod FROM assets WHERE assetid = :id',
+        ['id' => (int)$asset['assetid']]
+    )->fetch();
+    $lifeMonths = (int)($info['usefullife'] ?? 0) * (($info['depreciationperiod'] ?? '') === 'Yearly' ? 12 : 1);
+    if ($lifeMonths <= 0) {
+        throw new DtFail('Set the useful life of this asset first.', false, 'assetid');
+    }
+    if ($remainCents <= 0) {
+        throw new DtFail('This asset is already fully depreciated.', false, 'assetid');
+    }
+    $months = $d['count'] * ($d['period'] === 'Yearly' ? 12 : 1);
+    $cents  = (int)round((dt_cents($asset['amount']) - dt_cents($asset['salvagevalue'])) * $months / $lifeMonths);
+    // The last entry takes the whole balance, including rounding leftovers.
+    if ($remainCents - $cents <= $lifeMonths) {
+        $cents = $remainCents;
+    }
+    if ($cents <= 0) {
+        throw new DtFail('The depreciation amount is zero.', false, 'periodcount');
+    }
+
+    return $cents / 100;
+}
+
+/** Remove the journal entry of a depreciation (its lines are deleted by cascade). */
+function dt_remove_depreciation_journal(PDO $pdo, int $adjustmentId): void
+{
+    dt_q(
+        $pdo,
+        "DELETE FROM journalentries WHERE sourcetype = 'assetdepreciation' AND sourceid = :id",
+        ['id' => $adjustmentId]
+    );
+}
+
+/** Save the depreciation fields and post Debit / Credit. Call inside the adjustment transaction. */
+function dt_save_depreciation(PDO $pdo, int $adjustmentId, array $d, string $assetName): void
+{
+    $old = dt_q(
+        $pdo,
+        'SELECT debitaccountid, creditaccountid FROM assetadjustments WHERE adjustmentid = :id',
+        ['id' => $adjustmentId]
+    )->fetch();
+
+    $checks = ['debitaccountid' => [$d['debit'], 'Expense'], 'creditaccountid' => [$d['credit'], 'Assets']];
+    foreach ($checks as $field => [$accountId, $type]) {
+        $acc = dt_q($pdo, 'SELECT accounttype, status FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
+        if (!$acc || $acc['accounttype'] !== $type
+            || ($acc['status'] !== 'ON' && (int)($old[$field] ?? 0) !== $accountId)) {
+            throw new DtFail('Select an active ' . $type . ' account.', false, $field);
+        }
+    }
+
+    dt_q(
+        $pdo,
+        'UPDATE assetadjustments SET depreciationperiod = :p, periodcount = :c, debitaccountid = :dr, creditaccountid = :cr WHERE adjustmentid = :id',
+        ['p' => $d['period'], 'c' => $d['count'], 'dr' => $d['debit'], 'cr' => $d['credit'], 'id' => $adjustmentId]
+    );
+
+    dt_remove_depreciation_journal($pdo, $adjustmentId);
+    dt_q(
+        $pdo,
+        "INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount)
+         VALUES (:dt, 'assetdepreciation', :id, :d, :m)",
+        [
+            'dt' => $d['date'], 'id' => $adjustmentId, 'm' => dt_f2($d['amount']),
+            'd'  => mb_substr('Depreciation #' . $adjustmentId . ' ' . $assetName . ' - ' . $d['desc'], 0, 255),
+        ]
+    );
+    $entryId = (int)$pdo->lastInsertId();
+
+    foreach ([[$d['debit'], $d['amount'], 0.0], [$d['credit'], 0.0, $d['amount']]] as [$accountId, $dr, $cr]) {
+        dt_q(
+            $pdo,
+            'INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:e, :a, :dr, :cr, 0)',
+            ['e' => $entryId, 'a' => $accountId, 'dr' => dt_f2($dr), 'cr' => dt_f2($cr)]
+        );
+    }
+}
+
+/** Options of one account type for the depreciation form (active, plus already used). */
+function dt_typed_account_options(string $type): string
+{
+    $rows = dt_q(
+        dt_pdo(),
+        "SELECT accountid, code, accountname FROM accounts
+          WHERE accounttype = :t
+            AND (status = 'ON'
+                 OR accountid IN (SELECT debitaccountid FROM assetadjustments WHERE debitaccountid IS NOT NULL)
+                 OR accountid IN (SELECT creditaccountid FROM assetadjustments WHERE creditaccountid IS NOT NULL))
+       ORDER BY code",
+        ['t' => $type]
+    )->fetchAll();
+
+    $html = '<option value="">Select account</option>';
+    foreach ($rows as $r) {
+        $html .= '<option value="' . (int)$r['accountid'] . '">' . dt_e($r['code'] . ' - ' . $r['accountname']) . '</option>';
+    }
+
+    return $html;
+}
+
+/** Account options for the asset form: active accounts plus those already used by an asset. */
+function dt_account_options(): string
+{
+    static $html = null;
+    if ($html !== null) {
+        return $html;
+    }
+    $rows = dt_q(
+        dt_pdo(),
+        "SELECT accountid, code, accountname FROM accounts
+          WHERE status = 'ON'
+             OR accountid IN (SELECT debitaccountid FROM assets WHERE debitaccountid IS NOT NULL)
+             OR accountid IN (SELECT creditaccountid FROM assets WHERE creditaccountid IS NOT NULL)
+       ORDER BY code"
+    )->fetchAll();
+
+    $html = '<option value="">Select account</option>';
+    foreach ($rows as $r) {
+        $html .= '<option value="' . (int)$r['accountid'] . '">' . dt_e($r['code'] . ' - ' . $r['accountname']) . '</option>';
+    }
+
+    return $html;
+}
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
 final class DtFail extends RuntimeException
@@ -488,8 +714,17 @@ function dt_read_asset_input(): array
     if (mb_strlen($name) > DT_MAX_NAME) {
         throw new DtFail('The asset name is too long (maximum ' . DT_MAX_NAME . ' characters).', false, 'name');
     }
-    if (!in_array($type, DT_ASSET_TYPES, true)) {
-        throw new DtFail('Select a valid type.', false, 'assettype');
+    if ($type === '') {
+        throw new DtFail('Type is required.', false, 'assettype');
+    }
+    if (mb_strlen($type) > DT_MAX_TYPE) {
+        throw new DtFail('The type is too long (maximum ' . DT_MAX_TYPE . ' characters).', false, 'assettype');
+    }
+    foreach (DT_ASSET_TYPES as $knownType) {            // "equipment" / "SUPPLY" => "Equipment" / "Supply"
+        if (strcasecmp($type, $knownType) === 0) {
+            $type = $knownType;
+            break;
+        }
     }
     if (!in_array($class, DT_ASSET_CLASSES, true)) {
         throw new DtFail('Select a valid class (Current or Fixed).', false, 'assetclass');
@@ -499,7 +734,8 @@ function dt_read_asset_input(): array
     }
     $amount = dt_read_amount($_POST['amount'] ?? '');
 
-    return ['id' => $id, 'name' => $name, 'type' => $type, 'class' => $class, 'date' => $date, 'amount' => $amount];
+    return ['id' => $id, 'name' => $name, 'type' => $type, 'class' => $class, 'date' => $date, 'amount' => $amount]
+        + dt_read_asset_extra($type, $amount);
 }
 
 /**
@@ -534,7 +770,8 @@ function dt_read_adjustment_input(): array
         throw new DtFail('A valid date is required.', false, 'adjustmentdate');
     }
 
-    return ['id' => $id, 'type' => $type, 'asset' => $asset, 'amount' => $amount, 'desc' => $desc, 'date' => $date];
+    return ['id' => $id, 'type' => $type, 'asset' => $asset, 'amount' => $amount, 'desc' => $desc, 'date' => $date]
+        + ($type === 'Depreciation' ? dt_read_depreciation_extra() : []);
 }
 
 /**
@@ -549,7 +786,7 @@ function dt_lock_asset(PDO $pdo, int $assetId): ?array
 {
     $row = dt_q(
         $pdo,
-        'SELECT assetid, name, assettype, assetclass, amount, assetdate FROM assets WHERE assetid = :id FOR UPDATE',
+        'SELECT assetid, name, assettype, assetclass, amount, assetdate, salvagevalue FROM assets WHERE assetid = :id FOR UPDATE',
         ['id' => $assetId]
     )->fetch();
 
@@ -660,14 +897,15 @@ function dt_read_table_input(): array
 }
 
 /**
- * List the assets with their remaining value.
+ * List the assets with their remaining value (optionally only the assets of one type).
  *
- * @param PDO                 $pdo Connection.
- * @param array<string,mixed> $in  Output of dt_read_table_input().
+ * @param PDO                 $pdo       Connection.
+ * @param array<string,mixed> $in        Output of dt_read_table_input().
+ * @param string|null         $assetType Asset type to keep (whitelisted by the caller), null = every asset.
  *
  * @return array<string,mixed> Payload.
  */
-function dt_list_assets(PDO $pdo, array $in): array
+function dt_list_assets(PDO $pdo, array $in, ?string $assetType = null): array
 {
     // Remaining value as one SQL expression (no placeholders inside, so it can be repeated in the search and the order).
     $rem = 'GREATEST(a.amount - COALESCE((SELECT SUM(j.amount) FROM assetadjustments j WHERE j.assetid = a.assetid), 0), 0)';
@@ -678,28 +916,41 @@ function dt_list_assets(PDO $pdo, array $in): array
     ];
     $orderSql = isset($orderMap[$in['col']]) ? $orderMap[$in['col']] . ' ' . $in['dir'] . ', a.assetid DESC' : 'a.assetid DESC';
 
-    $recordsTotal = (int)dt_q($pdo, 'SELECT COUNT(*) FROM assets')->fetchColumn();
+    // Fixed filter (asset type) and, when the user types in the search box, the search filter.
+    $conds      = [];
+    $baseParams = [];
+    if ($assetType !== null) {
+        $conds[]              = 'a.assettype = :atype';
+        $baseParams['atype']  = $assetType;
+    }
 
-    $where  = '';
-    $params = [];
+    $recordsTotal = (int)dt_q(
+        $pdo,
+        'SELECT COUNT(*) FROM assets a' . ($conds ? ' WHERE ' . implode(' AND ', $conds) : ''),
+        $baseParams
+    )->fetchColumn();
+
+    $params = $baseParams;
     if ($in['search'] !== '') {
         $like    = '%' . addcslashes($in['search'], '\\%_') . '%';
         $likeNum = '%' . addcslashes(str_replace(',', '', $in['search']), '\\%_') . '%';
-        $where   = " WHERE (CAST(a.assetid AS CHAR) LIKE :s1
+        $conds[] = "(CAST(a.assetid AS CHAR) LIKE :s1
                         OR a.name LIKE :s2
                         OR a.assettype LIKE :s3
                         OR a.assetclass LIKE :s7
                         OR CAST(a.assetdate AS CHAR) LIKE :s4
                         OR CAST(ROUND(a.amount, 2) AS CHAR) LIKE :s5
                         OR CAST(ROUND({$rem}, 2) AS CHAR) LIKE :s6)";
-        $params  = ['s1' => $like, 's2' => $like, 's3' => $like, 's7' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $likeNum];
+        $params += ['s1' => $like, 's2' => $like, 's3' => $like, 's7' => $like, 's4' => $like, 's5' => $likeNum, 's6' => $likeNum];
     }
+    $where = $conds ? ' WHERE ' . implode(' AND ', $conds) : '';
 
     $recordsFiltered = (int)dt_q($pdo, "SELECT COUNT(*) FROM assets a{$where}", $params)->fetchColumn();
 
     $rows = dt_q(
         $pdo,
-        "SELECT a.assetid, a.name, a.assettype, a.assetclass, a.assetdate, a.amount, {$rem} AS remaining
+        "SELECT a.assetid, a.name, a.assettype, a.assetclass, a.assetdate, a.amount, {$rem} AS remaining,
+                a.salvagevalue, a.usefullife, a.depreciationperiod, a.debitaccountid, a.creditaccountid
            FROM assets a{$where}
        ORDER BY {$orderSql}" . $in['limit'],
         $params
@@ -712,6 +963,11 @@ function dt_list_assets(PDO $pdo, array $in): array
             'name'       => (string)($r['name'] ?? ''),
             'assettype'  => (string)($r['assettype'] ?? ''),
             'assetclass' => (string)($r['assetclass'] ?? ''),
+            'salvagevalue'       => round((float)$r['salvagevalue'], 2),
+            'usefullife'         => $r['usefullife'] === null ? '' : (int)$r['usefullife'],
+            'depreciationperiod' => (string)$r['depreciationperiod'],
+            'debitaccountid'     => (int)($r['debitaccountid'] ?? 0),
+            'creditaccountid'    => (int)($r['creditaccountid'] ?? 0),
             'assetdate'  => (string)$r['assetdate'],
             'amount'     => round((float)$r['amount'], 2),
             'remaining'  => round((float)$r['remaining'], 2),
@@ -763,7 +1019,8 @@ function dt_list_adjustments(PDO $pdo, array $in, string $kind): array
 
     $rows = dt_q(
         $pdo,
-        "SELECT j.adjustmentid, j.assetid, j.description, j.amount, j.adjustmentdate, a.name AS assetname
+        "SELECT j.adjustmentid, j.assetid, j.description, j.amount, j.adjustmentdate, a.name AS assetname,
+                j.depreciationperiod, j.periodcount, j.debitaccountid, j.creditaccountid
            {$from} {$where}
        ORDER BY {$orderSql}" . $in['limit'],
         $params
@@ -778,6 +1035,10 @@ function dt_list_adjustments(PDO $pdo, array $in, string $kind): array
             'description'    => (string)($r['description'] ?? ''),
             'amount'         => round((float)$r['amount'], 2),
             'adjustmentdate' => (string)$r['adjustmentdate'],
+            'depreciationperiod' => (string)($r['depreciationperiod'] ?? ''),
+            'periodcount'        => (string)($r['periodcount'] ?? ''),
+            'debitaccountid'     => (int)($r['debitaccountid'] ?? 0),
+            'creditaccountid'    => (int)($r['creditaccountid'] ?? 0),
         ];
     }
 
@@ -788,7 +1049,8 @@ function dt_list_adjustments(PDO $pdo, array $in, string $kind): array
 }
 
 /**
- * List assets or adjustments (DataTables server-side). The kind is whitelisted: anything else means assets.
+ * List assets, Supply assets or adjustments (DataTables server-side). The kind is whitelisted:
+ * an adjustment type lists its adjustments, "supply_assets" lists the Supply assets, anything else lists every asset.
  *
  * @param PDO $pdo Connection.
  *
@@ -799,7 +1061,14 @@ function dt_act_list(PDO $pdo): array
     $kind = (string)($_POST['kind'] ?? 'assets');
     $in   = dt_read_table_input();
 
-    return isset(DT_ADJ_TYPES[$kind]) ? dt_list_adjustments($pdo, $in, $kind) : dt_list_assets($pdo, $in);
+    if (isset(DT_ADJ_TYPES[$kind])) {
+        return dt_list_adjustments($pdo, $in, $kind);
+    }
+    if ($kind === 'supply_assets') {
+        return dt_list_assets($pdo, $in, 'Supply');
+    }
+
+    return dt_list_assets($pdo, $in);
 }
 
 /**
@@ -819,7 +1088,7 @@ function dt_act_asset_options(PDO $pdo): array
 
     $rows = dt_q(
         $pdo,
-        'SELECT a.assetid, a.name,
+        'SELECT a.assetid, a.name, a.salvagevalue, a.amount, a.usefullife, a.depreciationperiod,
                 GREATEST(a.amount - COALESCE((SELECT SUM(j.amount) FROM assetadjustments j
                                                WHERE j.assetid = a.assetid AND j.adjustmentid <> :ex), 0), 0) AS remaining
            FROM assets a
@@ -833,7 +1102,9 @@ function dt_act_asset_options(PDO $pdo): array
         $options[] = [
             'id'        => (int)$r['assetid'],
             'name'      => (string)($r['name'] ?? ''),
-            'remaining' => round((float)$r['remaining'], 2),
+            'remaining' => round(max(0, (float)$r['remaining'] - ($type === 'Depreciation' ? (float)$r['salvagevalue'] : 0)), 2),
+            'depreciable' => round((float)$r['amount'] - (float)$r['salvagevalue'], 2),
+            'lifemonths'  => (int)($r['usefullife'] ?? 0) * ($r['depreciationperiod'] === 'Yearly' ? 12 : 1),
         ];
     }
 
@@ -877,15 +1148,19 @@ function dt_act_save_asset(PDO $pdo): array
             if (dt_cents($d['amount']) < $usedCents) {
                 throw new DtFail('Amount cannot be lower than the adjustments already made (' . dt_money($usedCents / 100) . ').', false, 'amount');
             }
+            if ($d['type'] === 'Equipment' && $usedCents > 0 && dt_cents($d['amount']) - dt_cents($d['salvage']) < $usedCents) {
+                throw new DtFail('Depreciable amount cannot be lower than the depreciation already made (' . dt_money($usedCents / 100) . ').', false, 'salvagevalue');
+            }
             if ($count > 0 && $first !== '' && $d['date'] > $first) {
                 throw new DtFail('The asset date cannot be after its first adjustment (' . $first . ').', false, 'assetdate');
             }
 
             dt_q(
                 $pdo,
-                'UPDATE assets SET name = :n, assettype = :t, assetclass = :c, amount = :m, assetdate = :dt WHERE assetid = :id',
+                'UPDATE assets SET salvagevalue = 0, name = :n, assettype = :t, assetclass = :c, amount = :m, assetdate = :dt WHERE assetid = :id',
                 ['n' => $d['name'], 't' => $d['type'], 'c' => $d['class'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'id' => $d['id']]
             );
+            dt_save_asset_extra($pdo, $d['id'], $d);
             dt_log_asset($pdo, 'Update', 'Asset updated: ' . $text);
 
             return ['success' => true, 'message' => 'Asset updated successfully.'];
@@ -896,6 +1171,7 @@ function dt_act_save_asset(PDO $pdo): array
             'INSERT INTO assets (name, assettype, assetclass, amount, assetdate) VALUES (:n, :t, :c, :m, :dt)',
             ['n' => $d['name'], 't' => $d['type'], 'c' => $d['class'], 'm' => dt_f2($d['amount']), 'dt' => $d['date']]
         );
+        dt_save_asset_extra($pdo, (int)$pdo->lastInsertId(), $d);
         dt_log_asset($pdo, 'Add', 'Asset added: ' . $text);
 
         return ['success' => true, 'message' => 'Asset added successfully.'];
@@ -970,6 +1246,10 @@ function dt_act_save_adjustment(PDO $pdo): array
 
         // 3) remaining value in cents, leaving out the adjustment being edited
         $remainCents = dt_cents($asset['amount']) - dt_adjustment_total_cents($pdo, $d['asset'], $d['id']);
+        if ($d['type'] === 'Depreciation') {
+            $remainCents -= dt_cents($asset['salvagevalue']);
+            $d['amount'] = dt_depreciation_amount($pdo, $asset, $d, $remainCents);
+        }
         if (dt_cents($d['amount']) > $remainCents) {
             throw new DtFail('Amount exceeds the remaining value (' . dt_money(max(0, $remainCents) / 100) . ').', false, 'amount');
         }
@@ -990,6 +1270,9 @@ function dt_act_save_adjustment(PDO $pdo): array
                   WHERE adjustmentid = :id',
                 ['a' => $d['asset'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'd' => $d['desc'], 'id' => $d['id']]
             );
+            if ($d['type'] === 'Depreciation') {
+                dt_save_depreciation($pdo, $d['id'], $d, (string)$asset['name']);
+            }
             dt_log_asset($pdo, 'Update', $d['type'] . ' updated: ' . $text);
 
             return ['success' => true, 'message' => $label . ' updated successfully.'];
@@ -1001,6 +1284,9 @@ function dt_act_save_adjustment(PDO $pdo): array
              VALUES (:a, :t, :m, :dt, :d)',
             ['a' => $d['asset'], 't' => $d['type'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'd' => $d['desc']]
         );
+        if ($d['type'] === 'Depreciation') {
+            dt_save_depreciation($pdo, (int)$pdo->lastInsertId(), $d, (string)$asset['name']);
+        }
         dt_log_asset($pdo, 'Add', $d['type'] . ' added: ' . $text);
 
         return ['success' => true, 'message' => $label . ' added successfully.'];
@@ -1045,6 +1331,7 @@ function dt_act_delete_adjustment(PDO $pdo): array
         }
         $type = (string)$adj['adjustmenttype'];
 
+        dt_remove_depreciation_journal($pdo, $adjustmentId);
         dt_q($pdo, 'DELETE FROM assetadjustments WHERE adjustmentid = :id', ['id' => $adjustmentId]);
         dt_log_asset($pdo, 'Delete', $type . ' deleted: ' . dt_money($adj['amount']) . ' on ' . $asset['name']);
 
@@ -1539,7 +1826,8 @@ function dt_render_close(): void
  * ============================================================== */
 
 /**
- * Asset list card: header, tabs and the three tables.
+ * Asset list card: header, tabs and the four tables.
+ * Tab order: Assets, Depreciation, Supply (read-only), Supply Adjustments.
  *
  * @return void
  */
@@ -1570,18 +1858,21 @@ function dt_view_list(): void
               <div class="card-body">
                 <div class="card-head">
                   <h2 class="header-title">Asset List</h2>
-                  <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> <span id="btnAddText">New Asset</span></button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> <span id="btnAddText">Asset</span></button>
                 </div>
 
                 <ul class="nav nav-tabs compact-tabs" id="asTabs" role="tablist">
                   <li class="nav-item">
-                    <a class="nav-link active" id="tab-assets" data-toggle="tab" href="#assets" role="tab" aria-controls="assets" aria-selected="true">New Assets</a>
+                    <a class="nav-link active" id="tab-assets" data-toggle="tab" href="#assets" role="tab" aria-controls="assets" aria-selected="true">Assets</a>
                   </li>
                   <li class="nav-item">
-                    <a class="nav-link" id="tab-supply" data-toggle="tab" href="#supply" role="tab" aria-controls="supply" aria-selected="false">Supply Adjustment</a>
+                    <a class="nav-link" id="tab-depreciation" data-toggle="tab" href="#depreciation" role="tab" aria-controls="depreciation" aria-selected="false">Asset Depreciation</a>
                   </li>
                   <li class="nav-item">
-                    <a class="nav-link" id="tab-depreciation" data-toggle="tab" href="#depreciation" role="tab" aria-controls="depreciation" aria-selected="false">Depreciation</a>
+                    <a class="nav-link" id="tab-supply" data-toggle="tab" href="#supply" role="tab" aria-controls="supply" aria-selected="false">Supplies</a>
+                  </li>
+                  <li class="nav-item">
+                    <a class="nav-link" id="tab-supplyadj" data-toggle="tab" href="#supplyadj" role="tab" aria-controls="supplyadj" aria-selected="false">Supply Adjustments</a>
                   </li>
                 </ul>
 
@@ -1604,11 +1895,28 @@ function dt_view_list(): void
                       <tbody></tbody>
                     </table>
                   </div>
-                  <div class="tab-pane fade" id="supply" role="tabpanel" aria-labelledby="tab-supply">
-<?php $adjTable('tblSupply', 'supply'); ?>
-                  </div>
                   <div class="tab-pane fade" id="depreciation" role="tabpanel" aria-labelledby="tab-depreciation">
 <?php $adjTable('tblDepreciation', 'depreciation'); ?>
+                  </div>
+                  <div class="tab-pane fade" id="supply" role="tabpanel" aria-labelledby="tab-supply">
+                    <table id="tblSupply" data-key="supply" class="table table-hover table-bordered as-table">
+                      <thead>
+                        <tr>
+                          <th class="px60">#</th>
+                          <th>Asset</th>
+                          <th>Name</th>
+                          <th>Type</th>
+                          <th>Class</th>
+                          <th>Date</th>
+                          <th class="text-right">Amount</th>
+                          <th class="text-right">Remaining</th>
+                        </tr>
+                      </thead>
+                      <tbody></tbody>
+                    </table>
+                  </div>
+                  <div class="tab-pane fade" id="supplyadj" role="tabpanel" aria-labelledby="tab-supplyadj">
+<?php $adjTable('tblSupplyAdj', 'supplyadj'); ?>
                   </div>
                 </div>
               </div>
@@ -1654,12 +1962,13 @@ function dt_modal_asset(string $today): void
             </div>
             <div class="form-group col-md-6">
               <label for="aType">Type <span class="req">*</span></label>
-              <select class="form-control" id="aType" required aria-describedby="aTypeFb">
+              <input type="text" class="form-control" id="aType" maxlength="<?= DT_MAX_TYPE ?>" required aria-describedby="aTypeFb">
+              <select hidden disabled class="form-control" id="aTypeOldUnused">
                 <option value="">Select type</option>
                 <option value="Equipment">Equipment</option>
                 <option value="Supply">Supply</option>
               </select>
-              <div class="invalid-feedback" id="aTypeFb">Select a valid type.</div>
+              <div class="invalid-feedback" id="aTypeFb">Type is required.</div>
             </div>
           </div>
           <div class="form-group">
@@ -1668,9 +1977,52 @@ function dt_modal_asset(string $today): void
             <div class="invalid-feedback" id="aDateFb">A valid date is required.</div>
           </div>
           <div class="form-group mb-0">
-            <label for="aAmount">Amount <span class="req">*</span></label>
+            <label for="aAmount">Historical Cost <span class="req">*</span></label>
             <input type="number" class="form-control" id="aAmount" step="0.01" min="0.01" required aria-describedby="aAmountFb">
             <div class="invalid-feedback" id="aAmountFb">Enter an amount greater than 0.</div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6">
+              <label for="aSalvage">Salvage Value</label>
+              <input type="number" class="form-control" id="aSalvage" step="0.01" min="0" placeholder="0.00" aria-describedby="aSalvageFb">
+              <div class="invalid-feedback" id="aSalvageFb">Salvage value must be 0 or more.</div>
+            </div>
+            <div class="form-group col-md-6">
+              <label for="aDepreciable">Depreciable Amount</label>
+              <input type="text" class="form-control" id="aDepreciable" readonly tabindex="-1">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-4">
+              <label for="aLife">Useful Life</label>
+              <input type="number" class="form-control" id="aLife" step="1" min="1" max="1200" aria-describedby="aLifeFb">
+              <div class="invalid-feedback" id="aLifeFb">Enter the useful life.</div>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="aPeriod">Period</label>
+              <select class="form-control" id="aPeriod">
+                <option value="Yearly">Years</option>
+                <option value="Monthly">Months</option>
+              </select>
+            </div>
+            <div class="form-group col-md-4">
+              <label for="aPeriodic" id="aPeriodicLabel">Annual Depreciation</label>
+              <input type="text" class="form-control" id="aPeriodic" readonly tabindex="-1">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group col-md-6 mb-0">
+              <label for="aDebit">Debit Account <span class="req">*</span></label>
+              <select class="form-control" id="aDebit" aria-describedby="aDebitFb"><?= dt_account_options() ?></select>
+              <div class="invalid-feedback" id="aDebitFb">Select the debit account.</div>
+            </div>
+            <div class="form-group col-md-6 mb-0">
+              <label for="aCredit">Credit Account <span class="req">*</span></label>
+              <select class="form-control" id="aCredit" aria-describedby="aCreditFb"><?= dt_account_options() ?></select>
+              <div class="invalid-feedback" id="aCreditFb">Select the credit account.</div>
+              <div hidden>
+            </div>
+            </div>
           </div>
         </div>
         <div class="modal-footer">
@@ -1718,6 +2070,35 @@ function dt_modal_adjustment(string $today): void
             <label for="jAmount">Amount <span class="req">*</span></label>
             <input type="number" class="form-control" id="jAmount" step="0.01" min="0.01" required aria-describedby="jAmountFb">
             <div class="invalid-feedback" id="jAmountFb">Enter an amount greater than 0.</div>
+          </div>
+          <div id="jDepFields" hidden>
+            <div class="form-row">
+              <div class="form-group col-md-6">
+                <label for="jPeriod">Period <span class="req">*</span></label>
+                <select class="form-control" id="jPeriod" aria-describedby="jPeriodFb">
+                  <option value="Monthly">Monthly</option>
+                  <option value="Yearly">Yearly</option>
+                </select>
+                <div class="invalid-feedback" id="jPeriodFb">Select Monthly or Yearly.</div>
+              </div>
+              <div class="form-group col-md-6">
+                <label for="jCount">No. of Months / Years <span class="req">*</span></label>
+                <input type="number" class="form-control" id="jCount" step="1" min="1" max="1200" aria-describedby="jCountFb">
+                <div class="invalid-feedback" id="jCountFb">Enter the number of months or years.</div>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group col-md-6">
+                <label for="jDebit">Debit Account <span class="req">*</span></label>
+                <select class="form-control" id="jDebit" aria-describedby="jDebitFb"><?= dt_typed_account_options('Expense') ?></select>
+                <div class="invalid-feedback" id="jDebitFb">Select the debit account.</div>
+              </div>
+              <div class="form-group col-md-6">
+                <label for="jCredit">Credit Account <span class="req">*</span></label>
+                <select class="form-control" id="jCredit" aria-describedby="jCreditFb"><?= dt_typed_account_options('Assets') ?></select>
+                <div class="invalid-feedback" id="jCreditFb">Select the credit account.</div>
+              </div>
+            </div>
           </div>
           <div class="form-group">
             <label for="jDesc">Description <span class="req">*</span></label>
@@ -2157,22 +2538,29 @@ $n         = dt_n();
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
     /* ---------- Tabs and tables ---------- */
-    // Exported columns of the assets table: 1 id, 2 name, 3 type, 4 class, 5 date, 6 amount, 7 remaining
+    // Tab order: assets, depreciation, supply (read-only list of Supply assets), supplyadj (Supply Adjustments).
+    // Exported columns of the asset tables: 1 id, 2 name, 3 type, 4 class, 5 date, 6 amount, 7 remaining
+    // addText: text of the header button (null = the tab has no button). adj: true = adjustment table.
     var TABS = {
       assets: {
-        sel: '#tblAssets', kind: 'assets', addText: 'New Asset', label: 'Assets', adj: false,
+        sel: '#tblAssets', kind: 'assets', addText: 'Asset', label: 'Assets', adj: false, readonly: false,
         exportCols: [1, 2, 3, 4, 5, 6, 7], widths: [40, '*', 60, 50, 60, 70, 70], pdfRight: [5, 6],
         search: 'Search asset...', empty: 'No assets found'
       },
-      supply: {
-        sel: '#tblSupply', kind: 'Supply Adjustment', addText: 'Adjust', label: 'Supply Adjustments', adj: true,
-        word: 'Supply Adjustment', needText: 'Add a Supply asset first.',
+      depreciation: {
+        sel: '#tblDepreciation', kind: 'Depreciation', addText: 'Depreciate', label: 'Depreciation', adj: true, readonly: false,
+        word: 'Depreciation', needText: 'Add an Equipment asset first.',
         exportCols: [1, 2, 3, 4, 5], widths: [50, '*', '*', 70, 60], pdfRight: [3],
         search: 'Search adjustment...', empty: 'No adjustments found'
       },
-      depreciation: {
-        sel: '#tblDepreciation', kind: 'Depreciation', addText: 'Depreciate', label: 'Depreciation', adj: true,
-        word: 'Depreciation', needText: 'Add an Equipment asset first.',
+      supply: {
+        sel: '#tblSupply', kind: 'supply_assets', addText: 'Supply', label: 'Supply Assets', adj: false, readonly: false,
+        exportCols: [1, 2, 3, 4, 5, 6, 7], widths: [40, '*', 60, 50, 60, 70, 70], pdfRight: [5, 6],
+        search: 'Search supply...', empty: 'No supply assets found'
+      },
+      supplyadj: {
+        sel: '#tblSupplyAdj', kind: 'Supply Adjustment', addText: 'Adjust', label: 'Supply Adjustments', adj: true, readonly: false,
+        word: 'Supply Adjustment', needText: 'Add a Supply asset first.',
         exportCols: [1, 2, 3, 4, 5], widths: [50, '*', '*', 70, 60], pdfRight: [3],
         search: 'Search adjustment...', empty: 'No adjustments found'
       }
@@ -2258,9 +2646,9 @@ $n         = dt_n();
           { data: 'assetclass', render: classHtml },
           { data: 'assetdate',  render: function (d) { return esc(d); } },
           { data: 'amount',     className: 'text-right', render: function (d) { return esc(fmt(d)); } },
-          { data: 'remaining',  className: 'text-right', render: function (d) { return esc(fmt(d)); } },
-          act
+          { data: 'remaining',  className: 'text-right', render: function (d) { return esc(fmt(d)); } }
         ];
+        if (!cfg.readonly) { cols.push(act); }   // the Supply tab is read-only: no Action column
       } else {
         cols = [
           num,
@@ -2273,6 +2661,9 @@ $n         = dt_n();
         ];
       }
 
+      if ($(cfg.sel + ' thead tr th').length < cols.length) {
+        $(cfg.sel + ' thead tr').append('<th class="px120 text-center">Action</th>');
+      }
       tables[key] = $(cfg.sel).DataTable({
         serverSide: true,
         autoWidth: false,
@@ -2305,7 +2696,9 @@ $n         = dt_n();
       if (!Object.prototype.hasOwnProperty.call(TABS, key)) { key = 'assets'; }
       activeKey = key;
       ssSet('as_tab', key);
-      $('#btnAddText').text(TABS[key].addText);
+      // The header button is hidden on a tab that has no add action (Supply is read-only)
+      $('#btnAdd').prop('hidden', !TABS[key].addText);
+      if (TABS[key].addText) { $('#btnAddText').text(TABS[key].addText); }
       if (!tables[key]) { makeTable(key); }
       else { tables[key].columns.adjust(); }
     }
@@ -2321,9 +2714,11 @@ $n         = dt_n();
       else { $('#tab-' + saved).tab('show'); }
     })();
 
-    // One header button: asset modal on the first tab, adjustment modal on the others
+    // One header button: asset modal on the first tab, adjustment modal on the adjustment tabs
     $('#btnAdd').on('click', function () {
-      if (activeKey === 'assets') { openAsset(null); } else { openAdjustment(activeKey, null); }
+      if (activeKey === 'assets') { openAsset(null, 'Equipment'); }
+      else if (activeKey === 'supply') { openAsset(null, 'Supply'); }
+      else if (TABS[activeKey].adj) { openAdjustment(activeKey, null); }
     });
 
     function keyOf(el) { return $(el).closest('table').attr('data-key'); }
@@ -2335,7 +2730,21 @@ $n         = dt_n();
     }
 
     /* ---------- Asset add / edit ---------- */
-    var ASSET_FIELDS = { name: '#aName', assettype: '#aType', assetclass: '#aClass', assetdate: '#aDate', amount: '#aAmount' };
+    var ASSET_FIELDS = { name: '#aName', assettype: '#aType', assetclass: '#aClass', assetdate: '#aDate', amount: '#aAmount',
+                         salvagevalue: '#aSalvage', usefullife: '#aLife', debitaccountid: '#aDebit', creditaccountid: '#aCredit' };
+
+    function dtCalcDepreciation() {
+      var isSupply = $.trim($('#aType').val()).toLowerCase() === 'supply';
+      $('#aSalvage, #aLife').closest('.form-row').prop('hidden', isSupply);
+      var cost    = parseFloat($('#aAmount').val());
+      var salvage = parseFloat($('#aSalvage').val()) || 0;
+      var life    = parseInt($('#aLife').val(), 10);
+      var base    = (cost > 0 && salvage >= 0 && salvage <= cost) ? cost - salvage : null;
+      $('#aDepreciable').val(base === null ? '' : fmt(base));
+      $('#aPeriodic').val(base !== null && life > 0 ? fmt(base / life) : '');
+      $('#aPeriodicLabel').text($('#aPeriod').val() === 'Monthly' ? 'Monthly Depreciation' : 'Annual Depreciation');
+    }
+    $('#aAmount, #aSalvage, #aLife, #aPeriod, #aType').on('input change', dtCalcDepreciation);
     var ASSET_FB = defaultFeedback(ASSET_FIELDS);
 
     $('#assetForm input, #assetForm select').on('input change', function () { $(this).removeClass('is-invalid'); });
@@ -2343,11 +2752,12 @@ $n         = dt_n();
     // Suggest a class from the type while the class is still empty (Equipment = Fixed, Supply = Current); the user can change it
     $('#aType').on('change', function () {
       if ($('#aClass').val() !== '') { return; }
-      if ($(this).val() === 'Equipment') { $('#aClass').val('Fixed'); }
-      else if ($(this).val() === 'Supply') { $('#aClass').val('Current'); }
+      var t = $.trim($(this).val()).toLowerCase();
+      if (t === 'equipment') { $('#aClass').val('Fixed'); }
+      else if (t === 'supply') { $('#aClass').val('Current'); }
     });
 
-    function openAsset(d) {
+    function openAsset(d, presetType) {
       $('#assetForm')[0].reset();
       clearInvalid(ASSET_FIELDS, ASSET_FB);
       if (d) {
@@ -2359,12 +2769,27 @@ $n         = dt_n();
         if ($('#aClass').val() === null) { $('#aClass').val(''); }
         $('#aDate').val(d.assetdate);
         $('#aAmount').val(Number(d.amount).toFixed(2));
+        $('#aSalvage').val(Number(d.salvagevalue).toFixed(2));
+        $('#aLife').val(d.usefullife);
+        $('#aPeriod').val(d.depreciationperiod);
+        $('#aDebit').val(d.debitaccountid || '');
+        $('#aCredit').val(d.creditaccountid || '');
         $('#assetModalTitle').text('Edit Asset');
       } else {
         $('#aId').val(0);
         $('#aDate').val(TODAY);
         $('#assetModalTitle').text('Add Asset');
+        if (presetType === 'Equipment') {
+          $('#aType').val('Equipment');
+          $('#aClass').val('Fixed');
+        }
+        if (presetType === 'Supply') {
+          $('#aType').val('Supply');
+          $('#aClass').val('Current');
+          $('#assetModalTitle').text('Add Supply');
+        }
       }
+      dtCalcDepreciation();
       $('#assetModal').modal('show');
     }
 
@@ -2394,7 +2819,12 @@ $n         = dt_n();
         assettype: type,
         assetclass: klass,
         assetdate: date,
-        amount: $('#aAmount').val()
+        amount: $('#aAmount').val(),
+        salvagevalue: $('#aSalvage').val(),
+        usefullife: $('#aLife').val(),
+        depreciationperiod: $('#aPeriod').val(),
+        debitaccountid: $('#aDebit').val(),
+        creditaccountid: $('#aCredit').val()
       }).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
@@ -2407,7 +2837,25 @@ $n         = dt_n();
     });
 
     /* ---------- Adjustment add / edit ---------- */
-    var ADJ_FIELDS = { assetid: '#jAsset', amount: '#jAmount', description: '#jDesc', adjustmentdate: '#jDate' };
+    var ADJ_FIELDS = { assetid: '#jAsset', amount: '#jAmount', description: '#jDesc', adjustmentdate: '#jDate',
+                       depreciationperiod: '#jPeriod', periodcount: '#jCount', debitaccountid: '#jDebit', creditaccountid: '#jCredit' };
+    var DEP = {};
+
+    function dtCalcAdj() {
+      if ($('#jType').val() !== 'Depreciation') { return; }
+      var o      = DEP[$('#jAsset').val()];
+      var months = parseInt($('#jCount').val(), 10) * ($('#jPeriod').val() === 'Yearly' ? 12 : 1);
+      var amount = '';
+      if (o && o.lifemonths > 0 && months > 0) {
+        var remain = Math.round(o.remaining * 100);
+        var cents  = Math.round(Math.round(o.depreciable * 100) * months / o.lifemonths);
+        if (remain - cents <= o.lifemonths) { cents = remain; }
+        if (cents > 0) { amount = (cents / 100).toFixed(2); }
+      }
+      $('#jAmount').val(amount).removeClass('is-invalid');
+    }
+    $('#jPeriod, #jCount').on('input change', function () { $(this).removeClass('is-invalid'); dtCalcAdj(); });
+    $('#jDebit, #jCredit').on('change', function () { $(this).removeClass('is-invalid'); });
     var ADJ_FB = defaultFeedback(ADJ_FIELDS);
 
     $('#jAsset').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#adjModal') });
@@ -2421,6 +2869,7 @@ $n         = dt_n();
       $(this).removeClass('is-invalid');
       var v = $(this).val();
       $('#jRemaining').val(v && REMAINING[v] !== undefined ? Number(REMAINING[v]).toFixed(2) : '');
+      dtCalcAdj();
     });
 
     // Load the assets of the matching type, then run onDone (the modal opens only when loaded and not empty)
@@ -2434,6 +2883,7 @@ $n         = dt_n();
         REMAINING = {};
         $.each(res.options, function (i, o) {
           REMAINING[String(o.id)] = o.remaining;
+          DEP[String(o.id)] = o;
           $s.append($('<option>').val(String(o.id)).text(o.name + ' (remaining ' + fmt(o.remaining) + ')'));
         });
         setSelect($s, selected);
@@ -2450,6 +2900,15 @@ $n         = dt_n();
       clearInvalid(ADJ_FIELDS, ADJ_FB);
       $('#jId').val(tid);
       $('#jType').val(cfg.kind);
+      var isDep = cfg.kind === 'Depreciation';
+      $('#jDepFields').prop('hidden', !isDep);
+      $('#jAmount').prop('readonly', isDep);
+      if (d && isDep) {
+        $('#jPeriod').val(d.depreciationperiod || 'Monthly');
+        $('#jCount').val(d.periodcount);
+        $('#jDebit').val(d.debitaccountid || '');
+        $('#jCredit').val(d.creditaccountid || '');
+      }
       $('#jRemaining').val('');
       $('#jDate').val(d ? d.adjustmentdate : TODAY);
       if (d) {
@@ -2470,6 +2929,11 @@ $n         = dt_n();
       var desc   = $.trim($('#jDesc').val());
       var date   = $('#jDate').val();
 
+      if ($('#jType').val() === 'Depreciation' && asset) {
+        if (DEP[asset] && !DEP[asset].lifemonths) { focusField(markInvalid(ADJ_FIELDS, ADJ_FB, 'assetid', 'Set the useful life of this asset first.')); return; }
+        if (!(parseInt($('#jCount').val(), 10) > 0)) { focusField(markInvalid(ADJ_FIELDS, ADJ_FB, 'periodcount')); return; }
+      }
+
       if (!asset)                       { focusField(markInvalid(ADJ_FIELDS, ADJ_FB, 'assetid')); return; }
       if (isNaN(amount) || amount <= 0) { focusField(markInvalid(ADJ_FIELDS, ADJ_FB, 'amount')); return; }
       if (desc === '')                  { focusField(markInvalid(ADJ_FIELDS, ADJ_FB, 'description')); return; }
@@ -2483,7 +2947,11 @@ $n         = dt_n();
         assetid: asset,
         amount: $('#jAmount').val(),
         description: desc,
-        adjustmentdate: date
+        adjustmentdate: date,
+        depreciationperiod: $('#jPeriod').val(),
+        periodcount: $('#jCount').val(),
+        debitaccountid: $('#jDebit').val(),
+        creditaccountid: $('#jCredit').val()
       }).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
@@ -2495,7 +2963,7 @@ $n         = dt_n();
       }).always(function () { $btn.prop('disabled', false); });
     });
 
-    /* ---------- Edit and delete buttons of the three tables ---------- */
+    /* ---------- Edit and delete buttons (Assets tab and the two adjustment tabs; the Supply tab has none) ---------- */
     $('#asTabContent').on('click', '.btn-edit', function () {
       var key = keyOf(this);
       var d   = tables[key].row($(this).closest('tr')).data();
