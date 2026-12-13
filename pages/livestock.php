@@ -8733,6 +8733,32 @@ function dt_ss_post(PDO $pdo, string $kind, int $id, string $date, array $debits
 /* Removes a record, its journal entry and its capitalized cost. Returns the affected store item ids. */
 function dt_ss_reverse(PDO $pdo, string $kind, int $id): array
 {
+    if ($kind === 'storetransfer') {
+        $old = dt_q($pdo, 'SELECT productid, quantity FROM livestockstoretransfers WHERE transferid = :i FOR UPDATE', ['i' => $id])->fetch();
+        if ($old && $old['productid'] !== null) {
+            dt_q($pdo, 'UPDATE products SET quantity = quantity + :q WHERE productid = :p',
+                ['q' => intdiv(dt_sum_to_minor((string)$old['quantity']), 100), 'p' => (int)$old['productid']]);
+        }
+    }
+
+    return dt_ss_reverse_old($pdo, $kind, $id);
+}
+
+function dt_ss_reverse_unused(PDO $pdo, string $kind, int $id): array
+{
+    if ($kind === 'storetransfer') {
+        $old = dt_q($pdo, 'SELECT productid, quantity FROM livestockstoretransfers WHERE transferid = :i FOR UPDATE', ['i' => $id])->fetch();
+        if ($old && $old['productid'] !== null) {
+            dt_q($pdo, 'UPDATE products SET quantity = quantity + :q WHERE productid = :p',
+                ['q' => intdiv(dt_sum_to_minor((string)$old['quantity']), 100), 'p' => (int)$old['productid']]);
+        }
+    }
+
+    return dt_ss_reverse_old($pdo, $kind, $id);
+}
+
+function dt_ss_reverse_old(PDO $pdo, string $kind, int $id): array
+{
     [$table, $key] = DT_SS[$kind];
     $old = dt_q($pdo, "SELECT * FROM `{$table}` WHERE `{$key}` = :i FOR UPDATE", ['i' => $id])->fetch();
     if (!$old) {
@@ -8825,6 +8851,49 @@ function dt_act_sspurchasesave(PDO $pdo): array
 }
 
 function dt_act_sstransfersave(PDO $pdo): array
+{
+    $pid = dt_ss_int('productid');
+    if ($pid <= 0) {
+        return dt_act_sstransfersave_old($pdo); // Finished Good: original logic
+    }
+    [$date, $item, $qty, $note] = [dt_ss_date(), dt_ss_int('itemid'), dt_ss_qty($_POST['quantity'] ?? ''), dt_ss_text('note', DT_MAX_NOTE)];
+    if ($qty % 100 !== 0) {
+        throw new DtFail('Products are transferred in whole units only.', false, 'quantity');
+    }
+
+    return dt_ss_save('storetransfer', [$item], static function (PDO $pdo, array $pk, int $id) use ($date, $item, $pid, $qty, $note): int {
+        $p = dt_q($pdo, 'SELECT productname, quantity, unitcost FROM products WHERE productid = :i FOR UPDATE', ['i' => $pid])->fetch();
+        if (!$p) {
+            throw new DtFail('Select a product.', false, 'productid');
+        }
+        $units = intdiv($qty, 100);
+        if ($units > (int)$p['quantity']) {
+            throw new DtFail('Only ' . number_format((int)$p['quantity']) . ' of ' . $p['productname'] . ' available.', false, 'quantity');
+        }
+        $each  = dt_decimal_to_minor((string)$p['unitcost'], 2);
+        $total = $units * $each;
+        if ($total > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('The transfer total is too large.', false, 'quantity');
+        }
+        $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
+        $from = dt_q($pdo, "SELECT accountid FROM accounts WHERE status = 'ON' AND (accountrole = 'productinventory' OR code = '1800') ORDER BY code LIMIT 1")->fetchColumn();
+        if ($from === false) {
+            throw new DtFail('The Product Inventory account is missing or OFF in the Chart of Accounts.');
+        }
+        $from = (int)$from;
+        $new  = dt_ss_insert($pdo, 'livestockstoretransfers', $pk + [
+            'finishedgoodid' => null, 'productid' => $pid, 'itemid' => $item, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
+            'totalcost' => dt_ss_dec($total), 'transferdate' => $date, 'inventoryaccountid' => $inv, 'fgaccountid' => $from, 'note' => $note,
+        ]);
+        $new = $id ?: $new;
+        dt_q($pdo, 'UPDATE products SET quantity = quantity - :q WHERE productid = :p', ['q' => $units, 'p' => $pid]);
+        dt_ss_post($pdo, 'storetransfer', $new, $date, [[$inv, $total]], [[$from, $total]]);
+
+        return $new;
+    });
+}
+
+function dt_act_sstransfersave_old(PDO $pdo): array
 {
     [$date, $item, $fg, $qty, $note] = [dt_ss_date(), dt_ss_int('itemid'), dt_ss_int('finishedgoodid'), dt_ss_qty($_POST['quantity'] ?? ''), dt_ss_text('note', DT_MAX_NOTE)];
 
@@ -8934,6 +9003,17 @@ function dt_act_sslist(PDO $pdo): array
 /** Lookups for the store record forms: finished goods (with available quantity) and store items (with available quantity). */
 function dt_act_sslookups(PDO $pdo): array
 {
+    $r = dt_act_sslookups_old($pdo);
+    $r['data']['products'] = [];
+    foreach (dt_q($pdo, 'SELECT productid, productname, salesunit, quantity FROM products ORDER BY productname')->fetchAll() as $p) {
+        $r['data']['products'][] = ['id' => (int)$p['productid'], 'name' => (string)$p['productname'], 'unit' => (string)$p['salesunit'], 'qty' => (int)$p['quantity']];
+    }
+
+    return $r;
+}
+
+function dt_act_sslookups_old(PDO $pdo): array
+{
     $fg = [];
     try {
         foreach (dt_q($pdo, 'SELECT finishedgoodid, finishedgoodname, availablequantity FROM finishedgoodstock ORDER BY finishedgoodname')->fetchAll() as $r) {
@@ -9015,7 +9095,9 @@ function dt_modal_store(): void
             <div class="form-group col-md-4"><label for="ssDate">Date <span class="req">*</span></label><input type="date" class="form-control" id="ssDate"></div>
             <div class="form-group col-md-4 ss-b" data-k="storepurchase"><label for="ssSupplier">Supplier <span class="req">*</span></label><select class="form-control" id="ssSupplier"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storepurchase"><label for="ssRef">Reference</label><input type="text" class="form-control" id="ssRef" maxlength="50"></div>
-            <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssFg">Finished Good (from) <span class="req">*</span></label><select class="form-control" id="ssFg"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssSrc">Source <span class="req">*</span></label><select class="form-control" id="ssSrc"><option value="fg">Finished Good</option><option value="product">Product</option></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer" id="ssFgWrap"><label for="ssFg">Finished Good (from) <span class="req">*</span></label><select class="form-control" id="ssFg"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer" id="ssProdWrap"><label for="ssProd">Product (from) <span class="req">*</span></label><select class="form-control" id="ssProd"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssLive">Livestock <span class="req">*</span></label><select class="form-control" id="ssLive"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssAdjType">Type <span class="req">*</span></label><select class="form-control" id="ssAdjType"><option value="Increase">Increase</option><option value="Decrease">Decrease</option></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer storeissue storeadjust"><label for="ssItem">Store Item <span class="req">*</span></label><select class="form-control" id="ssItem"></select></div>
@@ -20770,7 +20852,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         jaTake(a.data);
         api({ action: 'sslookups' }).done(function (b) {
           if (!b.success) { toastr.error(b.message); d.reject(); return; }
-          lk.fg = b.data.finishedgoods; lk.items = b.data.items; LK = lk; d.resolve();
+          lk.fg = b.data.finishedgoods; lk.products = b.data.products || []; lk.items = b.data.items; LK = lk; d.resolve();
         }).fail(function () { d.reject(); });
       }).fail(function () { d.reject(); });
       return d.promise();
@@ -20827,6 +20909,13 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     $('#ssLines').on('click', '.ssl-rm', function () { $(this).closest('tr').remove(); if (!$('#ssLines tr').length) { addLine(); } recalc(); });
     $('#ssPaid').on('input', recalc);
     $('#ssItem').on('change', info);
+    FM.productid = '#ssProd';
+    function srcToggle() {
+      var isProduct = $('#ssSrc').val() === 'product';
+      $('#ssFgWrap').prop('hidden', isProduct);
+      $('#ssProdWrap').prop('hidden', !isProduct);
+    }
+    $('#ssSrc').on('change', srcToggle);
     $('#ssTreat').on('change', function () { fillDebit(0); });
     $('#ssAdjType').on('change', function () { fillCtr(0); });
 
@@ -20868,7 +20957,17 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
           var f = '<option value="">Select finished good</option>';
           $.each(LK.fg, function (i, r) { f += '<option value="' + Number(r.id) + '">' + esc(r.name + ' (' + r.qty + ')') + '</option>'; });
           $('#ssFg').html(f);
-          if (row) { $('#ssFg').val(String(row.finishedgoodid)); $('#ssItem').val(String(row.itemid)); $('#ssQty').val(row.quantity); }
+          var pr = '<option value="">Select product</option>';
+          $.each(LK.products, function (i, r) { pr += '<option value="' + Number(r.id) + '">' + esc(r.name + ' (' + r.qty + ' ' + r.unit + ')') + '</option>'; });
+          $('#ssProd').html(pr);
+          if (row) {
+            var isP = Number(row.productid) > 0;
+            $('#ssSrc').val(isP ? 'product' : 'fg');
+            if (isP) { $('#ssProd').val(String(row.productid)); } else { $('#ssFg').val(String(row.finishedgoodid)); }
+            $('#ssItem').val(String(row.itemid));
+            $('#ssQty').val(row.quantity);
+          }
+          srcToggle();
         }
         if (k === 'storeissue') {
           var l = '<option value="">Select livestock</option>';
@@ -20917,7 +21016,14 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         d.lines = JSON.stringify(lines);
       } else {
         d.itemid = $('#ssItem').val() || 0; d.quantity = $.trim($('#ssQty').val());
-        if (k === 'storetransfer') { d.finishedgoodid = $('#ssFg').val() || 0; }
+        if (k === 'storetransfer') {
+          if ($('#ssSrc').val() === 'product') {
+            if (!$('#ssProd').val()) { $('#ssProd').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select a product.').prop('hidden', false); return; }
+            d.productid = $('#ssProd').val();
+          } else {
+            d.finishedgoodid = $('#ssFg').val() || 0;
+          }
+        }
         if (k === 'storeissue') { d.livestockid = $('#ssLive').val() || 0; d.treatment = $('#ssTreat').val(); d.debitaccountid = $('#ssDebit').val() || 0; }
         if (k === 'storeadjust') {
           d.adjustmenttype = $('#ssAdjType').val(); d.costeach = $.trim($('#ssCost').val()) || '0';
