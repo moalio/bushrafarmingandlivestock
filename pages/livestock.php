@@ -489,6 +489,7 @@ const DT_LIVESTOCK_REFS = [
     ['salereturnitems', 'livestockid', 'sale return line'],
     ['livestockadjustments', 'livestockid', 'stock adjustment'],
     ['livestockexpenses', 'livestockid', 'livestock expense'],
+    ['livestockstoreissues', 'livestockid', 'store issue'],
 ];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
@@ -2019,6 +2020,23 @@ function dt_lock_accounts(PDO $pdo, array $ids): void
  */
 function dt_account_balances(PDO $pdo, ?int $only = null): array
 {
+    $b    = dt_account_balances_prestore($pdo, $only);
+    $rows = dt_q(
+        $pdo,
+        'SELECT accountid, SUM(debit) - SUM(credit) AS total FROM journallines WHERE skipbalance = 0'
+        . ($only !== null ? ' AND accountid = :id' : '') . ' GROUP BY accountid',
+        $only !== null ? ['id' => $only] : []
+    )->fetchAll();
+    foreach ($rows as $r) {
+        $id     = (int)$r['accountid'];
+        $b[$id] = ($b[$id] ?? 0) + dt_sum_to_minor((string)$r['total']);
+    }
+
+    return $b;
+}
+
+function dt_account_balances_prestore(PDO $pdo, ?int $only = null): array
+{
     /* Same sources as before, plus the PAID part of livestock expenses (column paidamount, not amount). */
     $sources  = array_merge(array_unique(DT_BALANCE_SOURCES, SORT_REGULAR), [['livestockexpenses', 'paidfromaccountid', -1, 'paidamount']]);
     $balances = [];
@@ -2591,7 +2609,7 @@ function dt_inventory_account_list(PDO $pdo, array $keep): array
         if (strtoupper((string)$r['status']) !== 'ON' || (string)$r['accounttype'] !== 'Assets') {
             continue;
         }
-        if ($ok($id) || in_array($id, $keep, true)) {
+        if (($ok($id) && (string)$r['code'] !== '1700') || in_array($id, $keep, true)) {
             $out[] = ['accountid' => $id, 'code' => (string)$r['code'], 'accountname' => (string)$r['accountname']];
         }
     }
@@ -3912,6 +3930,7 @@ function dt_supplier_position(PDO $pdo, int $supplierId, int $excludePurchaseId)
         dt_log_error('[livestock supplier position] skipped ' . $y['table'] . ': ' . dt_describe_throwable($e));
     }
 
+    $payable   += dt_sum_to_minor((string)dt_q($pdo, 'SELECT COALESCE(SUM(totalamount - paidamount), 0) FROM livestockstorepurchases WHERE supplierid = :s', ['s' => $supplierId])->fetchColumn());
     $receivable = $credit + $advance;
     $net        = $payable - $receivable;
 
@@ -8537,6 +8556,570 @@ function dt_act_lexpdelete(PDO $pdo): array
     });
 }
 
+/** Livestock Store modal: catalog of the livestock with Sell and Purchase buttons. */
+function dt_act_storelist(PDO $pdo): array
+{
+    $out = [];
+    foreach (dt_q($pdo, 'SELECT * FROM livestockstorestock ORDER BY itemname')->fetchAll() as $r) {
+        $qty  = dt_sum_to_minor((string)$r['availablequantity']);
+        $cost = dt_sum_to_minor((string)$r['stockcost']);
+        $each = $qty > 0 ? intdiv(200 * $cost + $qty, 2 * $qty) : 0;
+        $out[] = ['itemid' => (int)$r['itemid'], 'name' => $r['itemname'], 'category' => $r['category'], 'unit' => $r['unit'],
+            'qty' => dt_signed_decimal($qty), 'each' => dt_signed_decimal($each), 'total' => dt_signed_decimal($cost)];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function dt_act_storesave(PDO $pdo): array
+{
+    $id   = max(0, (int)($_POST['itemid'] ?? 0));
+    $name = trim((string)($_POST['itemname'] ?? ''));
+    $cat  = trim((string)($_POST['category'] ?? ''));
+    $unit = trim((string)($_POST['unit'] ?? ''));
+    if ($name === '' || mb_strlen($name) > 150 || $unit === '' || mb_strlen($unit) > 30 || $cat === '' || mb_strlen($cat) > 50) {
+        throw new DtFail('Enter a name, a category and a unit.');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($id, $name, $cat, $unit): array {
+        if ($id > 0 && dt_q($pdo, 'SELECT itemid FROM livestockstoreitems WHERE itemid = :i FOR UPDATE', ['i' => $id])->fetchColumn() === false) {
+            throw new DtFail('Item not found.');
+        }
+        if (dt_q($pdo, 'SELECT itemid FROM livestockstoreitems WHERE itemname = :n AND itemid <> :i', ['n' => $name, 'i' => $id])->fetchColumn() !== false) {
+            throw new DtFail('An item with this name already exists.');
+        }
+        $p = ['n' => $name, 'c' => $cat, 'u' => $unit];
+        if ($id > 0) {
+            dt_q($pdo, 'UPDATE livestockstoreitems SET itemname = :n, category = :c, unit = :u WHERE itemid = :i', $p + ['i' => $id]);
+        } else {
+            dt_q($pdo, 'INSERT INTO livestockstoreitems (itemname, category, unit) VALUES (:n, :c, :u)', $p);
+        }
+        dt_log_livestock($pdo, $id > 0 ? 'Update' : 'Add', 'Store item saved: ' . $name);
+
+        return ['success' => true, 'message' => 'Item saved.'];
+    });
+}
+
+function dt_act_storedelete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['itemid'] ?? 0));
+
+    return dt_transaction(static function (PDO $pdo) use ($id): array {
+        $name = dt_q($pdo, 'SELECT itemname FROM livestockstoreitems WHERE itemid = :i FOR UPDATE', ['i' => $id])->fetchColumn();
+        if ($name === false) {
+            throw new DtFail('Item not found.');
+        }
+        foreach (['livestockstorepurchaseitems', 'livestockstoretransfers', 'livestockstoreissues', 'livestockstoreadjustments'] as $t) {
+            if ((int)dt_q($pdo, "SELECT COUNT(*) FROM `{$t}` WHERE itemid = :i", ['i' => $id])->fetchColumn() > 0) {
+                throw new DtFail('Cannot delete: the item is used in store records.', true);
+            }
+        }
+        dt_q($pdo, 'DELETE FROM livestockstoreitems WHERE itemid = :i', ['i' => $id]);
+        dt_log_livestock($pdo, 'Delete', 'Store item deleted: ' . $name);
+
+        return ['success' => true, 'message' => 'Item deleted.'];
+    });
+}
+
+/* kind => [table, id column, date column] */
+const DT_SS = [
+    'storepurchase' => ['livestockstorepurchases', 'purchaseid', 'purchasedate'],
+    'storetransfer' => ['livestockstoretransfers', 'transferid', 'transferdate'],
+    'storeissue'    => ['livestockstoreissues', 'issueid', 'issuedate'],
+    'storeadjust'   => ['livestockstoreadjustments', 'adjustmentid', 'adjustmentdate'],
+];
+
+function dt_ss_text(string $key, int $max, bool $required = false): string
+{
+    $v = trim((string)($_POST[$key] ?? ''));
+    if (($required && $v === '') || mb_strlen($v) > $max) {
+        throw new DtFail('Check the ' . $key . ' (maximum ' . $max . ' characters).', false, $key);
+    }
+
+    return $v;
+}
+
+function dt_ss_int(string $key): int
+{
+    return max(0, (int)($_POST[$key] ?? 0));
+}
+
+function dt_ss_date(): string
+{
+    return dt_parse_date(dt_ss_text('date', 10), 'Enter a valid date.', 'date');
+}
+
+function dt_ss_qty(mixed $raw): int
+{
+    return dt_parse_decimal(trim((string)$raw), 8, 2, true, 'Quantity must be above 0, with up to 2 decimals.', 'quantity');
+}
+
+function dt_ss_money(mixed $raw, string $field): int
+{
+    return dt_parse_decimal(trim((string)$raw), DT_PRICE_INT_DIGITS, 2, false, 'Enter a valid amount.', $field);
+}
+
+function dt_ss_dec(int $minor): string
+{
+    return dt_minor_to_decimal($minor, 2);
+}
+
+function dt_ss_account(PDO $pdo, string $role, string $code): int
+{
+    $id = dt_q($pdo, "SELECT accountid FROM accounts WHERE status = 'ON' AND (FIND_IN_SET(:r, dropdownroles) OR code = :c) ORDER BY code LIMIT 1", ['r' => $role, 'c' => $code])->fetchColumn();
+    if ($id === false) {
+        throw new DtFail('Account ' . $code . ' is missing or OFF in the Chart of Accounts.');
+    }
+
+    return (int)$id;
+}
+
+function dt_ss_lock(PDO $pdo, array $ids): void
+{
+    $ids = array_unique(array_map('intval', $ids));
+    sort($ids);
+    foreach ($ids as $id) {
+        if (dt_q($pdo, 'SELECT itemid FROM livestockstoreitems WHERE itemid = :i FOR UPDATE', ['i' => $id])->fetchColumn() === false) {
+            throw new DtFail('Select a store item.', false, 'itemid');
+        }
+    }
+}
+
+function dt_ss_check(PDO $pdo, array $ids): void
+{
+    foreach (array_unique($ids) as $id) {
+        $r = dt_q($pdo, 'SELECT itemname, availablequantity, stockcost FROM livestockstorestock WHERE itemid = :i', ['i' => $id])->fetch();
+        if ($r && (dt_sum_to_minor((string)$r['availablequantity']) < 0 || dt_sum_to_minor((string)$r['stockcost']) < 0)) {
+            throw new DtFail('Stock of ' . $r['itemname'] . ' would go below zero.', true);
+        }
+    }
+}
+
+/* Average cost from a fixed stock view: [cost each, total] in minor units. */
+function dt_ss_average(PDO $pdo, string $view, string $key, int $id, int $qty): array
+{
+    $r     = dt_q($pdo, "SELECT availablequantity, stockcost FROM `{$view}` WHERE `{$key}` = :i", ['i' => $id])->fetch();
+    $avail = dt_sum_to_minor((string)($r['availablequantity'] ?? '0'));
+    if ($qty > $avail) {
+        throw new DtFail('Only ' . dt_ss_dec(max(0, $avail)) . ' available.', false, 'quantity');
+    }
+    $cost  = max(0, dt_sum_to_minor((string)$r['stockcost']));
+    $total = $qty === $avail ? $cost : intdiv(2 * $cost * $qty + $avail, 2 * $avail);
+
+    return [intdiv(200 * $total + $qty, 2 * $qty), $total];
+}
+
+/* Column names are fixed in code, never user input. */
+function dt_ss_insert(PDO $pdo, string $table, array $row): int
+{
+    $c = array_keys($row);
+    dt_q($pdo, "INSERT INTO `{$table}` (`" . implode('`, `', $c) . '`) VALUES (:' . implode(', :', $c) . ')', $row);
+
+    return (int)$pdo->lastInsertId();
+}
+
+function dt_ss_post(PDO $pdo, string $kind, int $id, string $date, array $debits, array $credits): void
+{
+    $lines = [];
+    foreach ($debits as [$acc, $amt]) {
+        $lines[] = ['account' => $acc, 'debit' => $amt, 'credit' => 0, 'skip' => 0];
+    }
+    foreach ($credits as [$acc, $amt]) {
+        $lines[] = ['account' => $acc, 'debit' => 0, 'credit' => $amt, 'skip' => 0];
+    }
+    dt_journal_post($pdo, $kind, $id, $date, 'Livestock store ' . substr($kind, 5) . ' #' . $id, $lines);
+}
+
+/* Removes a record, its journal entry and its capitalized cost. Returns the affected store item ids. */
+function dt_ss_reverse(PDO $pdo, string $kind, int $id): array
+{
+    [$table, $key] = DT_SS[$kind];
+    $old = dt_q($pdo, "SELECT * FROM `{$table}` WHERE `{$key}` = :i FOR UPDATE", ['i' => $id])->fetch();
+    if (!$old) {
+        throw new DtFail('Record not found.');
+    }
+    $items = $kind === 'storepurchase'
+        ? dt_q($pdo, 'SELECT itemid FROM livestockstorepurchaseitems WHERE purchaseid = :i FOR UPDATE', ['i' => $id])->fetchAll(PDO::FETCH_COLUMN)
+        : [$old['itemid']];
+    $cap = dt_sum_to_minor((string)($old['capitalizedamount'] ?? '0'));
+    if ($cap > 0) {
+        $a    = dt_lock_livestock($pdo, (int)$old['livestockid']);
+        $cost = dt_lexp_uncapitalize((int)$a['stock'], dt_sum_to_minor((string)$a['costeach']), $cap);
+        dt_q($pdo, 'UPDATE livestock SET costeach = :c WHERE livestockid = :i', ['c' => dt_ss_dec($cost), 'i' => $old['livestockid']]);
+    }
+    dt_journal_delete($pdo, $kind, $id);
+    dt_q($pdo, "DELETE FROM `{$table}` WHERE `{$key}` = :i", ['i' => $id]);
+
+    return array_map('intval', $items);
+}
+
+/* Shared save wrapper. $make inserts the new row and journal, and returns its id. */
+function dt_ss_save(string $kind, array $newItems, callable $make): array
+{
+    $id = dt_ss_int('id');
+
+    return dt_transaction(static function (PDO $pdo) use ($kind, $id, $newItems, $make): array {
+        $items = array_merge($newItems, $id > 0 ? dt_ss_reverse($pdo, $kind, $id) : []);
+        dt_ss_lock($pdo, $items);
+        $newId = $make($pdo, $id > 0 ? [DT_SS[$kind][1] => $id] : [], $id);
+        dt_ss_check($pdo, $items);
+        dt_log_livestock($pdo, $id > 0 ? 'Update' : 'Add', 'Livestock ' . $kind . ' saved: #' . $newId);
+
+        return ['success' => true, 'message' => 'Saved.', 'id' => $newId];
+    });
+}
+
+function dt_act_sspurchasesave(PDO $pdo): array
+{
+    $date  = dt_ss_date();
+    $lines = [];
+    $total = 0;
+    foreach ((array)json_decode((string)($_POST['lines'] ?? ''), true) as $l) {
+        $q   = dt_ss_qty($l['quantity'] ?? '');
+        $c   = dt_ss_money($l['costeach'] ?? '', 'lines');
+        $t   = intdiv($q * $c + 50, 100);
+        $total += $t;
+        $lines[] = ['itemid' => (int)($l['itemid'] ?? 0), 'quantity' => dt_ss_dec($q), 'costeach' => dt_ss_dec($c), 'totalcost' => dt_ss_dec($t)];
+        if (count($lines) > DT_MAX_LINES || $total > DT_MAX_TOTAL_MINOR) {
+            throw new DtFail('The purchase is too large.', false, 'lines');
+        }
+    }
+    $paid = dt_parse_decimal(dt_ss_text('paidamount', 20) ?: '0', DT_TOTAL_INT_DIGITS, 2, false, 'Enter a valid paid amount.', 'paidamount');
+    if ($lines === [] || $paid > $total) {
+        throw new DtFail($lines === [] ? 'Add at least one line.' : 'Paid cannot be more than the total.', false, $lines === [] ? 'lines' : 'paidamount');
+    }
+    $supplier = dt_ss_int('supplierid');
+    $ref      = dt_ss_text('reference', DT_MAX_REFERENCE);
+    $note     = dt_ss_text('note', DT_MAX_NOTE);
+
+    return dt_ss_save('storepurchase', array_column($lines, 'itemid'), static function (PDO $pdo, array $pk, int $id) use ($date, $lines, $total, $paid, $supplier, $ref, $note): int {
+        $name = dt_q($pdo, 'SELECT name FROM suppliers WHERE supplierid = :i', ['i' => $supplier])->fetchColumn();
+        if ($name === false) {
+            throw new DtFail('Select a supplier.', false, 'supplierid');
+        }
+        if (strcasecmp((string)$name, BF_NO_SUPPLIER_NAME) === 0 && $paid !== $total) {
+            throw new DtFail('A purchase without a supplier must be paid in full.', false, 'paidamount');
+        }
+        $due  = $total - $paid;
+        $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
+        /* 'receivable' rule = an ON Assets sub-account */
+        $from = $paid > 0 ? dt_pick_account($pdo, dt_ss_int('paidfromaccountid'), 'receivable', true, 'Paid From account', 'paidfromaccountid') : 0;
+        $pay  = $due > 0 ? dt_pick_account($pdo, dt_ss_int('payableaccountid') ?: dt_ss_account($pdo, 'storepayable', '2300'), 'payable', true, 'Payable account', 'payableaccountid') : 0;
+        dt_lock_accounts($pdo, [$from]);
+        $new = dt_ss_insert($pdo, 'livestockstorepurchases', $pk + [
+            'supplierid' => $supplier, 'purchasedate' => $date, 'reference' => $ref, 'totalamount' => dt_ss_dec($total),
+            'paidamount' => dt_ss_dec($paid), 'paidfromaccountid' => $from ?: null, 'payableaccountid' => $pay ?: null,
+            'inventoryaccountid' => $inv, 'note' => $note,
+        ]);
+        $new = $id ?: $new;
+        foreach ($lines as $l) {
+            dt_ss_insert($pdo, 'livestockstorepurchaseitems', ['purchaseid' => $new] + $l);
+        }
+        dt_ss_post($pdo, 'storepurchase', $new, $date, [[$inv, $total]], [[$from, $paid], [$pay, $due]]);
+        if ($from > 0 && (dt_account_balances($pdo, $from)[$from] ?? 0) < 0) {
+            throw new DtFail('Insufficient balance in the Paid From account.', false, 'paidamount');
+        }
+
+        return $new;
+    });
+}
+
+function dt_act_sstransfersave(PDO $pdo): array
+{
+    [$date, $item, $fg, $qty, $note] = [dt_ss_date(), dt_ss_int('itemid'), dt_ss_int('finishedgoodid'), dt_ss_qty($_POST['quantity'] ?? ''), dt_ss_text('note', DT_MAX_NOTE)];
+
+    return dt_ss_save('storetransfer', [$item], static function (PDO $pdo, array $pk, int $id) use ($date, $item, $fg, $qty, $note): int {
+        if (dt_q($pdo, 'SELECT finishedgoodid FROM finishedgoods WHERE finishedgoodid = :i FOR UPDATE', ['i' => $fg])->fetchColumn() === false) {
+            throw new DtFail('Select a finished good.', false, 'finishedgoodid');
+        }
+        [$each, $total] = dt_ss_average($pdo, 'finishedgoodstock', 'finishedgoodid', $fg, $qty);
+        $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
+        $from = dt_ss_account($pdo, 'fginventory', '1600');
+        $new  = dt_ss_insert($pdo, 'livestockstoretransfers', $pk + [
+            'finishedgoodid' => $fg, 'itemid' => $item, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
+            'totalcost' => dt_ss_dec($total), 'transferdate' => $date, 'inventoryaccountid' => $inv, 'fgaccountid' => $from, 'note' => $note,
+        ]);
+        $new = $id ?: $new;
+        dt_ss_post($pdo, 'storetransfer', $new, $date, [[$inv, $total]], [[$from, $total]]);
+
+        return $new;
+    });
+}
+
+function dt_act_ssissuesave(PDO $pdo): array
+{
+    [$date, $item, $lid, $qty, $note] = [dt_ss_date(), dt_ss_int('itemid'), dt_ss_int('livestockid'), dt_ss_qty($_POST['quantity'] ?? ''), dt_ss_text('note', DT_MAX_NOTE)];
+    $treat = dt_ss_text('treatment', 10);
+    if (!in_array($treat, DT_LEXP_TREATMENTS, true)) {
+        throw new DtFail('Select Capitalize or Expense.', false, 'treatment');
+    }
+
+    return dt_ss_save('storeissue', [$item], static function (PDO $pdo, array $pk, int $id) use ($date, $item, $lid, $qty, $note, $treat): int {
+        $a   = dt_lock_livestock($pdo, $lid, 'livestockid');
+        $cap = $treat === 'Capitalize';
+        if ($cap && (int)$a['stock'] <= 0) {
+            throw new DtFail('Cannot capitalize: no animals in stock.', false, 'treatment');
+        }
+        [$each, $total] = dt_ss_average($pdo, 'livestockstorestock', 'itemid', $item, $qty);
+        $debit = dt_pick_account($pdo, dt_ss_int('debitaccountid'), $cap ? 'inventory' : 'cogs', true, 'Debit account', 'debitaccountid');
+        $inv   = dt_ss_account($pdo, 'storeinventory', '1700');
+        $new   = dt_ss_insert($pdo, 'livestockstoreissues', $pk + [
+            'livestockid' => $lid, 'itemid' => $item, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
+            'totalcost' => dt_ss_dec($total), 'issuedate' => $date, 'treatment' => $treat, 'debitaccountid' => $debit,
+            'inventoryaccountid' => $inv, 'capitalizedamount' => dt_ss_dec($cap ? $total : 0), 'note' => $note,
+        ]);
+        $new = $id ?: $new;
+        if ($cap) {
+            $cost = dt_weighted_cost((int)$a['stock'], (string)$a['costeach'], 0, $total);
+            dt_q($pdo, 'UPDATE livestock SET costeach = :c WHERE livestockid = :i', ['c' => dt_ss_dec($cost), 'i' => $lid]);
+        }
+        dt_ss_post($pdo, 'storeissue', $new, $date, [[$debit, $total]], [[$inv, $total]]);
+
+        return $new;
+    });
+}
+
+function dt_act_ssadjustsave(PDO $pdo): array
+{
+    [$date, $item, $qty, $note] = [dt_ss_date(), dt_ss_int('itemid'), dt_ss_qty($_POST['quantity'] ?? ''), dt_ss_text('note', DT_MAX_NOTE)];
+    $reason = dt_ss_text('reason', 100, true);
+    $type   = dt_ss_text('adjustmenttype', 10);
+    if (!in_array($type, ['Increase', 'Decrease'], true)) {
+        throw new DtFail('Select Increase or Decrease.', false, 'adjustmenttype');
+    }
+
+    return dt_ss_save('storeadjust', [$item], static function (PDO $pdo, array $pk, int $id) use ($date, $item, $qty, $note, $reason, $type): int {
+        $up = $type === 'Increase';
+        if ($up) {
+            $each  = dt_ss_money($_POST['costeach'] ?? '', 'costeach');
+            $total = intdiv($qty * $each + 50, 100);
+        } else {
+            [$each, $total] = dt_ss_average($pdo, 'livestockstorestock', 'itemid', $item, $qty);
+        }
+        $ctr = dt_pick_account($pdo, dt_ss_int('counteraccountid'), $up ? 'revenue' : 'cogs', true, $up ? 'Gain account' : 'Loss account', 'counteraccountid');
+        $inv = dt_ss_account($pdo, 'storeinventory', '1700');
+        $new = dt_ss_insert($pdo, 'livestockstoreadjustments', $pk + [
+            'itemid' => $item, 'adjustmenttype' => $type, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
+            'totalcost' => dt_ss_dec($total), 'adjustmentdate' => $date, 'reason' => $reason,
+            'inventoryaccountid' => $inv, 'counteraccountid' => $ctr, 'note' => $note,
+        ]);
+        $new = $id ?: $new;
+        dt_ss_post($pdo, 'storeadjust', $new, $date, [[$up ? $inv : $ctr, $total]], [[$up ? $ctr : $inv, $total]]);
+
+        return $new;
+    });
+}
+
+function dt_act_sslist(PDO $pdo): array
+{
+    $kind = (string)($_POST['kind'] ?? '');
+    if (!isset(DT_SS[$kind])) {
+        throw new DtFail('Unknown list.');
+    }
+    [$table, $key, $date] = DT_SS[$kind];
+    $sql = $kind === 'storepurchase'
+        ? "SELECT t.*, s.name AS suppliername FROM `{$table}` t JOIN suppliers s ON s.supplierid = t.supplierid"
+        : "SELECT t.*, i.itemname FROM `{$table}` t JOIN livestockstoreitems i ON i.itemid = t.itemid";
+    $rows = dt_q($pdo, $sql . " ORDER BY t.`{$date}` DESC, t.`{$key}` DESC")->fetchAll();
+    if ($kind === 'storepurchase') {
+        foreach ($rows as &$r) {
+            $r['lines'] = dt_q($pdo, 'SELECT itemid, quantity, costeach, totalcost FROM livestockstorepurchaseitems WHERE purchaseid = :i ORDER BY lineid', ['i' => $r['purchaseid']])->fetchAll();
+        }
+        unset($r);
+    }
+
+    return ['success' => true, 'data' => $rows];
+}
+
+/** Lookups for the store record forms: finished goods (with available quantity) and store items (with available quantity). */
+function dt_act_sslookups(PDO $pdo): array
+{
+    $fg = [];
+    try {
+        foreach (dt_q($pdo, 'SELECT finishedgoodid, finishedgoodname, availablequantity FROM finishedgoodstock ORDER BY finishedgoodname')->fetchAll() as $r) {
+            $fg[] = ['id' => (int)$r['finishedgoodid'], 'name' => (string)$r['finishedgoodname'], 'qty' => dt_signed_decimal(dt_sum_to_minor((string)$r['availablequantity']))];
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[livestock store lookups] skipped finishedgoodstock: ' . dt_describe_throwable($e));
+    }
+
+    $items = [];
+    foreach (dt_q($pdo, 'SELECT itemid, itemname, unit, availablequantity FROM livestockstorestock ORDER BY itemname')->fetchAll() as $r) {
+        $items[] = ['id' => (int)$r['itemid'], 'name' => (string)$r['itemname'], 'unit' => (string)$r['unit'], 'qty' => dt_signed_decimal(dt_sum_to_minor((string)$r['availablequantity']))];
+    }
+
+    return ['success' => true, 'data' => ['finishedgoods' => $fg, 'items' => $items]];
+}
+
+function dt_act_ssdelete(PDO $pdo): array
+{
+    $kind = (string)($_POST['kind'] ?? '');
+    $id   = dt_ss_int('id');
+    if (!isset(DT_SS[$kind])) {
+        throw new DtFail('Unknown record.');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($kind, $id): array {
+        $items = dt_ss_reverse($pdo, $kind, $id);
+        dt_ss_lock($pdo, $items);
+        dt_ss_check($pdo, $items);
+        dt_log_livestock($pdo, 'Delete', 'Livestock ' . $kind . ' deleted: #' . $id);
+
+        return ['success' => true, 'message' => 'Deleted.'];
+    });
+}
+
+function dt_modal_store(): void
+{
+    ?>
+  <div class="modal fade" id="storeModal" tabindex="-1" role="dialog" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable"><div class="modal-content">
+      <div class="modal-header"><h5 class="modal-title">Livestock Store</h5><button type="button" class="close" data-dismiss="modal" aria-label="Close">&times;</button></div>
+      <div class="modal-body">
+        <form id="stForm" class="form-row" autocomplete="off">
+          <input type="hidden" id="stId" value="0">
+          <div class="col-md-4 mb-2"><input class="form-control" id="stName" maxlength="150" placeholder="Item name" required></div>
+          <div class="col-md-3 mb-2"><input class="form-control" id="stCat" list="stCatList" maxlength="50" placeholder="Category (type or choose)" required><datalist id="stCatList"><option value="Feed"><option value="Medicine"><option value="Other"></datalist></div>
+          <div class="col-md-2 mb-2"><input class="form-control" id="stUnit" maxlength="30" placeholder="Unit (kg, bag)" required></div>
+          <div class="col-md-3 mb-2"><button class="btn btn-success btn-sm" type="submit">Save</button> <button class="btn btn-secondary btn-sm" type="reset" id="stClear">Clear</button></div>
+        </form>
+        <table id="stTable" class="table table-hover table-bordered w-100"><thead><tr><th>Name</th><th>Category</th><th>Unit</th><th>Available Quantity</th><th>Unit Cost</th><th>Total Cost</th><th>Action</th></tr></thead></table>
+
+        <hr>
+        <div class="d-flex flex-wrap align-items-center mb-2">
+          <div class="btn-group btn-group-sm mr-3 mb-1" id="ssTabs" role="group" aria-label="Store records">
+            <button type="button" class="btn btn-primary" data-kind="storepurchase">Purchases</button>
+            <button type="button" class="btn btn-secondary" data-kind="storetransfer">Transfers</button>
+            <button type="button" class="btn btn-secondary" data-kind="storeissue">Issues to Livestock</button>
+            <button type="button" class="btn btn-secondary" data-kind="storeadjust">Adjustments</button>
+          </div>
+          <button type="button" class="btn btn-success btn-sm mb-1" id="ssNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New</button>
+        </div>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm" id="ssTable"><thead id="ssHead"></thead><tbody id="ssBody"></tbody></table>
+        </div>
+      </div>
+    </div></div>
+  </div>
+
+  <div class="modal fade" id="ssModal" tabindex="-1" role="dialog" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" role="document">
+      <form class="modal-content" id="ssForm" novalidate autocomplete="off">
+        <div class="modal-header"><h5 class="modal-title" id="ssTitle">Store Record</h5><button type="button" class="close" data-dismiss="modal" aria-label="Close">&times;</button></div>
+        <div class="modal-body">
+          <div class="alert alert-danger py-2" id="ssErr" role="alert" hidden></div>
+          <div class="form-row">
+            <div class="form-group col-md-4"><label for="ssDate">Date <span class="req">*</span></label><input type="date" class="form-control" id="ssDate"></div>
+            <div class="form-group col-md-4 ss-b" data-k="storepurchase"><label for="ssSupplier">Supplier <span class="req">*</span></label><select class="form-control" id="ssSupplier"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storepurchase"><label for="ssRef">Reference</label><input type="text" class="form-control" id="ssRef" maxlength="50"></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssFg">Finished Good (from) <span class="req">*</span></label><select class="form-control" id="ssFg"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssLive">Livestock <span class="req">*</span></label><select class="form-control" id="ssLive"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssAdjType">Type <span class="req">*</span></label><select class="form-control" id="ssAdjType"><option value="Increase">Increase</option><option value="Decrease">Decrease</option></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer storeissue storeadjust"><label for="ssItem">Store Item <span class="req">*</span></label><select class="form-control" id="ssItem"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer storeissue storeadjust"><label for="ssQty">Quantity <span class="req">*</span></label><input type="number" class="form-control" id="ssQty" min="0.01" step="0.01" inputmode="decimal"><div class="helper-line" id="ssInfo" aria-live="polite"></div></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssTreat">Treatment <span class="req">*</span></label><select class="form-control" id="ssTreat"><option value="Expense">Expense</option><option value="Capitalize">Capitalize (adds to Cost Each)</option></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssDebit">Debit Account <span class="req">*</span></label><select class="form-control" id="ssDebit"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssCost">Cost Each ($) (Increase only)</label><input type="number" class="form-control" id="ssCost" min="0" step="0.01" inputmode="decimal" value="0"></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssReason">Reason <span class="req">*</span></label><input type="text" class="form-control" id="ssReason" maxlength="100"></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssCtr">Gain / Loss Account <span class="req">*</span></label><select class="form-control" id="ssCtr"></select></div>
+          </div>
+
+          <div class="ss-b" data-k="storepurchase">
+            <div class="lines-head"><h6 class="lines-title">Lines</h6><button type="button" class="btn btn-primary btn-sm" id="ssAddLine"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add line</button></div>
+            <div class="table-scroll">
+              <table class="table table-bordered lines-table">
+                <thead><tr><th>Store Item</th><th class="w-qty">Quantity</th><th class="w-price">Cost Each ($)</th><th class="w-total text-right">Line Total</th><th class="w-rm"></th></tr></thead>
+                <tbody id="ssLines"></tbody>
+              </table>
+            </div>
+            <div class="form-row mt-3">
+              <div class="form-group col-md-4"><label for="ssPaid">Paid Amount ($)</label><input type="number" class="form-control" id="ssPaid" min="0" step="0.01" inputmode="decimal" value="0"></div>
+              <div class="form-group col-md-4"><label for="ssFrom">Paid From Account</label><select class="form-control" id="ssFrom"></select></div>
+              <div class="form-group col-md-4"><label for="ssPay">Accounts Payable (unpaid part)</label><select class="form-control" id="ssPay"></select></div>
+            </div>
+          </div>
+
+          <div class="form-group"><label for="ssNote">Note</label><input type="text" class="form-control" id="ssNote" maxlength="255"></div>
+        </div>
+        <div class="modal-footer">
+          <div class="totals-box ss-b" data-k="storepurchase" aria-live="polite">
+            <div>Total: <strong id="ssTot">$0.00</strong></div><div>Paid: <strong id="ssPaidView">$0.00</strong></div><div>Balance due: <strong id="ssBal">$0.00</strong></div>
+          </div>
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveSs"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
+function dt_modal_store_old(): void
+{
+    ?>
+  <div class="modal fade" id="storeModal" tabindex="-1" role="dialog" aria-hidden="true">
+    <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable"><div class="modal-content">
+      <div class="modal-header"><h5 class="modal-title">Livestock Store</h5><button type="button" class="close" data-dismiss="modal" aria-label="Close">&times;</button></div>
+      <div class="modal-body">
+        <form id="stForm" class="form-row" autocomplete="off">
+          <input type="hidden" id="stId" value="0">
+          <div class="col-md-4 mb-2"><input class="form-control" id="stName" maxlength="150" placeholder="Item name" required></div>
+          <div class="col-md-3 mb-2"><input class="form-control" id="stCat" list="stCatList" maxlength="50" placeholder="Category (type or choose)" required><datalist id="stCatList"><option value="Feed"><option value="Medicine"><option value="Other"></datalist></div>
+          <div class="col-md-2 mb-2"><input class="form-control" id="stUnit" maxlength="30" placeholder="Unit (kg, bag)" required></div>
+          <div class="col-md-3 mb-2"><button class="btn btn-success btn-sm" type="submit">Save</button> <button class="btn btn-secondary btn-sm" type="reset" id="stClear">Clear</button></div>
+        </form>
+        <table id="stTable" class="table table-hover table-bordered w-100"><thead><tr><th>Name</th><th>Category</th><th>Unit</th><th>Available Quantity</th><th>Unit Cost</th><th>Total Cost</th><th>Action</th></tr></thead></table>
+      </div>
+    </div></div>
+  </div>
+<?php
+}
+
+function dt_modal_livestockstore_old(): void
+{
+    ?>
+  <div class="modal fade" id="livestockStoreModal" tabindex="-1" role="dialog" aria-labelledby="lsTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="lsTitle">Livestock Store</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-row">
+            <div class="form-group col-md-5">
+              <label for="lsSearch">Search</label>
+              <input type="text" class="form-control" id="lsSearch" placeholder="Name, type or stage..." autocomplete="off">
+            </div>
+            <div class="form-group col-md-4">
+              <label for="lsType">Type</label>
+              <select class="form-control" id="lsType"><option value="">All types</option></select>
+            </div>
+            <div class="form-group col-md-3 d-flex align-items-end">
+              <div class="custom-control custom-checkbox mb-2">
+                <input type="checkbox" class="custom-control-input" id="lsInStock" checked>
+                <label class="custom-control-label" for="lsInStock">In stock only</label>
+              </div>
+            </div>
+          </div>
+          <div class="totals-box mb-3" aria-live="polite">
+            <div>Items: <strong id="lsCount">0</strong></div>
+            <div>Animals in stock: <strong id="lsHeads">0</strong></div>
+            <div>Stock value (Price Each): <strong id="lsValue">$0.00</strong></div>
+          </div>
+          <div class="ls-grid" id="lsGrid"></div>
+          <div class="manage-empty" id="lsEmpty" hidden>No livestock found.</div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button></div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
 /** Livestock expenses modals: list, new / edit form, delete confirmation. */
 function dt_modal_lexpenses(): void
 {
@@ -8899,6 +9482,16 @@ function dt_handle_post(): never
         'lexpget'              => 'dt_act_lexpget',
         'lexpsave'             => 'dt_act_lexpsave',
         'lexpdelete'           => 'dt_act_lexpdelete',
+        'storelist'            => 'dt_act_storelist',
+        'storesave'            => 'dt_act_storesave',
+        'storedelete'          => 'dt_act_storedelete',
+        'sslist'               => 'dt_act_sslist',
+        'sslookups'            => 'dt_act_sslookups',
+        'ssdelete'             => 'dt_act_ssdelete',
+        'sspurchasesave'       => 'dt_act_sspurchasesave',
+        'sstransfersave'       => 'dt_act_sstransfersave',
+        'ssissuesave'          => 'dt_act_ssissuesave',
+        'ssadjustsave'         => 'dt_act_ssadjustsave',
         'purchasecalc'         => 'dt_act_purchasecalc',
         'purchaselookups'      => 'dt_act_purchaselookups_ja',
         'purchaseeditlookups'  => 'dt_act_purchaseeditlookups_ja',
@@ -11195,6 +11788,7 @@ function dt_view_list(): void
                     <button type="button" class="btn btn-secondary btn-sm" id="btnQuotations"><i class="fas fa-list-alt mr-1" aria-hidden="true"></i> Quotations</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnAdjustments"><i class="fas fa-sliders-h mr-1" aria-hidden="true"></i> Adjustments</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnExpenses"><i class="fas fa-receipt mr-1" aria-hidden="true"></i> Expenses</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnStore"><i class="fas fa-store mr-1" aria-hidden="true"></i> Livestock Store</button>
                     <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Livestock</button>
                   </div>
                 </div>
@@ -13588,6 +14182,7 @@ dt_modal_purchaseview();
 dt_modal_purchasedelete();
 dt_modal_ladjustments();
 dt_modal_lexpenses();
+dt_modal_store();
 
 $cfg       = ['csrf' => $csrf, 'self' => 'livestock.php', 'maxStock' => DT_MAX_STOCK, 'maxMoney' => 9999999.99, 'maxLines' => DT_MAX_LINES, 'farm' => $co['name'], 'logo' => $co['logo'] !== '' ? $co['logo'] : $logoUrl, 'phone' => $co['phone'], 'email' => $co['email'], 'address' => $co['address']];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
@@ -19987,6 +20582,368 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       }).fail(function () {
         $('#lexpDeleteModal').modal('hide');
       }).always(function () { del.busy = false; $btn.prop('disabled', false); });
+    });
+})();
+</script>
+<style nonce="<?= $n ?>">
+.ls-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.ls-card { background: #ffffff; border: 1px solid var(--line); border-top: 3px solid var(--brand-accent); padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+.ls-card.is-out { border-top-color: var(--danger); }
+.ls-name { font-weight: 600; color: var(--heading); overflow-wrap: anywhere; }
+.ls-meta { display: flex; flex-wrap: wrap; gap: 4px; }
+.ls-row { display: flex; justify-content: space-between; font-size: 14px; }
+.ls-price { font-size: 18px; font-weight: 600; color: var(--brand-primary); }
+.ls-actions { display: flex; gap: 6px; margin-top: auto; padding-top: 6px; }
+.ls-actions .btn { flex: 1 1 0; }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    return; // Livestock Store job not defined yet
+    var $m = $('#livestockStoreModal');
+
+    function allRows() {
+      var a = [];
+      table.rows().every(function () { a.push(this.data()); });
+      return a;
+    }
+
+    function fillTypes() {
+      var cur = $('#lsType').val() || '', seen = {}, names = [];
+      $.each(allRows(), function (i, r) {
+        var k = String(r.type).toLowerCase();
+        if (r.type && !seen[k]) { seen[k] = 1; names.push(String(r.type)); }
+      });
+      names.sort(function (a, b) { return a.toLowerCase() < b.toLowerCase() ? -1 : 1; });
+      var h = '<option value="">All types</option>';
+      $.each(names, function (i, n) { h += '<option value="' + escAttr(n) + '">' + esc(n) + '</option>'; });
+      $('#lsType').html(h).val(cur);
+      if ($('#lsType').val() === null) { $('#lsType').val(''); }
+    }
+
+    function render() {
+      var q = $.trim($('#lsSearch').val()).toLowerCase(), t = String($('#lsType').val() || '').toLowerCase();
+      var only = $('#lsInStock').prop('checked'), rows = allRows().sort(byName), h = '', n = 0, heads = 0, value = 0n;
+
+      $.each(rows, function (i, r) {
+        var stock = Number(r.currentstock);
+        if (only && stock <= 0) { return; }
+        if (t !== '' && String(r.type).toLowerCase() !== t) { return; }
+        if (q !== '' && (r.name + ' ' + r.type + ' ' + r.stage).toLowerCase().indexOf(q) === -1) { return; }
+        n++;
+        heads += stock;
+        value += BigInt(stock) * toMinorSigned(r.priceeach);
+        var id = Number(r.livestockid);
+        h += '<div class="ls-card' + (stock <= 0 ? ' is-out' : '') + '">' +
+               '<div class="ls-name">' + esc(r.name) + '</div>' +
+               '<div class="ls-meta"><span class="badge st-inactive">' + esc(r.type) + '</span>' +
+                 '<span class="badge ' + (String(r.stage).toLowerCase() === 'active' ? 'st-active' : 'st-inactive') + '">' + esc(r.stage) + '</span></div>' +
+               '<div class="ls-price">' + esc(moneyS(r.priceeach)) + ' <small class="text-muted">each</small></div>' +
+               '<div class="ls-row"><span>In stock</span><strong>' + fmtInt(stock) + '</strong></div>' +
+               '<div class="ls-row"><span>Cost Each</span><span>' + esc(moneyS(r.costeach)) + '</span></div>' +
+               '<div class="ls-actions">' +
+                 '<button type="button" class="btn btn-info btn-sm ls-sell" data-id="' + id + '"' + (stock <= 0 ? ' disabled title="No stock"' : '') + '><i class="fas fa-cash-register mr-1" aria-hidden="true"></i> Sell</button>' +
+                 '<button type="button" class="btn btn-success btn-sm ls-buy" data-id="' + id + '"><i class="fas fa-shopping-cart mr-1" aria-hidden="true"></i> Purchase</button>' +
+               '</div></div>';
+      });
+
+      $('#lsGrid').html(h);
+      $('#lsEmpty').prop('hidden', n > 0);
+      $('#lsCount').text(fmtInt(n));
+      $('#lsHeads').text(fmtInt(heads));
+      $('#lsValue').text(minorMoney(value));
+    }
+
+    // Close the store first (Bootstrap 4 cannot stack modals), then open the target modal
+    function go(fn, id) {
+      $m.one('hidden.bs.modal', function () { fn(id); });
+      $m.modal('hide');
+    }
+
+    $('#btnStore').on('click', function () { fillTypes(); render(); $m.modal('show'); });
+    $('#lsSearch').on('input', render);
+    $('#lsType, #lsInStock').on('change', render);
+    $('#lsGrid').on('click', '.ls-sell', function () { go(openSaleModal, Number($(this).attr('data-id'))); });
+    $('#lsGrid').on('click', '.ls-buy', function () { go(openPurchaseModal, Number($(this).attr('data-id'))); });
+    $m.on('shown.bs.modal', function () { $('#lsSearch').trigger('focus'); });
+    table.on('draw', function () { if ($m.hasClass('show')) { fillTypes(); render(); } });
+})();
+</script>
+<script nonce="<?= $n ?>">
+(function () {
+    var dt = null;
+    function reset() { $('#stForm')[0].reset(); $('#stId').val(0); }
+    function init() {
+      var text = function (k) { return { data: k, render: function (d) { return esc(d); } }; };
+      var cash = function (k) { return { data: k, className: 'text-right', render: function (d) { return moneyS(d); } }; };
+      var exp = { columns: [0, 1, 2, 3, 4, 5] };
+      dt = $('#stTable').DataTable({
+        ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'storelist'; d.csrf_token = CSRF; } },
+        columns: [text('name'), text('category'), text('unit'), text('qty'), cash('each'), cash('total'),
+          { data: null, orderable: false, render: function () { return '<button type="button" class="btn btn-primary act-btn st-edit">Edit</button> <button type="button" class="btn btn-danger act-btn st-del">Delete</button>'; } }],
+        dom: "<'dt-top'lBf><'table-scroll'tr>ip",
+        buttons: $.map(['copyHtml5', 'csvHtml5', 'excelHtml5', 'pdfHtml5', 'print'], function (b) { return { extend: b, className: 'btn btn-secondary btn-sm', title: 'Livestock Store', exportOptions: exp }; })
+      });
+    }
+    $('#btnStore').on('click', function () { reset(); $('#storeModal').modal('show'); });
+    $('#storeModal').on('shown.bs.modal', function () { if (dt) { dt.ajax.reload(); } else { init(); } });
+    $('#stClear').on('click', function () { $('#stId').val(0); });
+    $('#stForm').on('submit', function (e) {
+      e.preventDefault();
+      api({ action: 'storesave', itemid: $('#stId').val(), itemname: $('#stName').val(), category: $('#stCat').val(), unit: $('#stUnit').val() }).done(function (r) {
+        if (!r.success) { toastr.error(r.message); return; }
+        toastr.success(r.message); reset(); dt.ajax.reload(null, false);
+      });
+    });
+    $('#stTable').on('click', '.st-edit', function () {
+      var r = dt.row($(this).closest('tr')).data();
+      $('#stId').val(r.itemid); $('#stName').val(r.name).trigger('focus'); $('#stCat').val(r.category); $('#stUnit').val(r.unit);
+    });
+    $('#stTable').on('click', '.st-del', function () {
+      var r = dt.row($(this).closest('tr')).data();
+      if (!window.confirm('Delete ' + r.name + '?')) { return; }
+      api({ action: 'storedelete', itemid: r.itemid }).done(function (res) {
+        toastr[res.success ? 'success' : 'warning'](res.message); reset(); dt.ajax.reload(null, false);
+      });
+    });
+})();
+</script>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var KIND = 'storepurchase', ROWS = [], EDIT = null, LK = null, busy = false;
+    var RQ = /^\d{1,8}(\.\d{1,2})?$/, RC = /^\d{1,7}(\.\d{1,2})?$/, RP = /^\d{1,9}(\.\d{1,2})?$/;
+
+    var META = {
+      storepurchase: { id: 'purchaseid', dk: 'purchasedate', act: 'sspurchasesave', name: 'Purchase',
+        cols: [['purchaseid', '#'], ['purchasedate', 'Date'], ['suppliername', 'Supplier'], ['reference', 'Reference'], ['totalamount', 'Total', 'm'], ['paidamount', 'Paid', 'm']] },
+      storetransfer: { id: 'transferid', dk: 'transferdate', act: 'sstransfersave', name: 'Transfer',
+        cols: [['transferid', '#'], ['transferdate', 'Date'], ['itemname', 'Item'], ['quantity', 'Quantity', 'n'], ['costeach', 'Cost Each', 'm'], ['totalcost', 'Total Cost', 'm']] },
+      storeissue: { id: 'issueid', dk: 'issuedate', act: 'ssissuesave', name: 'Issue to Livestock',
+        cols: [['issueid', '#'], ['issuedate', 'Date'], ['itemname', 'Item'], ['quantity', 'Quantity', 'n'], ['treatment', 'Treatment'], ['totalcost', 'Total Cost', 'm']] },
+      storeadjust: { id: 'adjustmentid', dk: 'adjustmentdate', act: 'ssadjustsave', name: 'Adjustment',
+        cols: [['adjustmentid', '#'], ['adjustmentdate', 'Date'], ['itemname', 'Item'], ['adjustmenttype', 'Type'], ['quantity', 'Quantity', 'n'], ['totalcost', 'Total Cost', 'm'], ['reason', 'Reason']] }
+    };
+    var FM = { date: '#ssDate', supplierid: '#ssSupplier', reference: '#ssRef', finishedgoodid: '#ssFg', livestockid: '#ssLive', itemid: '#ssItem',
+      quantity: '#ssQty', treatment: '#ssTreat', debitaccountid: '#ssDebit', adjustmenttype: '#ssAdjType', costeach: '#ssCost', reason: '#ssReason',
+      counteraccountid: '#ssCtr', paidamount: '#ssPaid', paidfromaccountid: '#ssFrom', payableaccountid: '#ssPay', note: '#ssNote' };
+
+    /* ---------- List ---------- */
+    function renderList() {
+      var m = META[KIND], h = '<tr>';
+      $.each(m.cols, function (i, c) { h += '<th' + (c[2] ? ' class="text-right"' : '') + '>' + esc(c[1]) + '</th>'; });
+      $('#ssHead').html(h + '<th class="text-center">Action</th></tr>');
+      var b = '';
+      $.each(ROWS, function (i, r) {
+        b += '<tr>';
+        $.each(m.cols, function (j, c) {
+          var v = r[c[0]] == null ? '' : r[c[0]];
+          b += '<td' + (c[2] ? ' class="text-right"' : '') + '>' + esc(c[2] === 'm' ? moneyS(v) : v) + '</td>';
+        });
+        b += '<td class="text-center text-nowrap">' +
+             '<button type="button" class="btn btn-primary act-btn ss-edit" data-i="' + i + '" title="Edit"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+             '<button type="button" class="btn btn-danger act-btn ss-del" data-i="' + i + '" title="Delete"><i class="fas fa-trash" aria-hidden="true"></i></button></td></tr>';
+      });
+      $('#ssBody').html(b || '<tr><td colspan="' + (m.cols.length + 1) + '" class="text-center text-muted">No records</td></tr>');
+    }
+    function loadList() {
+      api({ action: 'sslist', kind: KIND }).done(function (res) {
+        if (res.success) { ROWS = res.data; renderList(); } else { toastr.error(res.message); }
+      });
+    }
+    function reloadItems() { if ($.fn.dataTable.isDataTable('#stTable')) { $('#stTable').DataTable().ajax.reload(null, false); } }
+
+    $('#ssTabs').on('click', '[data-kind]', function () {
+      KIND = $(this).attr('data-kind');
+      $('#ssTabs .btn').removeClass('btn-primary').addClass('btn-secondary');
+      $(this).removeClass('btn-secondary').addClass('btn-primary');
+      ROWS = []; renderList(); loadList();
+    });
+    $('#storeModal').on('shown.bs.modal', function () { renderList(); loadList(); });
+
+    /* ---------- Lookups ---------- */
+    function loadLK() {
+      var d = $.Deferred(), lk = {};
+      api({ action: 'purchaselookups' }).done(function (a) {
+        if (!a.success) { toastr.error(a.message); d.reject(); return; }
+        lk.suppliers = a.data.suppliers || []; lk.livestock = a.data.livestock || []; lk.accounts = a.data.accounts || [];
+        jaTake(a.data);
+        api({ action: 'sslookups' }).done(function (b) {
+          if (!b.success) { toastr.error(b.message); d.reject(); return; }
+          lk.fg = b.data.finishedgoods; lk.items = b.data.items; LK = lk; d.resolve();
+        }).fail(function () { d.reject(); });
+      }).fail(function () { d.reject(); });
+      return d.promise();
+    }
+    function itemOpts() {
+      var h = '<option value="">Select item</option>';
+      $.each(LK.items, function (i, r) { h += '<option value="' + Number(r.id) + '">' + esc(r.name + ' (' + r.qty + ' ' + r.unit + ')') + '</option>'; });
+      return h;
+    }
+    function info() {
+      var id = String($('#ssItem').val() || ''), r = null;
+      $.each(LK.items || [], function (i, x) { if (String(x.id) === id) { r = x; } });
+      $('#ssInfo').text(r ? 'Available: ' + r.qty + ' ' + r.unit : '');
+    }
+    function fillDebit(keep) {
+      var key = $('#ssTreat').val() === 'Capitalize' ? 'inventory' : 'cogs';
+      $('#ssDebit').html(jaOpts(key, 'Select account')); jaSet('#ssDebit', keep, JA.defaults[key]);
+    }
+    function fillCtr(keep) {
+      var up = $('#ssAdjType').val() === 'Increase', key = up ? 'revenue' : 'cogs';
+      $('#ssCtr').html(jaOpts(key, up ? 'Select gain account' : 'Select loss account')); jaSet('#ssCtr', keep, JA.defaults[key]);
+      $('#ssCost').prop('disabled', !up);
+    }
+
+    /* ---------- Purchase lines ---------- */
+    function lineHtml() {
+      return '<tr class="line-row"><td><select class="form-control ssl-item">' + itemOpts() + '</select></td>' +
+        '<td class="w-qty"><input type="number" class="form-control ssl-qty" min="0.01" step="0.01" inputmode="decimal"></td>' +
+        '<td class="w-price"><input type="number" class="form-control ssl-cost" min="0" step="0.01" inputmode="decimal" value="0"></td>' +
+        '<td class="w-total ln-total-cell"><output class="ssl-tot">$0.00</output></td>' +
+        '<td class="w-rm text-center"><button type="button" class="btn btn-danger act-btn ssl-rm" title="Remove line"><i class="fas fa-times" aria-hidden="true"></i></button></td></tr>';
+    }
+    function recalc() {
+      var tot = 0n;
+      $('#ssLines tr').each(function () {
+        var q = $.trim($(this).find('.ssl-qty').val()), c = $.trim($(this).find('.ssl-cost').val()), t = 0n;
+        if (RQ.test(q) && RC.test(c)) { t = (toMinor(q, 2) * toMinor(c, 2) + 50n) / 100n; }
+        $(this).find('.ssl-tot').text(minorMoney(t));
+        tot += t;
+      });
+      var pr = $.trim($('#ssPaid').val()) || '0', paid = RP.test(pr) ? toMinor(pr, 2) : 0n, bal = tot - paid;
+      $('#ssTot').text(minorMoney(tot)); $('#ssPaidView').text(minorMoney(paid)); $('#ssBal').text(minorMoney(bal < 0n ? 0n : bal));
+    }
+    function addLine(item, qty, cost) {
+      var $tr = $(lineHtml()).appendTo('#ssLines');
+      if (item) { $tr.find('.ssl-item').val(String(item)); }
+      if (qty !== undefined) { $tr.find('.ssl-qty').val(qty); }
+      if (cost !== undefined) { $tr.find('.ssl-cost').val(cost); }
+      recalc();
+      return $tr;
+    }
+    $('#ssAddLine').on('click', function () { addLine(); });
+    $('#ssLines').on('input', '.ssl-qty, .ssl-cost', recalc);
+    $('#ssLines').on('click', '.ssl-rm', function () { $(this).closest('tr').remove(); if (!$('#ssLines tr').length) { addLine(); } recalc(); });
+    $('#ssPaid').on('input', recalc);
+    $('#ssItem').on('change', info);
+    $('#ssTreat').on('change', function () { fillDebit(0); });
+    $('#ssAdjType').on('change', function () { fillCtr(0); });
+
+    /* ---------- Open the form (new or edit) ---------- */
+    function clearErr() { $('#ssErr').prop('hidden', true).text(''); $('#ssForm .is-invalid').removeClass('is-invalid'); }
+    $('#ssForm').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+
+    function openForm(row) {
+      loadLK().done(function () {
+        var k = KIND, m = META[k];
+        EDIT = row || null;
+        $('#ssForm')[0].reset();
+        clearErr();
+        $('.ss-b').each(function () { $(this).prop('hidden', $(this).attr('data-k').split(' ').indexOf(k) < 0); });
+        $('#ssTitle').text((row ? 'Edit ' : 'New ') + m.name + (row ? ' #' + row[m.id] : ''));
+        $('#ssDate').val(row ? row[m.dk] : ymd(new Date()));
+        $('#ssNote').val(row ? row.note : '');
+        $('#ssItem').html(itemOpts());
+
+        if (k === 'storepurchase') {
+          var s = '<option value="">Select supplier</option>';
+          $.each(LK.suppliers, function (i, r) { s += '<option value="' + Number(r.supplierid) + '">' + esc(r.name) + '</option>'; });
+          $('#ssSupplier').html(s);
+          var a = '<option value="">Select account</option>';
+          $.each(LK.accounts, function (i, r) { a += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname + ' (' + moneyS(r.balance) + ')') + '</option>'; });
+          $('#ssFrom').html(a);
+          $('#ssPay').html(jaOpts('payable', 'Select account'));
+          jaSet('#ssPay', row ? row.payableaccountid : 0, JA.defaults.payable);
+          $('#ssLines').empty();
+          if (row) {
+            $('#ssSupplier').val(String(row.supplierid)); $('#ssRef').val(row.reference); $('#ssPaid').val(row.paidamount);
+            if (Number(row.paidfromaccountid) > 0) { $('#ssFrom').val(String(row.paidfromaccountid)); }
+            $.each(row.lines || [], function (i, l) { addLine(l.itemid, l.quantity, l.costeach); });
+            if (!$('#ssLines tr').length) { addLine(); }
+          } else { $('#ssPaid').val('0'); addLine(); }
+          recalc();
+        }
+        if (k === 'storetransfer') {
+          var f = '<option value="">Select finished good</option>';
+          $.each(LK.fg, function (i, r) { f += '<option value="' + Number(r.id) + '">' + esc(r.name + ' (' + r.qty + ')') + '</option>'; });
+          $('#ssFg').html(f);
+          if (row) { $('#ssFg').val(String(row.finishedgoodid)); $('#ssItem').val(String(row.itemid)); $('#ssQty').val(row.quantity); }
+        }
+        if (k === 'storeissue') {
+          var l = '<option value="">Select livestock</option>';
+          $.each(LK.livestock, function (i, r) { l += '<option value="' + Number(r.livestockid) + '">' + esc(r.name + ' (' + r.type + ', ' + r.stage + ') - stock ' + r.currentstock) + '</option>'; });
+          $('#ssLive').html(l);
+          if (row) { $('#ssLive').val(String(row.livestockid)); $('#ssItem').val(String(row.itemid)); $('#ssQty').val(row.quantity); $('#ssTreat').val(row.treatment); }
+          fillDebit(row ? row.debitaccountid : 0);
+        }
+        if (k === 'storeadjust') {
+          if (row) { $('#ssAdjType').val(row.adjustmenttype); $('#ssItem').val(String(row.itemid)); $('#ssQty').val(row.quantity); $('#ssCost').val(row.costeach); $('#ssReason').val(row.reason); }
+          fillCtr(row ? row.counteraccountid : 0);
+        }
+        info();
+        gotoModal('#ssModal');
+      });
+    }
+
+    $('#ssNew').on('click', function () { openForm(null); });
+    $('#ssBody').on('click', '.ss-edit', function () { openForm(ROWS[Number($(this).attr('data-i'))]); });
+    $('#ssBody').on('click', '.ss-del', function () {
+      var r = ROWS[Number($(this).attr('data-i'))], m = META[KIND];
+      if (!window.confirm('Delete ' + m.name + ' #' + r[m.id] + '? Stock and its journal entry are reversed.')) { return; }
+      api({ action: 'ssdelete', kind: KIND, id: r[m.id] }).done(function (res) {
+        if (res.success) { toastr.success(res.message); loadList(); reloadItems(); table.ajax.reload(null, false); }
+        else if (res.blocked) { toastr.warning(res.message); }
+        else { toastr.error(res.message); }
+      });
+    });
+
+    /* ---------- Save ---------- */
+    $('#ssForm').on('submit', function (e) {
+      e.preventDefault();
+      if (busy) { return; }
+      clearErr();
+      var k = KIND, m = META[k];
+      var d = { action: m.act, kind: k, id: EDIT ? EDIT[m.id] : 0, date: $.trim($('#ssDate').val()), note: $.trim($('#ssNote').val()) };
+      if (!realDate(d.date)) { $('#ssDate').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Enter a valid date.').prop('hidden', false); return; }
+
+      if (k === 'storepurchase') {
+        var lines = [];
+        $('#ssLines tr').each(function () {
+          lines.push({ itemid: $(this).find('.ssl-item').val() || 0, quantity: $.trim($(this).find('.ssl-qty').val()), costeach: $.trim($(this).find('.ssl-cost').val()) });
+        });
+        d.supplierid = $('#ssSupplier').val() || 0; d.reference = $.trim($('#ssRef').val());
+        d.paidamount = $.trim($('#ssPaid').val()) || '0'; d.paidfromaccountid = $('#ssFrom').val() || 0; d.payableaccountid = $('#ssPay').val() || 0;
+        d.lines = JSON.stringify(lines);
+      } else {
+        d.itemid = $('#ssItem').val() || 0; d.quantity = $.trim($('#ssQty').val());
+        if (k === 'storetransfer') { d.finishedgoodid = $('#ssFg').val() || 0; }
+        if (k === 'storeissue') { d.livestockid = $('#ssLive').val() || 0; d.treatment = $('#ssTreat').val(); d.debitaccountid = $('#ssDebit').val() || 0; }
+        if (k === 'storeadjust') {
+          d.adjustmenttype = $('#ssAdjType').val(); d.costeach = $.trim($('#ssCost').val()) || '0';
+          d.reason = $.trim($('#ssReason').val()); d.counteraccountid = $('#ssCtr').val() || 0;
+        }
+      }
+
+      busy = true;
+      var $btn = $('#btnSaveSs').prop('disabled', true);
+      api(d).done(function (res) {
+        if (res.success) {
+          toastr.success(res.message);
+          table.ajax.reload(null, false);
+          $('#ssModal').modal('hide');   // hidden handler returns to the Store modal, which reloads the lists
+          return;
+        }
+        $('#ssErr').text(res.message).prop('hidden', false);
+        var $f = FM[res.field] ? $(FM[res.field]) : $();
+        if ($f.length && !$f.closest('.ss-b').prop('hidden')) { $f.addClass('is-invalid').trigger('focus'); }
+        toastr.error(res.message);
+      }).always(function () { busy = false; $btn.prop('disabled', false); });
+    });
+
+    $('#ssModal').on('hidden.bs.modal', function () {
+      if (navigating) { return; }
+      $('#storeModal').modal('show');
     });
 })();
 </script>
