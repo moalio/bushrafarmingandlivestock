@@ -9095,7 +9095,7 @@ function dt_modal_store(): void
             <div class="form-group col-md-4"><label for="ssDate">Date <span class="req">*</span></label><input type="date" class="form-control" id="ssDate"></div>
             <div class="form-group col-md-4 ss-b" data-k="storepurchase"><label for="ssSupplier">Supplier <span class="req">*</span></label><select class="form-control" id="ssSupplier"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storepurchase"><label for="ssRef">Reference</label><input type="text" class="form-control" id="ssRef" maxlength="50"></div>
-            <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssSrc">Source <span class="req">*</span></label><select class="form-control" id="ssSrc"><option value="fg">Finished Good</option><option value="product">Product</option></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssSrc">Source <span class="req">*</span></label><select class="form-control" id="ssSrc"><option value="">Select</option><option value="fg">Finished Good</option><option value="product">Product</option></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer" id="ssFgWrap"><label for="ssFg">Finished Good (from) <span class="req">*</span></label><select class="form-control" id="ssFg"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer" id="ssProdWrap"><label for="ssProd">Product (from) <span class="req">*</span></label><select class="form-control" id="ssProd"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssLive">Livestock <span class="req">*</span></label><select class="form-control" id="ssLive"></select></div>
@@ -20911,9 +20911,9 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     $('#ssItem').on('change', info);
     FM.productid = '#ssProd';
     function srcToggle() {
-      var isProduct = $('#ssSrc').val() === 'product';
-      $('#ssFgWrap').prop('hidden', isProduct);
-      $('#ssProdWrap').prop('hidden', !isProduct);
+      var src = $('#ssSrc').val();
+      $('#ssFgWrap').prop('hidden', src !== 'fg');
+      $('#ssProdWrap').prop('hidden', src !== 'product');
     }
     $('#ssSrc').on('change', srcToggle);
     $('#ssTreat').on('change', function () { fillDebit(0); });
@@ -21017,6 +21017,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       } else {
         d.itemid = $('#ssItem').val() || 0; d.quantity = $.trim($('#ssQty').val());
         if (k === 'storetransfer') {
+          if (!$('#ssSrc').val()) { $('#ssSrc').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the source.').prop('hidden', false); return; }
           if ($('#ssSrc').val() === 'product') {
             if (!$('#ssProd').val()) { $('#ssProd').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select a product.').prop('hidden', false); return; }
             d.productid = $('#ssProd').val();
