@@ -11434,6 +11434,7 @@ label .req { color: var(--danger); }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
 .helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); }
 .line-warn { margin-top: 4px; font-size: 13px; font-weight: 500; color: var(--warning); }
+#lNameExists { color: var(--brand-primary); }
 .totals-box { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 4px 24px; font-size: 14px; }
 .totals-box strong { color: var(--brand-primary); }
 .modal-footer .totals-box { margin-right: auto; }
@@ -11872,6 +11873,7 @@ function dt_view_list(): void
                     <button type="button" class="btn btn-secondary btn-sm" id="btnExpenses"><i class="fas fa-receipt mr-1" aria-hidden="true"></i> Expenses</button>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnStore"><i class="fas fa-store mr-1" aria-hidden="true"></i> Livestock Store</button>
                     <button type="button" class="btn btn-primary btn-sm" id="btnAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Livestock</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btnBirth"><i class="fas fa-baby mr-1" aria-hidden="true"></i> Record Birth</button>
                   </div>
                 </div>
 
@@ -14534,7 +14536,11 @@ $n         = dt_n();
       $('#livestockModal').modal('show');
     }
 
-    $('#btnAdd').on('click', function () { openLivestockModal(null); });
+    $('#btnAdd').on('click', function () { window.lvBirth = false; openLivestockModal(null); });
+    $('#btnBirth').on('click', function () { window.lvBirth = true; openLivestockModal(null); });
+    $('#livestockModal').on('show.bs.modal', function () {
+      if (window.lvBirth && Number($('#lId').val()) === 0) { $('#livestockModalTitle').text('Record Birth'); }
+    });
     $('#livestockTable tbody').on('click', '.btn-edit', function () { openLivestockModal(rowData(this)); });
     $('#livestockModal').on('shown.bs.modal', function () { $('#lName').trigger('focus'); });
     $('#lName, #lType, #lStock, #lCostEach, #lpriceeach, #lStage').on('input', function () { $(this).removeClass('is-invalid'); });
@@ -15393,7 +15399,10 @@ $n         = dt_n();
     }
 
     function lvOpeningRefresh() {
-      var v = lvOpeningValue(), none = lvEditing && !lvHadOpening;
+      var adding = window.lvFromAdd;
+      $('#lStock').closest('.form-group').prop('hidden', adding);
+      $('#lCostEach').closest('.form-row').prop('hidden', adding);
+      var v = lvOpeningValue(), none = adding || (lvEditing && !lvHadOpening);
       $('#lOpeningWrap').prop('hidden', none);
       $('#lInvReq, #lEqReq, #lOpenDateReq').prop('hidden', false);
       $('#lOpeningInfo').text(none ? '' : (lvEditing
@@ -15436,6 +15445,7 @@ $n         = dt_n();
           clearInvalid();
           qpResetModal('#livestockModal');
           lvEditing = !!d;
+          window.lvFromAdd = !d && !window.lvBirth;
           lvHadOpening = !!res.data.has;
           lvOpenQty = Number(res.data.qty || 0);
           lvOpenCost = String(res.data.cost || '0.00');
@@ -15555,7 +15565,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       if (same) {
         $w.text('"' + same.name + '" with type ' + same.type + ' and stage ' + same.stage + ' already exists. Choose a different Type or Stage, or use Edit on that row.').prop('hidden', false);
       } else if (any) {
-        $w.text('').prop('hidden', true);
+        $w.text('"' + any.name + '" already exists (Type: ' + any.type + ', Stage: ' + any.stage + ').').prop('hidden', false);
       } else {
         $w.text('').prop('hidden', true);
       }
@@ -15592,6 +15602,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     /* Existing livestock whose name CONTAINS the typed text (Add mode only), read from the rows already loaded in the table */
     var LV_SUGGEST_MAX = 8;
     function lvSuggest() {
+      return; // suggestions off
       var $box = $('#lNameSuggest'), q = $.trim($('#lName').val()).toLowerCase(), adding = Number($('#lId').val()) === 0, hits = [];
       if (adding && q !== '') {
         table.rows().every(function () {

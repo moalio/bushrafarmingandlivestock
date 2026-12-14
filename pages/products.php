@@ -7560,7 +7560,7 @@ $n         = dt_n();
       return (/^\d+$/.test(s) && RE_PRICE.test(c)) ? BigInt(s) * toMinor(c, 2) : 0n;
     }
     function pdRefresh() {
-      var v = pdValue(), none = pdEditing && !pdHadOpening;
+      var v = pdValue(), none = !pdEditing || !pdHadOpening;
       $('#pOpeningWrap').prop('hidden', none);
       $('#pOpeningInfo').prop('hidden', !pdEditing && v <= 0n);
       $('#pOpeningInfo').text(pdEditing
@@ -7583,6 +7583,7 @@ $n         = dt_n();
           if (!res.success) { return; }
           $('#productForm')[0].reset(); clr('#productForm');
           pdEditing = !!d; pdHadOpening = !!res.data.has; pdOpenQty = Number(res.data.qty || 0); pdOpenCost = String(res.data.cost || '0.00');
+          $('#pStock, #pUnitCost, #pUnitPrice, #pExpire').closest('.form-group').prop('hidden', !d);
           $('#pId').val(d ? d.productid : 0);
           $('#pName').val(d ? d.productname : '');
           $('#pPurchase').val(d ? d.purchaseunit : 'Carton');
