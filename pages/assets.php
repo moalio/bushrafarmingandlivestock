@@ -1844,7 +1844,7 @@ function dt_view_list(): void
                           <th>Adjustment</th>
                           <th>Asset</th>
                           <th>Description</th>
-                          <th class="text-right">Amount</th>
+                          <th class="text-right">Cost</th>
                           <th>Date</th>
                           <th class="px120 text-center">Action</th>
                         </tr>
@@ -1889,7 +1889,7 @@ function dt_view_list(): void
                           <th>Type</th>
                           <th>Class</th>
                           <th>Date</th>
-                          <th class="text-right">Amount</th>
+                          <th class="text-right">Cost</th>
                           <th class="text-right">Remaining</th>
                           <th class="px120 text-center">Action</th>
                         </tr>
@@ -1910,7 +1910,7 @@ function dt_view_list(): void
                           <th>Type</th>
                           <th>Class</th>
                           <th>Date</th>
-                          <th class="text-right">Amount</th>
+                          <th class="text-right">Cost</th>
                           <th class="text-right">Remaining</th>
                         </tr>
                       </thead>
