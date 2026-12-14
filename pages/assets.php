@@ -127,6 +127,41 @@ function dt_save_asset_extra(PDO $pdo, int $assetId, array $d): void
     );
 }
 
+/** Remove the journal entry of an asset purchase (its lines are deleted by cascade). */
+function dt_remove_asset_journal(PDO $pdo, int $assetId): void
+{
+    dt_q(
+        $pdo,
+        "DELETE FROM journalentries WHERE sourcetype = 'assetpurchase' AND sourceid = :id",
+        ['id' => $assetId]
+    );
+}
+
+/** Post (or re-post) the journal of an asset purchase: Debit the asset account, Credit the paying account. Call inside the asset transaction. */
+function dt_post_asset_journal(PDO $pdo, int $assetId, array $d): void
+{
+    dt_remove_asset_journal($pdo, $assetId);
+
+    dt_q(
+        $pdo,
+        "INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount)
+         VALUES (:dt, 'assetpurchase', :id, :d, :m)",
+        [
+            'dt' => $d['date'], 'id' => $assetId, 'm' => dt_f2($d['amount']),
+            'd'  => mb_substr('Asset purchase #' . $assetId . ' ' . $d['name'], 0, 255),
+        ]
+    );
+    $entryId = (int)$pdo->lastInsertId();
+
+    foreach ([[$d['debit'], $d['amount'], 0.0], [$d['credit'], 0.0, $d['amount']]] as [$accountId, $dr, $cr]) {
+        dt_q(
+            $pdo,
+            'INSERT INTO journallines (journalentryid, accountid, debit, credit, skipbalance) VALUES (:e, :a, :dr, :cr, 0)',
+            ['e' => $entryId, 'a' => $accountId, 'dr' => dt_f2($dr), 'cr' => dt_f2($cr)]
+        );
+    }
+}
+
 /** Read and validate the depreciation fields of the posted adjustment. */
 function dt_read_depreciation_extra(): array
 {
@@ -1184,6 +1219,7 @@ function dt_act_save_asset(PDO $pdo): array
                 ['n' => $d['name'], 't' => $d['type'], 'c' => $d['class'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'id' => $d['id']]
             );
             dt_save_asset_extra($pdo, $d['id'], $d);
+            dt_post_asset_journal($pdo, $d['id'], $d);
             dt_log_asset($pdo, 'Update', 'Asset updated: ' . $text);
 
             return ['success' => true, 'message' => 'Asset updated successfully.'];
@@ -1194,7 +1230,9 @@ function dt_act_save_asset(PDO $pdo): array
             'INSERT INTO assets (name, assettype, assetclass, amount, assetdate) VALUES (:n, :t, :c, :m, :dt)',
             ['n' => $d['name'], 't' => $d['type'], 'c' => $d['class'], 'm' => dt_f2($d['amount']), 'dt' => $d['date']]
         );
-        dt_save_asset_extra($pdo, (int)$pdo->lastInsertId(), $d);
+        $newAssetId = (int)$pdo->lastInsertId();
+        dt_save_asset_extra($pdo, $newAssetId, $d);
+        dt_post_asset_journal($pdo, $newAssetId, $d);
         dt_log_asset($pdo, 'Add', 'Asset added: ' . $text);
 
         return ['success' => true, 'message' => 'Asset added successfully.'];
@@ -1228,6 +1266,7 @@ function dt_act_delete_asset(PDO $pdo): array
             throw new DtFail('You cannot delete this asset because it has adjustments.', true);
         }
 
+        dt_remove_asset_journal($pdo, $assetId);
         dt_q($pdo, 'DELETE FROM assets WHERE assetid = :id', ['id' => $assetId]);
         dt_log_asset(
             $pdo,
