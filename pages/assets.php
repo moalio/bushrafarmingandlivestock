@@ -922,6 +922,8 @@ function dt_list_assets(PDO $pdo, array $in, ?string $assetType = null): array
     if ($assetType !== null) {
         $conds[]              = 'a.assettype = :atype';
         $baseParams['atype']  = $assetType;
+    } else {
+        $conds[] = "a.assettype <> 'Supply'"; // supplies are listed only in the Supplies tab
     }
 
     $recordsTotal = (int)dt_q(
@@ -2736,6 +2738,7 @@ $n         = dt_n();
     function dtCalcDepreciation() {
       var isSupply = $.trim($('#aType').val()).toLowerCase() === 'supply';
       $('#aSalvage, #aLife').closest('.form-row').prop('hidden', isSupply);
+      $('label[for="aAmount"]').html((isSupply ? 'Amount' : 'Historical Cost') + ' <span class="req">*</span>');
       var cost    = parseFloat($('#aAmount').val());
       var salvage = parseFloat($('#aSalvage').val()) || 0;
       var life    = parseInt($('#aLife').val(), 10);
@@ -2967,7 +2970,7 @@ $n         = dt_n();
     $('#asTabContent').on('click', '.btn-edit', function () {
       var key = keyOf(this);
       var d   = tables[key].row($(this).closest('tr')).data();
-      if (key === 'assets') { openAsset(d); } else { openAdjustment(key, d); }
+      if (!TABS[key].adj) { openAsset(d); } else { openAdjustment(key, d); }
     });
 
     var deleteAssetId = 0;
@@ -2976,7 +2979,7 @@ $n         = dt_n();
     $('#asTabContent').on('click', '.btn-del', function () {
       var key = keyOf(this);
       var d   = tables[key].row($(this).closest('tr')).data();
-      if (key === 'assets') {
+      if (!TABS[key].adj) {
         deleteAssetId = d.assetid;
         $('#delText').empty().append(
           document.createTextNode('Delete asset '),
