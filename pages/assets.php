@@ -122,8 +122,8 @@ function dt_save_asset_extra(PDO $pdo, int $assetId, array $d): void
 
     dt_q(
         $pdo,
-        'UPDATE assets SET salvagevalue = :s, usefullife = :l, depreciationperiod = :p, debitaccountid = :dr, creditaccountid = :cr WHERE assetid = :id',
-        ['s' => dt_f2($d['salvage']), 'l' => $d['life'], 'p' => $d['period'], 'dr' => $d['debit'], 'cr' => $d['credit'], 'id' => $assetId]
+        'UPDATE assets SET issupply = :sup, salvagevalue = :s, usefullife = :l, depreciationperiod = :p, debitaccountid = :dr, creditaccountid = :cr WHERE assetid = :id',
+        ['sup' => $d['issupply'], 's' => dt_f2($d['salvage']), 'l' => $d['life'], 'p' => $d['period'], 'dr' => $d['debit'], 'cr' => $d['credit'], 'id' => $assetId]
     );
 }
 
@@ -707,6 +707,7 @@ function dt_read_asset_input(): array
     $type  = trim((string)($_POST['assettype'] ?? ''));
     $class = trim((string)($_POST['assetclass'] ?? ''));
     $date  = trim((string)($_POST['assetdate'] ?? ''));
+    $issupply = (int)($_POST['issupply'] ?? 0) === 1 ? 1 : 0;
 
     if ($name === '') {
         throw new DtFail('Asset name is required.', false, 'name');
@@ -726,6 +727,9 @@ function dt_read_asset_input(): array
             break;
         }
     }
+    if ($issupply === 1) {
+        // a supply keeps the class chosen by the user
+    }
     if (!in_array($class, DT_ASSET_CLASSES, true)) {
         throw new DtFail('Select a valid class (Current or Fixed).', false, 'assetclass');
     }
@@ -734,8 +738,8 @@ function dt_read_asset_input(): array
     }
     $amount = dt_read_amount($_POST['amount'] ?? '');
 
-    return ['id' => $id, 'name' => $name, 'type' => $type, 'class' => $class, 'date' => $date, 'amount' => $amount]
-        + dt_read_asset_extra($class === 'Current' ? 'Supply' : $type, $amount);
+    return ['id' => $id, 'name' => $name, 'type' => $type, 'class' => $class, 'issupply' => $issupply, 'date' => $date, 'amount' => $amount]
+        + dt_read_asset_extra($issupply === 1 || $class === 'Current' ? 'Supply' : $type, $amount);
 }
 
 /**
@@ -786,7 +790,7 @@ function dt_lock_asset(PDO $pdo, int $assetId): ?array
 {
     $row = dt_q(
         $pdo,
-        'SELECT assetid, name, assettype, assetclass, amount, assetdate, salvagevalue FROM assets WHERE assetid = :id FOR UPDATE',
+        'SELECT assetid, name, assettype, assetclass, amount, assetdate, salvagevalue, issupply FROM assets WHERE assetid = :id FOR UPDATE',
         ['id' => $assetId]
     )->fetch();
 
@@ -920,10 +924,10 @@ function dt_list_assets(PDO $pdo, array $in, ?string $assetType = null): array
     $conds      = [];
     $baseParams = [];
     if ($assetType !== null) {
-        $conds[]              = 'a.assetclass = :atype';
-        $baseParams['atype']  = $assetType;
+        $conds[]              = 'a.issupply = 1';
+        // no parameter needed: supplies of both classes are listed
     } else {
-        $conds[] = "a.assetclass <> 'Current'"; // supplies are listed only in the Supplies tab
+        $conds[] = "a.issupply = 0"; // supplies are listed only in the Supplies tab
     }
 
     $recordsTotal = (int)dt_q(
@@ -952,7 +956,7 @@ function dt_list_assets(PDO $pdo, array $in, ?string $assetType = null): array
     $rows = dt_q(
         $pdo,
         "SELECT a.assetid, a.name, a.assettype, a.assetclass, a.assetdate, a.amount, {$rem} AS remaining,
-                a.salvagevalue, a.usefullife, a.depreciationperiod, a.debitaccountid, a.creditaccountid
+                a.issupply, a.salvagevalue, a.usefullife, a.depreciationperiod, a.debitaccountid, a.creditaccountid
            FROM assets a{$where}
        ORDER BY {$orderSql}" . $in['limit'],
         $params
@@ -965,6 +969,7 @@ function dt_list_assets(PDO $pdo, array $in, ?string $assetType = null): array
             'name'       => (string)($r['name'] ?? ''),
             'assettype'  => (string)($r['assettype'] ?? ''),
             'assetclass' => (string)($r['assetclass'] ?? ''),
+            'issupply'   => (int)$r['issupply'],
             'salvagevalue'       => round((float)$r['salvagevalue'], 2),
             'usefullife'         => $r['usefullife'] === null ? '' : (int)$r['usefullife'],
             'depreciationperiod' => (string)$r['depreciationperiod'],
@@ -1094,9 +1099,9 @@ function dt_act_asset_options(PDO $pdo): array
                 GREATEST(a.amount - COALESCE((SELECT SUM(j.amount) FROM assetadjustments j
                                                WHERE j.assetid = a.assetid AND j.adjustmentid <> :ex), 0), 0) AS remaining
            FROM assets a
-          WHERE a.assetclass = :t
+          WHERE a.issupply = :sup AND (a.assetclass = :t OR a.issupply = 1)
        ORDER BY a.name, a.assetid',
-        ['ex' => $exclude, 't' => DT_ADJ_TYPES[$type]]
+        ['ex' => $exclude, 't' => DT_ADJ_TYPES[$type], 'sup' => $type === 'Supply Adjustment' ? 1 : 0]
     )->fetchAll();
 
     $options = [];
@@ -1234,7 +1239,7 @@ function dt_act_save_adjustment(PDO $pdo): array
     return dt_transaction(static function (PDO $pdo) use ($d): array {
         // 1) the asset (locked BEFORE its adjustment total is read)
         $asset = dt_lock_asset($pdo, $d['asset']);
-        if ($asset === null || (string)$asset['assetclass'] !== DT_ADJ_TYPES[$d['type']]) {
+        if ($asset === null || ($d['type'] === 'Depreciation' && (string)$asset['assetclass'] !== DT_ADJ_TYPES[$d['type']]) || (int)$asset['issupply'] !== ($d['type'] === 'Supply Adjustment' ? 1 : 0)) {
             throw new DtFail('Select a valid asset.', false, 'assetid');
         }
 
@@ -2736,9 +2741,9 @@ $n         = dt_n();
                          salvagevalue: '#aSalvage', usefullife: '#aLife', debitaccountid: '#aDebit', creditaccountid: '#aCredit' };
 
     function dtCalcDepreciation() {
-      var isSupply = $('#aClass').val() === 'Current';
+      var isSupply = isSupplyForm || $('#aClass').val() === 'Current';
       $('#aSalvage, #aLife').closest('.form-row').prop('hidden', isSupply);
-      $('label[for="aAmount"]').html((isSupply ? 'Amount' : 'Historical Cost') + ' <span class="req">*</span>');
+      $('label[for="aAmount"]').html((isSupplyForm ? 'Amount' : 'Historical Cost') + ' <span class="req">*</span>');
       var cost    = parseFloat($('#aAmount').val());
       var salvage = parseFloat($('#aSalvage').val()) || 0;
       var life    = parseInt($('#aLife').val(), 10);
@@ -2760,7 +2765,10 @@ $n         = dt_n();
       else if (t === 'supply') { $('#aClass').val('Current'); }
     });
 
+    var isSupplyForm = false; // true = Add / Edit Supply
     function openAsset(d, presetType) {
+      isSupplyForm = d ? Number(d.issupply) === 1 : presetType === 'Supply';
+      $('#aClass').prop('disabled', false);
       $('#assetForm')[0].reset();
       clearInvalid(ASSET_FIELDS, ASSET_FB);
       if (d) {
@@ -2821,6 +2829,7 @@ $n         = dt_n();
         name: name,
         assettype: type,
         assetclass: klass,
+        issupply: isSupplyForm ? 1 : 0,
         assetdate: date,
         amount: $('#aAmount').val(),
         salvagevalue: $('#aSalvage').val(),
