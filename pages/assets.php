@@ -150,6 +150,21 @@ function dt_read_depreciation_extra(): array
     return ['period' => $period, 'count' => (int)$count, 'debit' => $debit, 'credit' => $credit];
 }
 
+/** Read and validate the accounts of a posted supply adjustment (no period fields). */
+function dt_read_supply_extra(): array
+{
+    $debit  = max(0, (int)($_POST['debitaccountid'] ?? 0));
+    $credit = max(0, (int)($_POST['creditaccountid'] ?? 0));
+    if ($debit === 0) {
+        throw new DtFail('Select the debit account.', false, 'debitaccountid');
+    }
+    if ($credit === 0 || $credit === $debit) {
+        throw new DtFail('Select a different credit account.', false, 'creditaccountid');
+    }
+
+    return ['period' => null, 'count' => null, 'debit' => $debit, 'credit' => $credit];
+}
+
 /** Depreciation amount for the chosen duration. Call inside the transaction, after the asset is locked. */
 function dt_depreciation_amount(PDO $pdo, array $asset, array $d, int $remainCents): float
 {
@@ -183,7 +198,7 @@ function dt_remove_depreciation_journal(PDO $pdo, int $adjustmentId): void
 {
     dt_q(
         $pdo,
-        "DELETE FROM journalentries WHERE sourcetype = 'assetdepreciation' AND sourceid = :id",
+        "DELETE FROM journalentries WHERE sourcetype IN ('assetdepreciation', 'supplyadjustment') AND sourceid = :id",
         ['id' => $adjustmentId]
     );
 }
@@ -216,10 +231,11 @@ function dt_save_depreciation(PDO $pdo, int $adjustmentId, array $d, string $ass
     dt_q(
         $pdo,
         "INSERT INTO journalentries (entrydate, sourcetype, sourceid, description, totalamount)
-         VALUES (:dt, 'assetdepreciation', :id, :d, :m)",
+         VALUES (:dt, :st, :id, :d, :m)",
         [
             'dt' => $d['date'], 'id' => $adjustmentId, 'm' => dt_f2($d['amount']),
-            'd'  => mb_substr('Depreciation #' . $adjustmentId . ' ' . $assetName . ' - ' . $d['desc'], 0, 255),
+            'st' => $d['period'] === null ? 'supplyadjustment' : 'assetdepreciation',
+            'd'  => mb_substr(($d['period'] === null ? 'Supply adjustment #' : 'Depreciation #') . $adjustmentId . ' ' . $assetName . ' - ' . $d['desc'], 0, 255),
         ]
     );
     $entryId = (int)$pdo->lastInsertId();
@@ -775,7 +791,7 @@ function dt_read_adjustment_input(): array
     }
 
     return ['id' => $id, 'type' => $type, 'asset' => $asset, 'amount' => $amount, 'desc' => $desc, 'date' => $date]
-        + ($type === 'Depreciation' ? dt_read_depreciation_extra() : []);
+        + ($type === 'Depreciation' ? dt_read_depreciation_extra() : dt_read_supply_extra());
 }
 
 /**
@@ -1277,9 +1293,7 @@ function dt_act_save_adjustment(PDO $pdo): array
                   WHERE adjustmentid = :id',
                 ['a' => $d['asset'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'd' => $d['desc'], 'id' => $d['id']]
             );
-            if ($d['type'] === 'Depreciation') {
-                dt_save_depreciation($pdo, $d['id'], $d, (string)$asset['name']);
-            }
+            dt_save_depreciation($pdo, $d['id'], $d, (string)$asset['name']);
             dt_log_asset($pdo, 'Update', $d['type'] . ' updated: ' . $text);
 
             return ['success' => true, 'message' => $label . ' updated successfully.'];
@@ -1291,9 +1305,7 @@ function dt_act_save_adjustment(PDO $pdo): array
              VALUES (:a, :t, :m, :dt, :d)',
             ['a' => $d['asset'], 't' => $d['type'], 'm' => dt_f2($d['amount']), 'dt' => $d['date'], 'd' => $d['desc']]
         );
-        if ($d['type'] === 'Depreciation') {
-            dt_save_depreciation($pdo, (int)$pdo->lastInsertId(), $d, (string)$asset['name']);
-        }
+        dt_save_depreciation($pdo, (int)$pdo->lastInsertId(), $d, (string)$asset['name']);
         dt_log_asset($pdo, 'Add', $d['type'] . ' added: ' . $text);
 
         return ['success' => true, 'message' => $label . ' added successfully.'];
@@ -2913,9 +2925,10 @@ $n         = dt_n();
       $('#jId').val(tid);
       $('#jType').val(cfg.kind);
       var isDep = cfg.kind === 'Depreciation';
-      $('#jDepFields').prop('hidden', !isDep);
+      $('#jDepFields').prop('hidden', false);
+      $('#jPeriod').closest('.form-row').prop('hidden', !isDep);
       $('#jAmount').prop('readonly', isDep);
-      if (d && isDep) {
+      if (d) {
         $('#jPeriod').val(d.depreciationperiod || 'Monthly');
         $('#jCount').val(d.periodcount);
         $('#jDebit').val(d.debitaccountid || '');
