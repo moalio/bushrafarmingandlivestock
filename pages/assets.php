@@ -2755,7 +2755,7 @@ $n         = dt_n();
     function dtCalcDepreciation() {
       var isSupply = isSupplyForm || $('#aClass').val() === 'Current';
       $('#aSalvage, #aLife').closest('.form-row').prop('hidden', isSupply);
-      $('label[for="aAmount"]').html((isSupplyForm ? 'Amount' : 'Historical Cost') + ' <span class="req">*</span>');
+      $('label[for="aAmount"]').html((isSupplyForm ? 'Cost' : 'Historical Cost') + ' <span class="req">*</span>');
       var cost    = parseFloat($('#aAmount').val());
       var salvage = parseFloat($('#aSalvage').val()) || 0;
       var life    = parseInt($('#aLife').val(), 10);
