@@ -44,7 +44,7 @@ const DT_MAX_AMOUNT = 1000000000;
 const DT_MAX_PAGE   = 1000;
 
 /** Adjustment type => asset type it may be applied to. */
-const DT_ADJ_TYPES = ['Depreciation' => 'Equipment', 'Supply Adjustment' => 'Supply'];
+const DT_ADJ_TYPES = ['Depreciation' => 'Fixed', 'Supply Adjustment' => 'Current']; // value = asset CLASS
 
 /** Asset types. */
 const DT_ASSET_TYPES = ['Equipment', 'Supply'];
@@ -735,7 +735,7 @@ function dt_read_asset_input(): array
     $amount = dt_read_amount($_POST['amount'] ?? '');
 
     return ['id' => $id, 'name' => $name, 'type' => $type, 'class' => $class, 'date' => $date, 'amount' => $amount]
-        + dt_read_asset_extra($type, $amount);
+        + dt_read_asset_extra($class === 'Current' ? 'Supply' : $type, $amount);
 }
 
 /**
@@ -920,10 +920,10 @@ function dt_list_assets(PDO $pdo, array $in, ?string $assetType = null): array
     $conds      = [];
     $baseParams = [];
     if ($assetType !== null) {
-        $conds[]              = 'a.assettype = :atype';
+        $conds[]              = 'a.assetclass = :atype';
         $baseParams['atype']  = $assetType;
     } else {
-        $conds[] = "a.assettype <> 'Supply'"; // supplies are listed only in the Supplies tab
+        $conds[] = "a.assetclass <> 'Current'"; // supplies are listed only in the Supplies tab
     }
 
     $recordsTotal = (int)dt_q(
@@ -1067,7 +1067,7 @@ function dt_act_list(PDO $pdo): array
         return dt_list_adjustments($pdo, $in, $kind);
     }
     if ($kind === 'supply_assets') {
-        return dt_list_assets($pdo, $in, 'Supply');
+        return dt_list_assets($pdo, $in, 'Current');
     }
 
     return dt_list_assets($pdo, $in);
@@ -1094,7 +1094,7 @@ function dt_act_asset_options(PDO $pdo): array
                 GREATEST(a.amount - COALESCE((SELECT SUM(j.amount) FROM assetadjustments j
                                                WHERE j.assetid = a.assetid AND j.adjustmentid <> :ex), 0), 0) AS remaining
            FROM assets a
-          WHERE a.assettype = :t
+          WHERE a.assetclass = :t
        ORDER BY a.name, a.assetid',
         ['ex' => $exclude, 't' => DT_ADJ_TYPES[$type]]
     )->fetchAll();
@@ -1143,14 +1143,14 @@ function dt_act_save_asset(PDO $pdo): array
             $count = is_array($info) ? (int)$info['total'] : 0;
             $first = (is_array($info) && $info['firstdate'] !== null) ? (string)$info['firstdate'] : '';
 
-            if ($count > 0 && (string)$old['assettype'] !== $d['type']) {
-                throw new DtFail('The type cannot be changed because this asset has adjustments.', false, 'assettype');
+            if ($count > 0 && (string)$old['assetclass'] !== $d['class']) {
+                throw new DtFail('The class cannot be changed because this asset has adjustments.', false, 'assetclass');
             }
             $usedCents = dt_adjustment_total_cents($pdo, $d['id'], 0);
             if (dt_cents($d['amount']) < $usedCents) {
                 throw new DtFail('Amount cannot be lower than the adjustments already made (' . dt_money($usedCents / 100) . ').', false, 'amount');
             }
-            if ($d['type'] === 'Equipment' && $usedCents > 0 && dt_cents($d['amount']) - dt_cents($d['salvage']) < $usedCents) {
+            if ($d['class'] === 'Fixed' && $usedCents > 0 && dt_cents($d['amount']) - dt_cents($d['salvage']) < $usedCents) {
                 throw new DtFail('Depreciable amount cannot be lower than the depreciation already made (' . dt_money($usedCents / 100) . ').', false, 'salvagevalue');
             }
             if ($count > 0 && $first !== '' && $d['date'] > $first) {
@@ -1234,7 +1234,7 @@ function dt_act_save_adjustment(PDO $pdo): array
     return dt_transaction(static function (PDO $pdo) use ($d): array {
         // 1) the asset (locked BEFORE its adjustment total is read)
         $asset = dt_lock_asset($pdo, $d['asset']);
-        if ($asset === null || (string)$asset['assettype'] !== DT_ADJ_TYPES[$d['type']]) {
+        if ($asset === null || (string)$asset['assetclass'] !== DT_ADJ_TYPES[$d['type']]) {
             throw new DtFail('Select a valid asset.', false, 'assetid');
         }
 
@@ -2551,7 +2551,7 @@ $n         = dt_n();
       },
       depreciation: {
         sel: '#tblDepreciation', kind: 'Depreciation', addText: 'Depreciate', label: 'Depreciation', adj: true, readonly: false,
-        word: 'Depreciation', needText: 'Add an Equipment asset first.',
+        word: 'Depreciation', needText: 'Add a Fixed asset first.',
         exportCols: [1, 2, 3, 4, 5], widths: [50, '*', '*', 70, 60], pdfRight: [3],
         search: 'Search adjustment...', empty: 'No adjustments found'
       },
@@ -2736,7 +2736,7 @@ $n         = dt_n();
                          salvagevalue: '#aSalvage', usefullife: '#aLife', debitaccountid: '#aDebit', creditaccountid: '#aCredit' };
 
     function dtCalcDepreciation() {
-      var isSupply = $.trim($('#aType').val()).toLowerCase() === 'supply';
+      var isSupply = $('#aClass').val() === 'Current';
       $('#aSalvage, #aLife').closest('.form-row').prop('hidden', isSupply);
       $('label[for="aAmount"]').html((isSupply ? 'Amount' : 'Historical Cost') + ' <span class="req">*</span>');
       var cost    = parseFloat($('#aAmount').val());
@@ -2747,7 +2747,7 @@ $n         = dt_n();
       $('#aPeriodic').val(base !== null && life > 0 ? fmt(base / life) : '');
       $('#aPeriodicLabel').text($('#aPeriod').val() === 'Monthly' ? 'Monthly Depreciation' : 'Annual Depreciation');
     }
-    $('#aAmount, #aSalvage, #aLife, #aPeriod, #aType').on('input change', dtCalcDepreciation);
+    $('#aAmount, #aSalvage, #aLife, #aPeriod, #aType, #aClass').on('input change', dtCalcDepreciation);
     var ASSET_FB = defaultFeedback(ASSET_FIELDS);
 
     $('#assetForm input, #assetForm select').on('input change', function () { $(this).removeClass('is-invalid'); });
