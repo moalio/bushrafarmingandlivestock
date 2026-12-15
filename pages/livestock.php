@@ -8488,6 +8488,54 @@ function dt_lexp_uncapitalize(int $stock, int $costMinor, int $capMinor): int
     return intdiv(2 * $value + $stock, 2 * $stock);
 }
 
+/** Ids of every livestock row with the same Type and Stage as $lid (always includes $lid). */
+function dt_lexp_group_ids(PDO $pdo, int $lid): array
+{
+    $s   = BF_LIVESTOCK;
+    $ids = dt_q(
+        $pdo,
+        "SELECT b.`{$s['id']}` FROM `{$s['table']}` a
+           INNER JOIN `{$s['table']}` b ON LOWER(b.`{$s['type']}`) = LOWER(a.`{$s['type']}`) AND LOWER(b.`{$s['stage']}`) = LOWER(a.`{$s['stage']}`)
+          WHERE a.`{$s['id']}` = :id",
+        ['id' => $lid]
+    )->fetchAll(PDO::FETCH_COLUMN);
+    $ids = array_map('intval', $ids);
+
+    return $ids === [] ? [$lid] : $ids;
+}
+
+/**
+ * Spread an amount (minor units) over all animals of a group: every row with stock gets the same increase (sign 1) or
+ * decrease (sign -1) of cost each = amount / total animals, rounded half up.
+ *
+ * @param array<int,array<string,mixed>> $animals Locked livestock rows.
+ * @param array<int,int>                 $cost    Cost each per id (minor units).
+ * @param list<int>                      $group   Ids of the group.
+ */
+function dt_lexp_spread(array $animals, array $cost, array $group, int $amount, int $sign): array
+{
+    $total = 0;
+    foreach ($group as $gid) {
+        $total += (int)$animals[$gid]['stock'];
+    }
+    if ($total <= 0 || $amount <= 0) {
+        return $cost;
+    }
+    $each = intdiv(2 * $amount + $total, 2 * $total);
+    foreach ($group as $gid) {
+        if ((int)$animals[$gid]['stock'] <= 0) {
+            continue;
+        }
+        $new = max(0, $cost[$gid] + $sign * $each);
+        if ($new > DT_MAX_PRICE_MINOR) {
+            throw new DtFail('Cannot capitalize: cost each would exceed ' . DT_MAX_MONEY . '.', false, 'amount');
+        }
+        $cost[$gid] = $new;
+    }
+
+    return $cost;
+}
+
 /** Expenses list: newest first. */
 function dt_act_lexplist(PDO $pdo): array
 {
@@ -8627,10 +8675,9 @@ function dt_act_lexpsave(PDO $pdo): array
         }
 
         /* Locks: livestock rows (old and new, ascending), then accounts (ascending). */
-        $ids = [$d['livestockid']];
-        if ($oldLid > 0) {
-            $ids[] = $oldLid;
-        }
+        $grpNew = dt_lexp_group_ids($pdo, $d['livestockid']);
+        $grpOld = $oldLid > 0 ? dt_lexp_group_ids($pdo, $oldLid) : [];
+        $ids    = array_merge($grpNew, $grpOld);
         $animals = dt_lock_livestock_set($pdo, $ids);
         dt_lock_accounts($pdo, [$oldAcc, $d['accountid']]);
 
@@ -8641,17 +8688,20 @@ function dt_act_lexpsave(PDO $pdo): array
         }
         $before = $cost;
         if ($oldCap > 0 && $oldLid > 0) {
-            $cost[$oldLid] = dt_lexp_uncapitalize((int)$animals[$oldLid]['stock'], $cost[$oldLid], $oldCap);
+            $cost = dt_lexp_spread($animals, $cost, $grpOld, $oldCap, -1);
         }
         $lid    = $d['livestockid'];
         $name   = (string)$animals[$lid]['name'];
         $capNow = 0;
         if ($cap) {
-            $stock = (int)$animals[$lid]['stock'];
+            $stock = 0;
+            foreach ($grpNew as $gid) {
+                $stock += (int)$animals[$gid]['stock'];
+            }
             if ($stock <= 0) {
                 throw new DtFail('Cannot capitalize: ' . $name . ' has no animals in stock. Choose Expense instead.', false, 'treatment');
             }
-            $cost[$lid] = dt_weighted_cost($stock, dt_minor_to_decimal($cost[$lid], 2), 0, $d['amount']);
+            $cost = dt_lexp_spread($animals, $cost, $grpNew, $d['amount'], 1);
             if ($cost[$lid] > DT_MAX_PRICE_MINOR) {
                 throw new DtFail('Cannot capitalize: cost each would exceed ' . DT_MAX_MONEY . '.', false, 'amount');
             }
@@ -8739,6 +8789,21 @@ function dt_act_lexpdelete(PDO $pdo): array
         }
         $animal = dt_lock_livestock($pdo, (int)$e['livestockid']);
         $cap    = dt_sum_to_minor((string)($e['capitalizedamount'] ?? '0'));
+        if ($cap > 0) {
+            $grp  = dt_lexp_group_ids($pdo, (int)$e['livestockid']);
+            $rows = dt_lock_livestock_set($pdo, $grp);
+            $cst  = [];
+            foreach ($rows as $gid => $r) {
+                $cst[$gid] = dt_decimal_to_minor((string)$r['costeach'], 2);
+            }
+            $newCost = dt_lexp_spread($rows, $cst, $grp, $cap, -1);
+            foreach ($newCost as $gid => $c) {
+                if ($c !== $cst[$gid]) {
+                    dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($c, 2), 'id' => (int)$gid]);
+                }
+            }
+            $cap = 0; // the group is already handled: the old single-row block below is skipped
+        }
         if ($cap > 0) {
             $cur = dt_decimal_to_minor((string)$animal['costeach'], 2);
             $new = dt_lexp_uncapitalize((int)$animal['stock'], $cur, $cap);
@@ -20694,7 +20759,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         var a = byId($sel.val());
         $('#leSType').val(a ? a.type : '');
         $('#leSStage').val(a ? a.stage : '');
-        $('#leSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' - ' + a.name + ' (' + fmtInt(a.currentstock) + ' in stock)' : '');
+        $('#leSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' (' + fmtInt($.grep(rows(), function (x) { return String(x.type).toLowerCase() === String(a.type).toLowerCase() && String(x.stage).toLowerCase() === String(a.stage).toLowerCase(); }).reduce(function (s, x) { return s + Number(x.currentstock); }, 0)) + ' in stock)' : '');
     }
 
     function render() {
@@ -20716,7 +20781,7 @@ list = uniq;
                  '<span class="sl-res-name">' + esc(a.name) + '</span>' +
                  '<span>' + esc(a.type) + '</span>' +
                  '<span>' + esc(a.stage) + '</span>' +
-                 '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
+                 '<span class="sl-res-stock">' + fmtInt(a.total) + ' in stock</span></button>';
         });
         $('#leSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
         $('#leSRes .sl-res-item').first().addClass('is-active');
@@ -20859,12 +20924,17 @@ list = uniq;
 
       var info = '';
       if (r) {
-        info = 'On hand: ' + fmtInt(r.currentstock) + ' animals | Cost each: ' + moneyS(r.costeach);
-        var stock = BigInt(r.currentstock);
+        var grpStock = 0;
+        table.rows().every(function () {
+          var x = this.data();
+          if (String(x.type).toLowerCase() === String(r.type).toLowerCase() && String(x.stage).toLowerCase() === String(r.stage).toLowerCase()) { grpStock += Number(x.currentstock); }
+        });
+        info = 'On hand: ' + fmtInt(grpStock) + ' animals (all ' + r.type + ' / ' + r.stage + ')';
+        var stock = BigInt(grpStock);
         if (tr === 'Capitalize' && amt > 0n && stock > 0n) {
           var base = stock * toMinor(r.costeach, 2) - (Number(lid) === editLid ? editCap : 0n);
           if (base < 0n) { base = 0n; }
-          info += ' | New cost each: ' + minorMoney((2n * (base + amt) + stock) / (2n * stock));
+          info += ' | Cost each of every animal increases by ' + minorMoney((2n * amt + stock) / (2n * stock));
         }
         if (tr === 'Capitalize' && stock <= 0n) { info += ' | Capitalize needs animals in stock.'; }
       }
@@ -20951,7 +21021,14 @@ list = uniq;
       if (!realDate($.trim($('#leDate').val()))) { mark(FIELDS.expensedate); return; }
       if ($.trim($('#leType').val()) === '') { mark(FIELDS.expensetype); return; }
       if (!tr) { mark(FIELDS.treatment); return; }
-      if (tr === 'Capitalize' && r && Number(r.currentstock) <= 0) { mark(FIELDS.treatment, 'Cannot capitalize: ' + r.name + ' has no animals in stock. Choose Expense instead.'); return; }
+      if (tr === 'Capitalize' && r) {
+        var gs = 0;
+        table.rows().every(function () {
+          var x = this.data();
+          if (String(x.type).toLowerCase() === String(r.type).toLowerCase() && String(x.stage).toLowerCase() === String(r.stage).toLowerCase()) { gs += Number(x.currentstock); }
+        });
+        if (gs <= 0) { mark(FIELDS.treatment, 'Cannot capitalize: ' + r.type + ' / ' + r.stage + ' has no animals in stock. Choose Expense instead.'); return; }
+      }
       if (!RE_PAID.test(aRaw) || toMinor(aRaw, 2) <= 0n) { mark(FIELDS.amount); return; }
       if (!RE_PAID.test(pRaw)) { mark(FIELDS.paidamount); return; }
       var amt = toMinor(aRaw, 2), paid = toMinor(pRaw, 2);
