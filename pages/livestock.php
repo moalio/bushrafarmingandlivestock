@@ -20694,7 +20694,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         var a = byId($sel.val());
         $('#leSType').val(a ? a.type : '');
         $('#leSStage').val(a ? a.stage : '');
-        $('#leSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' (' + fmtInt(a.currentstock) + ' in stock)' : '');
+        $('#leSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' (' + fmtInt($.grep(rows(), function (x) { return String(x.type).toLowerCase() === String(a.type).toLowerCase() && String(x.stage).toLowerCase() === String(a.stage).toLowerCase(); }).reduce(function (s, x) { return s + Number(x.currentstock); }, 0)) + ' in stock)' : '');
     }
 
     function render() {
@@ -20706,8 +20706,8 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
 var seenTS = {}, uniq = [];
 $.each(list, function (i, a) {
     var k = String(a.type).toLowerCase() + '|' + String(a.stage).toLowerCase(), j = seenTS[k];
-    if (j === undefined) { seenTS[k] = uniq.length; uniq.push(a); }
-    else if (Number(a.currentstock) > Number(uniq[j].currentstock)) { uniq[j] = a; }
+    if (j === undefined) { seenTS[k] = uniq.length; uniq.push($.extend({}, a, { total: Number(a.currentstock) })); }
+    else { var t0 = uniq[j].total + Number(a.currentstock); if (Number(a.currentstock) > Number(uniq[j].currentstock)) { uniq[j] = $.extend({}, a); } uniq[j].total = t0; }
 });
 list = uniq;
         var h = '';
@@ -20716,7 +20716,7 @@ list = uniq;
                  '<span class="sl-res-name">' + esc(a.name) + '</span>' +
                  '<span>' + esc(a.type) + '</span>' +
                  '<span>' + esc(a.stage) + '</span>' +
-                 '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
+                 '<span class="sl-res-stock">' + fmtInt(a.total) + ' in stock</span></button>';
         });
         $('#leSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
         $('#leSRes .sl-res-item').first().addClass('is-active');
