@@ -3210,6 +3210,22 @@ function dt_act_purchaseeditlookups_ja_oldpc(PDO $pdo): array
 
 function dt_act_saleeditlookups_ja(PDO $pdo): array
 {
+    $r  = dt_act_saleeditlookups_ja_old($pdo); // same data as before (lines, accounts, deposits)
+    $id = max(0, (int)($_POST['invoiceid'] ?? 0));
+    $k  = 0;
+    foreach (dt_q($pdo, 'SELECT costeach FROM invoiceitems WHERE invoiceid = :id ORDER BY invoiceitemid ASC', ['id' => $id])->fetchAll(PDO::FETCH_COLUMN) as $c) {
+        if (isset($r['data']['lines'][$k])) {
+            $r['data']['lines'][$k]['costeach'] = dt_signed_decimal(dt_sum_to_minor((string)$c));
+        }
+        $k++;
+    }
+
+    return $r;
+}
+
+/** Old version (no saved Cost Each per line), never called. Delete it when you want. */
+function dt_act_saleeditlookups_ja_old(PDO $pdo): array
+{
     $r                     = dt_act_saleeditlookups_ja_base($pdo);
     $r['data']['deposits'] = dt_deposit_account_list($pdo);
 
@@ -11469,6 +11485,8 @@ label .req { color: var(--danger); }
 .lines-table .ln-total-cell { text-align: right; white-space: nowrap; padding-top: 12px; font-weight: 500; }
 .lines-table output { color: var(--heading); }
 .lines-table.returns-table { min-width: 900px; }
+#purchaseModal .lines-table th:nth-child(5), #purchaseModal .lines-table td:nth-child(5) { display: none; } /* Price Each hidden in Purchase lines (value kept, price of the animal does not change) */
+#purchaseModal .lines-table { min-width: 600px; }
 .lines-table.returns-table .num-cell { text-align: right; white-space: nowrap; padding-top: 12px; }
 
 /* ===== DataTable ===== */
@@ -11886,6 +11904,7 @@ function dt_view_list(): void
                       <th class="px140">Current Stock</th>
                       <th class="px120">Cost Each</th>
                       <th class="px120">Price Each</th>
+                      <th class="px120">Total Cost</th>
                       <th class="px120">Stage</th>
                       <th class="px220 text-center">Action</th>
                     </tr>
@@ -14445,7 +14464,7 @@ $n         = dt_n();
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
     /* ---------- DataTable ---------- */
-    var exportCols = { columns: [0, 1, 2, 3, 4, 5, 6] };
+    var exportCols = { columns: [0, 1, 2, 3, 4, 6, 7] };
 
     var table = $('#livestockTable').DataTable({
       ajax: {
@@ -14472,6 +14491,13 @@ $n         = dt_n();
           render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
         },
         {
+          data: null, className: 'text-right',
+          render: function (d, type, row) {
+            var t = BigInt(Number(row.currentstock)) * toMinorSigned(row.costeach); // stock x cost each
+            return (type === 'display' || type === 'filter') ? minorMoney(t).replace('$', '') : Number(t);
+          }
+        },
+        {
           data: 'stage',
           render: function (d, type) {
             if (type !== 'display') { return d; }
@@ -14487,6 +14513,7 @@ $n         = dt_n();
         }
       ],
       order: [[1, 'asc']],
+      columnDefs: [{ targets: 5, visible: false }], // Price Each hidden in the list (data kept for Edit and sales)
       pageLength: 10,
       lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
       dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" +
@@ -15401,7 +15428,10 @@ $n         = dt_n();
     function lvOpeningRefresh() {
       var adding = window.lvFromAdd;
       $('#lStock').closest('.form-group').prop('hidden', adding);
-      $('#lCostEach').closest('.form-row').prop('hidden', adding);
+      $('#lCostEach').closest('.form-row').prop('hidden', false); // the row stays visible
+$('#lpriceeach').closest('.form-group').prop('hidden', adding); // Price Each hidden only in Add mode
+$('#lCostEach').closest('.form-group').toggleClass('col-sm-6', !adding).toggleClass('col-12', adding); // Cost Each full width in Add
+$('label[for="lCostEach"]').html(adding ? 'Cost' : 'Cost Each <span class="req">*</span>'); // Add: only "Cost"
       var v = lvOpeningValue(), none = adding || (lvEditing && !lvHadOpening);
       $('#lOpeningWrap').prop('hidden', none);
       $('#lInvReq, #lEqReq, #lOpenDateReq').prop('hidden', false);
@@ -18313,6 +18343,8 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       if ($tr.data('touched')) { return; }
       var a = PLIVE[String($tr.find('.pl-livestock').val() || '')];
       $tr.find('.pl-price').val(a ? a.priceeach : '0');
+      if (!$tr.data('costtouched')) { $tr.find('.pl-costeach').val(a ? a.costeach : '0'); } // Cost Each comes from Add Livestock
+      if (!$tr.data('costwired')) { $tr.data('costwired', true); $tr.on('input', '.pl-costeach', function () { $tr.data('costtouched', true); }); } // typed cost is kept
     }
 
     function puDebitDefault(id) { var a = PLIVE[String(id)]; return a && Number(a.invaccount) > 0 ? a.invaccount : JA.defaults.inventory; }
@@ -21063,6 +21095,303 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       if (navigating) { return; }
       $('#storeModal').modal('show');
     });
+})();
+</script>
+<!-- ===================== Add New Sale: system-calculated Cost Each per line (read-only) ===================== -->
+<style nonce="<?= $n ?>">
+#saleModal .lines-table { min-width: 900px; }
+#saleModal .sl-costeach { background: var(--surface); }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+
+    /* Header cell, right after Quantity (once) */
+    $('#saLinesBody').closest('table').find('thead th.w-qty').first()
+        .after('<th class="w-price" title="Calculated by the system (weighted average cost)">Cost Each ($)</th>');
+
+    /* Cost Each of a livestock item:
+       edit sale = the cost already saved on that invoice line, otherwise the current Cost Each of the animal */
+    function saCostOf(lid) {
+        lid = String(lid || '');
+        if (!lid) { return ''; }
+        if (saEditId > 0 && SL && SL.lines) {
+            for (var i = 0; i < SL.lines.length; i++) {
+                if (String(SL.lines[i].livestockid) === lid && SL.lines[i].costeach !== undefined) { return SL.lines[i].costeach; }
+            }
+        }
+        var a = SLIVE[lid];
+        return (a && a.costeach !== undefined) ? a.costeach : '';
+    }
+
+    function saCostRow($tr) {
+        var c = saCostOf($tr.find('.sl-livestock').val());
+        $tr.find('.sl-costeach').val(c === '' ? '' : moneyS(c));
+    }
+
+    function saCostAll() {
+        $('#saLinesBody tr.line-row').each(function (i) {
+            saCostRow($(this));
+            $(this).find('.sl-costeach').attr('aria-label', 'Cost Each, line ' + (i + 1));
+        });
+    }
+
+    /* Every new line gets its read-only Cost Each cell (wraps the existing saAddLine, logic unchanged) */
+    var prevAddLine = saAddLine;
+    saAddLine = function () {
+        var $tr = prevAddLine.apply(this, arguments);
+        if ($tr && $tr.length && !$tr.find('.sl-costeach').length) {
+            $tr.find('td.w-qty').after('<td class="w-price"><input type="text" class="form-control sl-costeach" value="" readonly tabindex="-1" aria-readonly="true"></td>');
+            saCostAll();
+        }
+        return $tr;
+    };
+
+    /* Every recalculation (livestock change, lookups refresh, edit open) also refreshes the cost cells */
+    var prevRecalc = saRecalc;
+    saRecalc = function () {
+        var t = prevRecalc.apply(this, arguments);
+        saCostAll();
+        return t;
+    };
+})();
+</script>
+<!-- ===================== Add New Sale: layout order (Customer, Lines, Discount/VAT, Accounts and payment, footer) ===================== -->
+<style nonce="<?= $n ?>">
+#saleModal .sale-head { grid-template-columns: 1.4fr 1fr 1fr; }
+#saleModal .sale-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 16px; }
+#saleModal .lines-head { margin: 0 0 8px; }
+#saleModal .lines-title { font-size: 18px; font-weight: 400; }
+#saleModal .sale-lines-box { border: 1px solid var(--line); margin-bottom: 16px; }
+#saleModal .sale-lines-box .sale-lines-scroll { border: 0; }
+#saleModal .sale-addline { display: flex; justify-content: flex-end; padding: 8px 14px 12px; }
+#saleModal .sale-sec { font-size: 15px; font-weight: 400; color: var(--muted); border-bottom: 1px solid var(--line); padding-bottom: 6px; margin: 4px 0 12px; }
+@media (max-width: 767px) { #saleModal .sale-head, #saleModal .sale-grid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 575px) { #saleModal .sale-head, #saleModal .sale-grid { grid-template-columns: 1fr; } }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var $body = $('#saleModal .modal-body');
+    var $head = $body.find('.sale-head').first();
+    function grp(sel) { return $(sel).closest('.form-group'); }
+
+    var $rev = grp('#saRevenue'), $rec = grp('#saReceivable'), $cogs = grp('#saCogs');
+    var $paid = grp('#saPaid'), $acc = grp('#saAccount'), $note = grp('#saNote');
+    var $disc = grp('#saDiscText'), $vat = grp('#saVatText');
+    var $dep = $head.find('.sa-dep');
+
+    /* 1. Lines box: table + error line + Add line button at the bottom right */
+    var $scroll = $body.find('.sale-lines-scroll').first();
+    var $box = $('<div class="sale-lines-box"></div>').insertAfter($body.find('.lines-head').first());
+    $box.append($scroll, $('#saLinesFb'), $('<div class="sale-addline"></div>').append($('#btnAddSaleLine')));
+
+    /* 2. Discount and VAT row */
+    var $tax = $('<div class="sale-grid sale-tax"></div>').append($disc, $vat).insertAfter($box);
+
+    /* 3. Accounts and payment section */
+    var $grid = $('<div class="sale-grid"></div>').append($rev, $rec, $cogs, $paid, $acc, $note, $dep);
+    $('<div class="sale-pay"></div>')
+        .append('<h6 class="sale-sec">Accounts and payment</h6>', $grid)
+        .insertAfter($tax);
+
+    /* 4. Footer: "Deposit used" only shows when a deposit is used */
+    var prevRecalc = saRecalc;
+    saRecalc = function () {
+        var t = prevRecalc.apply(this, arguments);
+        $('#saFootDep').parent().prop('hidden', $('#saFootDep').text() === '$0.00');
+        return t;
+    };
+    saRecalc();
+})();
+</script>
+<!-- ===================== Add New Sale: Name / Type / Stage search boxes per line ===================== -->
+<style nonce="<?= $n ?>">
+#saleModal .lines-table { min-width: 1180px; }
+#saLinesBody .sl-livestock,
+#saLinesBody tr.line-row > td:first-child > label.small,
+#saLinesBody tr.line-row > td:first-child > .select2-container { display: none !important; }
+#saLinesBody .sl-search {
+    padding-left: 34px; background-color: #ffffff; background-repeat: no-repeat; background-position: 10px center; background-size: 16px 16px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b727b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E");
+}
+#saLinesBody .sl-sname { margin-bottom: 4px; }
+#saLinesBody tr.sl-res-row > td { padding: 0 8px 8px; border-top: 0; background: #ffffff; }
+.sl-res { border: 1px solid var(--line); background: #ffffff; }
+.sl-res-head { padding: 8px 12px; font-size: 14px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.sl-res-list { max-height: 240px; overflow-y: auto; }
+.sl-res-item {
+    display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.5fr) minmax(0, 1.5fr) auto; gap: 8px; align-items: center;
+    width: 100%; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--line); background: #ffffff;
+    text-align: left; font-size: 14px; color: var(--text); cursor: pointer;
+}
+.sl-res-item:last-child { border-bottom: 0; }
+.sl-res-item:hover, .sl-res-item.is-active { background: rgba(22, 160, 74, 0.15); }
+.sl-res-item:focus-visible { outline: 3px solid var(--brand-accent); outline-offset: -3px; }
+.sl-res-item:disabled { color: var(--muted); background: #ffffff; cursor: not-allowed; }
+.sl-res-name { font-weight: 600; color: var(--heading); overflow-wrap: anywhere; }
+.sl-res-item:disabled .sl-res-name { color: var(--muted); font-weight: 400; }
+.sl-res-stock { text-align: right; white-space: nowrap; color: var(--brand-accent-dark); }
+.sl-res-item:disabled .sl-res-stock { color: var(--muted); }
+.sl-res-empty { padding: 10px 12px; font-size: 14px; color: var(--muted); }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var LIMIT = 100, BOX = '.sl-sname, .sl-stype, .sl-sstage';
+
+    /* Header: the first column "Livestock" becomes three search columns (runs once) */
+    $('#saLinesBody').closest('table').find('thead th').first().text('Livestock')
+        .after('<th class="w-price"></th><th class="w-price"></th>');
+
+    function slRes($tr) { return $('#saLinesBody tr.sl-res-row[data-for="' + $tr.attr('data-seq') + '"]'); }
+    function slCloseAll() { $('#saLinesBody tr.sl-res-row').prop('hidden', true); }
+
+    /* The three boxes show the animal held by the hidden select */
+    function slFillBoxes($tr) {
+        var a = SLIVE[String($tr.find('.sl-livestock').val() || '')];
+        $tr.find('.sl-sname').val(a ? a.name : '');
+        $tr.find('.sl-stype').val(a ? a.type : '');
+        $tr.find('.sl-sstage').val(a ? a.stage : '');
+    }
+
+    /* Results: all three boxes filter each other; in-stock first, 0 stock last and not selectable */
+    function slRender($tr) {
+        var $row = slRes($tr);
+        if (!$row.length) { return; }
+        var n = $.trim($tr.find('.sl-sname').val()), t = $.trim($tr.find('.sl-stype').val()), s = $.trim($tr.find('.sl-sstage').val());
+        if (n === '' && t === '' && s === '') { $row.prop('hidden', true); return; }   // nothing typed: no list
+        var ln = n.toLowerCase(), lt = t.toLowerCase(), ls = s.toLowerCase();
+        var rows = $.grep(SL.livestock || [], function (a) {
+            return String(a.name).toLowerCase().indexOf(ln) !== -1 &&
+                   String(a.type).toLowerCase().indexOf(lt) !== -1 &&
+                   String(a.stage).toLowerCase().indexOf(ls) !== -1;
+        });
+        rows.sort(function (a, b) {
+            var x = saAvail(a) > 0 ? 0 : 1, y = saAvail(b) > 0 ? 0 : 1;
+            return x !== y ? x - y : byName(a, b);
+        });
+        var terms = $.map([n, t, s], function (v) { return v === '' ? null : '"' + v + '"'; });
+        var head = fmtInt(rows.length) + (rows.length === 1 ? ' result' : ' results') + (terms.length ? ' for ' + terms.join(' + ') : '');
+        if (rows.length > LIMIT) { head += ' (showing the first ' + LIMIT + ', type more to narrow)'; }
+        var h = '';
+        $.each(rows.slice(0, LIMIT), function (i, a) {
+            var avail = saAvail(a), out = avail <= 0;
+            h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '"' + (out ? ' disabled aria-disabled="true"' : '') + '>' +
+                 '<span class="sl-res-name">' + esc(a.name) + '</span>' +
+                 '<span>' + esc(a.type) + '</span>' +
+                 '<span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-stock">' + fmtInt(Math.max(0, avail)) + ' in stock</span></button>';
+        });
+        $row.find('.sl-res-head').text(head);
+        $row.find('.sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
+        $row.find('.sl-res-item:not(:disabled)').first().addClass('is-active');
+        var wasHidden = $row.prop('hidden');
+        $('#saLinesBody tr.sl-res-row').not($row).prop('hidden', true);
+        $row.prop('hidden', false);
+        if (wasHidden && $row[0].scrollIntoView) { $row[0].scrollIntoView({ block: 'nearest' }); }
+    }
+
+    /* Pick a result: fills the hidden select (existing change handler sets Price Each, Cost Each, account, totals) */
+    function slPick($tr, id) {
+        var a = SLIVE[String(id)];
+        if (!a || saAvail(a) <= 0) { return; }
+        var $sel = $tr.find('.sl-livestock');
+        if (!$sel.find('option[value="' + Number(id) + '"]').length) {
+            $sel.append('<option value="' + Number(id) + '">' + esc(a.name + ' (' + a.type + (a.stage ? ', ' + a.stage : '') + ')') + '</option>');
+        }
+        $tr.data('touched', false);                 // Price Each follows the chosen animal
+        $sel.val(String(id)).trigger('change');
+        slFillBoxes($tr);
+        $tr.find(BOX).removeClass('is-invalid');
+        slCloseAll();
+        $tr.find('.sl-qty').trigger('focus');
+    }
+
+    /* Every new line gets its three boxes and its results row (wraps the existing saAddLine, logic unchanged) */
+    var prevAddLine = saAddLine;
+    saAddLine = function () {
+        var $tr = prevAddLine.apply(this, arguments);
+        if ($tr && $tr.length && !$tr.find('.sl-sname').length) {
+            var seq = $tr.attr('data-seq');
+            $tr.children('td').first()
+                .prepend('<input type="text" class="form-control sl-search sl-sname" name="sl_q_a1" placeholder="Name..." maxlength="150" autocomplete="new-password" aria-autocomplete="list">')
+                .after('<td class="w-price"><input type="text" class="form-control sl-search sl-stype" name="sl_q_b2" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-autocomplete="list"></td>' +
+                       '<td class="w-price"><input type="text" class="form-control sl-search sl-sstage" name="sl_q_c3" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-autocomplete="list"></td>');
+            $tr.after('<tr class="sl-res-row" data-for="' + seq + '" hidden><td colspan="8"><div class="sl-res">' +
+                      '<div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div></td></tr>');
+            slFillBoxes($tr);
+            if (typeof saLocked !== 'undefined' && saLocked) { $tr.find(BOX).prop('disabled', true); }
+            saRenumber();
+        }
+        return $tr;
+    };
+
+    /* Labels for the boxes + remove the results row of a removed line */
+    var prevRenumber = saRenumber;
+    saRenumber = function () {
+        prevRenumber.apply(this, arguments);
+        $('#saLinesBody tr.line-row').each(function (i) {
+            var n = i + 1;
+            $(this).find('.sl-sname').attr('aria-label', 'Search name, line ' + n);
+            $(this).find('.sl-stype').attr('aria-label', 'Search type, line ' + n);
+            $(this).find('.sl-sstage').attr('aria-label', 'Search stage, line ' + n);
+        });
+        $('#saLinesBody tr.sl-res-row').each(function () {
+            if (!$('#saLinesBody tr.line-row[data-seq="' + $(this).attr('data-for') + '"]').length) { $(this).remove(); }
+        });
+    };
+
+    /* "Select a livestock item." error: mark and focus the visible Name box */
+    var prevMarkLine = saMarkLine;
+    saMarkLine = function (n, key) {
+        var r = prevMarkLine.apply(this, arguments);
+        if (key === 'livestock') { $('#saLinesBody tr.line-row').eq(n - 1).find('.sl-sname').addClass('is-invalid').trigger('focus'); }
+        return r;
+    };
+
+    /* ---------- Events ---------- */
+    $('#saLinesBody').on('input', BOX, function () {
+        var $tr = $(this).closest('tr.line-row'), $sel = $tr.find('.sl-livestock');
+        $tr.find(BOX).removeClass('is-invalid');
+        if ($sel.val()) { $sel.val('').trigger('change'); $tr.find(BOX).not(this).val(''); }   // typing again clears the old selection and the other two boxes
+        slRender($tr);
+    });
+    $('#saLinesBody').on('focusin', BOX, function () { slRender($(this).closest('tr.line-row')); });
+    $('#saLinesBody').on('focusin', 'input, select, button', function () {
+        if (!$(this).is(BOX)) { slCloseAll(); }
+    });
+    $('#saLinesBody').on('mousedown', '.sl-res-item', function (e) { e.preventDefault(); });
+    $('#saLinesBody').on('click', '.sl-res-item', function () {
+        var $res = $(this).closest('tr.sl-res-row');
+        slPick($('#saLinesBody tr.line-row[data-seq="' + $res.attr('data-for') + '"]'), $(this).attr('data-id'));
+    });
+    $('#saLinesBody').on('keydown', BOX, function (e) {
+        var $tr = $(this).closest('tr.line-row'), $row = slRes($tr), open = !$row.prop('hidden');
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { slRender($tr); return; }
+            var $items = $row.find('.sl-res-item:not(:disabled)');
+            if (!$items.length) { return; }
+            var i = $items.index($items.filter('.is-active'));
+            i = e.key === 'ArrowDown' ? Math.min(i + 1, $items.length - 1) : Math.max(i - 1, 0);
+            $items.removeClass('is-active');
+            var el = $items.eq(i).addClass('is-active')[0];
+            if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+        } else if (e.key === 'Enter') {
+            e.preventDefault();                                   // Enter here never submits the sale form
+            var $a = $row.find('.sl-res-item.is-active');
+            if (open && $a.length) { slPick($tr, $a.attr('data-id')); }
+        } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            e.stopPropagation();                                  // closes the list, not the modal
+            slCloseAll();
+        }
+    });
+    $(document).on('mousedown', function (e) {
+        if (!$(e.target).closest('.sl-res-row, .sl-search').length) { slCloseAll(); }
+    });
+    $('#saleModal').on('hidden.bs.modal', slCloseAll);
 })();
 </script>
 </body>
