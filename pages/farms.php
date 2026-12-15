@@ -8358,7 +8358,7 @@ function fgDelete($btn) {
     var PAIRS = [
         { sel: '#rmp-paidfrom', paid: '#rmp-paid' },
         { sel: '#fgp-paidfrom', paid: '#fgp-paid' },
-        { sel: '#wc-paidfrom',  paid: '#wc-paid' }
+        { sel: '#wc-paidfrom',  paid: '#wc-paid' }da
     ];
     var BAL = {};
     $.each(PAYCFG.accounts || [], function (i, a) { BAL[String(a.id)] = { c: Math.round((parseFloat(a.balance) || 0) * 100), n: a.name }; });

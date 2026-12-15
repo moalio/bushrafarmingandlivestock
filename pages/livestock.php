@@ -8409,6 +8409,7 @@ function dt_act_ladjdelete(PDO $pdo): array
 const DT_JOURNAL_LEXP    = 'livestockexpense';
 const DT_LEXP_TYPES      = ['Medicine', 'Feed', 'Transport', 'Labour', 'Other'];
 const DT_LEXP_TREATMENTS = ['Capitalize', 'Expense'];
+const DT_MAX_LEXP_TYPE   = 50;   // max length of a typed Expense Type (must not exceed livestockexpenses.expensetype column size)
 const DT_MAX_PAYEE       = 100;  // fix here if livestockexpenses.payee is shorter
 const DT_MAX_LEXP_DESC   = 255;  // fix here if livestockexpenses.description is shorter
 
@@ -8439,8 +8440,11 @@ function dt_lexp_read(): array
         throw new DtFail('Select a livestock item.', false, 'livestockid');
     }
     $date = dt_parse_date($rawDate, 'Expense date must be a valid date.', 'expensedate');
-    if (!in_array($type, DT_LEXP_TYPES, true)) {
-        throw new DtFail('Select the expense type.', false, 'expensetype');
+    if ($type === '') {
+        throw new DtFail('Expense type is required.', false, 'expensetype');
+    }
+    if (mb_strlen($type) > DT_MAX_LEXP_TYPE) {
+        throw new DtFail('Expense type is too long (maximum ' . DT_MAX_LEXP_TYPE . ' characters).', false, 'expensetype');
     }
     if (!in_array($treatment, DT_LEXP_TREATMENTS, true)) {
         throw new DtFail('Select the treatment (Capitalize or Expense).', false, 'treatment');
@@ -9448,14 +9452,9 @@ function dt_modal_lexpenses(): void
               <div class="invalid-feedback" data-default="Expense date must be a valid date.">Expense date must be a valid date.</div>
             </div>
             <div class="form-group col-md-3">
-              <label for="leType">Type <span class="req">*</span></label>
-              <select class="form-control" id="leType">
-                <option value="">Select type</option>
-<?php foreach (DT_LEXP_TYPES as $t): ?>
-                <option value="<?= dt_e($t) ?>"><?= dt_e($t) ?></option>
-<?php endforeach; ?>
-              </select>
-              <div class="invalid-feedback" data-default="Select the expense type.">Select the expense type.</div>
+              <label for="leType">Expense Type <span class="req">*</span></label>
+              <input type="text" class="form-control" id="leType" maxlength="<?= DT_MAX_LEXP_TYPE ?>" placeholder="e.g. Medicine, Feed, Transport" autocomplete="off">
+              <div class="invalid-feedback" data-default="Expense type is required.">Expense type is required.</div>
             </div>
           </div>
           <div class="cust-pos mb-3" id="leInfo" aria-live="polite" hidden></div>
@@ -11343,6 +11342,53 @@ function dt_act_supplierposition(PDO $pdo): array
  * @throws DtFail On invalid input, a duplicate name, or a type or status that is not in the saved lists.
  */
 function dt_act_livestockquicksave(PDO $pdo): array
+{
+    $name  = trim((string)($_POST['name'] ?? ''));
+    $type  = trim((string)($_POST['type'] ?? ''));
+    $stage = trim((string)($_POST['stage'] ?? ''));
+
+    if ($name === '') {
+        throw new DtFail('Name is required.', false, 'name');
+    }
+    if (mb_strlen($name) > DT_MAX_NAME) {
+        throw new DtFail('Name is too long (maximum ' . DT_MAX_NAME . ' characters).', false, 'name');
+    }
+    if ($type === '') {
+        throw new DtFail('Select a valid type.', false, 'type');
+    }
+    if ($stage === '') {
+        throw new DtFail('Select a valid stage.', false, 'stage');
+    }
+    $rawCost = trim((string)($_POST['costeach'] ?? ''));
+    $cost    = dt_clean_money($rawCost === '' ? '0.00' : $rawCost, 'Cost', 'costeach'); // NEW: typed Cost
+    $price   = '0.00'; // the purchase sets Price Each
+
+    return dt_transaction(static function (PDO $pdo) use ($name, $type, $stage, $cost, $price): array {
+        $s = BF_LIVESTOCK;
+        dt_assert_unique_name($pdo, $name, $type, $stage, 0);
+        $type  = dt_assert_lookup_exists($pdo, BF_LIVESTOCKTYPES, $type, 'type', 'Select a valid type.');
+        $stage = dt_assert_lookup_exists($pdo, BF_LIVESTOCKSTAGES, $stage, 'stage', 'Select a valid stage.');
+        dt_q(
+            $pdo,
+            "INSERT INTO `{$s['table']}` (`{$s['name']}`, `{$s['type']}`, `{$s['stock']}`, `{$s['cost']}`, `{$s['price']}`, `{$s['stage']}`) VALUES (:n, :t, :q, :c, :p, :st)",
+            ['n' => $name, 't' => $type, 'q' => 0, 'c' => $cost, 'p' => $price, 'st' => $stage]
+        );
+        $id = (int)$pdo->lastInsertId();
+        dt_log_livestock($pdo, 'Add', 'Livestock added: ' . $name);
+
+        return ['success' => true, 'message' => 'Livestock added successfully.', 'row' => [
+            'livestockid'  => $id,
+            'name'         => $name,
+            'type'         => $type,
+            'currentstock' => 0,
+            'costeach'     => $cost,
+            'priceeach'    => $price,
+        ]];
+    });
+}
+
+/** Old version (Cost always 0.00), never called (delete it when you want). */
+function dt_act_livestockquicksave_old2(PDO $pdo): array
 {
     $name  = trim((string)($_POST['name'] ?? ''));
     $type  = trim((string)($_POST['type'] ?? ''));
@@ -20616,6 +20662,132 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     recalc();
 })();
 </script>
+<!-- ===================== Livestock Expense: Type and Stage search instead of the Livestock select ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var LIMIT = 100, BOX = '#leSType, #leSStage', pendingLid = 0;
+    var $sel = $('#leLivestock');
+    if (!$sel.length) { return; }
+
+    /* The select stays as the hidden holder of the livestock id (the old code and the server keep using it) */
+    $sel.closest('.form-group').children('label').first()
+        .html('Livestock Type and Stage <span class="req">*</span>').attr('for', 'leSType');
+    $sel.prop('hidden', true).after(
+        '<div class="form-row" id="leSearch">' +
+          '<div class="col-6"><input type="text" class="form-control le-search" id="leSType" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-autocomplete="list" aria-label="Search livestock type"></div>' +
+          '<div class="col-6"><input type="text" class="form-control le-search" id="leSStage" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-autocomplete="list" aria-label="Search livestock stage"></div>' +
+        '</div>' +
+        '<div class="helper-line" id="leSPicked" aria-live="polite"></div>' +
+        '<div class="sl-res" id="leSRes" hidden><div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div>');
+
+    function rows() { return table.rows().data().toArray(); }
+    function byId(id) {
+        var r = null;
+        $.each(rows(), function (i, a) { if (Number(a.livestockid) === Number(id)) { r = a; } });
+        return r;
+    }
+    function closeList() { $('#leSRes').prop('hidden', true); }
+
+    /* Boxes show the livestock held by the hidden select */
+    function syncBoxes() {
+        var a = byId($sel.val());
+        $('#leSType').val(a ? a.type : '');
+        $('#leSStage').val(a ? a.stage : '');
+        $('#leSPicked').text(a ? 'Selected: ' + a.name + ' (' + a.type + ', ' + a.stage + ')' : '');
+    }
+
+    function render() {
+        var t = $.trim($('#leSType').val()).toLowerCase(), s = $.trim($('#leSStage').val()).toLowerCase();
+        var list = $.grep(rows(), function (a) {
+            return String(a.type).toLowerCase().indexOf(t) !== -1 && String(a.stage).toLowerCase().indexOf(s) !== -1;
+        });
+        list.sort(byName);
+        var h = '';
+        $.each(list.slice(0, LIMIT), function (i, a) {
+            h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
+                 '<span class="sl-res-name">' + esc(a.name) + '</span>' +
+                 '<span>' + esc(a.type) + '</span>' +
+                 '<span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
+        });
+        $('#leSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
+        $('#leSRes .sl-res-item').first().addClass('is-active');
+        $('#leSRes').prop('hidden', false);
+    }
+
+    function pick(id) {
+        var a = byId(id);
+        if (!a) { return; }
+        $sel.val(String(id)).trigger('change');     // the old code recalculates and clears the error
+        syncBoxes();
+        $(BOX).removeClass('is-invalid');
+        closeList();
+        $('#leTreatment').trigger('focus');
+    }
+
+    /* ---------- Events ---------- */
+    $(BOX).on('input', function () {
+        $(BOX).removeClass('is-invalid');
+        if ($sel.val()) { $sel.val('').trigger('change'); $('#leSPicked').text(''); }   // typing again clears the old selection
+        render();
+    });
+    $(BOX).on('focus', render);
+    $('#leSRes').on('mousedown', '.sl-res-item', function (e) { e.preventDefault(); });
+    $('#leSRes').on('click', '.sl-res-item', function () { pick($(this).attr('data-id')); });
+    $(BOX).on('keydown', function (e) {
+        var open = !$('#leSRes').prop('hidden'), $items = $('#leSRes .sl-res-item');
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { render(); return; }
+            if (!$items.length) { return; }
+            var i = $items.index($items.filter('.is-active'));
+            i = e.key === 'ArrowDown' ? Math.min(i + 1, $items.length - 1) : Math.max(i - 1, 0);
+            $items.removeClass('is-active');
+            var el = $items.eq(i).addClass('is-active')[0];
+            if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+        } else if (e.key === 'Enter') {
+            e.preventDefault();                                   // never submits the expense form from here
+            var $a = $items.filter('.is-active');
+            if (open && $a.length) { pick($a.attr('data-id')); }
+        } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            e.stopPropagation();                                  // closes the list, not the modal
+            closeList();
+        }
+    });
+    $(document).on('mousedown', function (e) {
+        if (!$(e.target).closest('#leSRes, #leSearch').length) { closeList(); }
+    });
+
+    /* The old code marks the hidden select invalid (client or server error): show it on the visible boxes */
+    new MutationObserver(function () {
+        if ($sel.hasClass('is-invalid')) { $(BOX).addClass('is-invalid'); $('#leSType').trigger('focus'); }
+        else { $(BOX).removeClass('is-invalid'); }
+    }).observe($sel[0], { attributes: true, attributeFilter: ['class'] });
+
+    /* Edit: remember the saved livestock (the form reset of the old code clears the select) */
+    var prevApi = api;
+    api = function (data) {
+        var req = prevApi(data);
+        if (data && data.action === 'lexpget') {
+            req.done(function (res) {
+                pendingLid = (res && res.success && res.data && res.data.expense) ? Number(res.data.expense.livestockid) : 0;
+            });
+        }
+        return req;
+    };
+
+    $('#lexpModal').on('show.bs.modal', function () {
+        if (pendingLid > 0 && !$sel.val() && $sel.find('option[value="' + pendingLid + '"]').length) { $sel.val(String(pendingLid)).trigger('change'); }
+        pendingLid = 0;
+        closeList();
+        syncBoxes();
+    });
+    $('#lexpModal').on('hidden.bs.modal', closeList);
+})();
+</script>
+
 <!-- ===================== Livestock Expenses: list, new, edit, delete ===================== -->
 <script nonce="<?= $n ?>">
 (function () {
@@ -20770,7 +20942,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       var aRaw = $.trim($('#leAmount').val()), pRaw = $.trim($('#lePaid').val()) || '0';
       if (!$('#leLivestock').val()) { mark(FIELDS.livestockid); return; }
       if (!realDate($.trim($('#leDate').val()))) { mark(FIELDS.expensedate); return; }
-      if (!$('#leType').val()) { mark(FIELDS.expensetype); return; }
+      if ($.trim($('#leType').val()) === '') { mark(FIELDS.expensetype); return; }
       if (!tr) { mark(FIELDS.treatment); return; }
       if (tr === 'Capitalize' && r && Number(r.currentstock) <= 0) { mark(FIELDS.treatment, 'Cannot capitalize: ' + r.name + ' has no animals in stock. Choose Expense instead.'); return; }
       if (!RE_PAID.test(aRaw) || toMinor(aRaw, 2) <= 0n) { mark(FIELDS.amount); return; }
@@ -20790,7 +20962,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       var $btn = $('#btnSaveLexp').prop('disabled', true);
       api({
         action: 'lexpsave', expenseid: editId, livestockid: $('#leLivestock').val(), expensedate: $.trim($('#leDate').val()),
-        expensetype: $('#leType').val(), treatment: tr, payee: $.trim($('#lePayee').val()), description: $.trim($('#leDesc').val()),
+        expensetype: $.trim($('#leType').val()), treatment: tr, payee: $.trim($('#lePayee').val()), description: $.trim($('#leDesc').val()),
         amount: aRaw, paidamount: pRaw, paidfromaccountid: $('#leAccount').val() || 0, payableaccountid: $('#lePayable').val() || 0,
         debitaccountid: $('#leDebit').val() || 0, note: $.trim($('#leNote').val())
       }).done(function (res) {
@@ -20891,6 +21063,12 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
 })();
 </script>
 <style nonce="<?= $n ?>">
+.le-search {
+    padding-left: 34px; background-color: #ffffff; background-repeat: no-repeat; background-position: 10px center; background-size: 16px 16px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b727b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E");
+}
+#leSRes { margin-top: 4px; }
+#lexpModal .sl-res-item { grid-template-columns: minmax(0, 2fr) minmax(0, 1.5fr) minmax(0, 1.5fr) auto; }
 .ls-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
 .ls-card { background: #ffffff; border: 1px solid var(--line); border-top: 3px solid var(--brand-accent); padding: 12px; display: flex; flex-direction: column; gap: 6px; }
 .ls-card.is-out { border-top-color: var(--danger); }
@@ -22181,6 +22359,29 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       $(this).find('.pl-manage').attr('aria-expanded', 'false');
       $(this).find('.pl-all').prop('checked', showAll);
     });
+})();
+</script>
+<!-- ===================== Purchase > New livestock: Cost field (same rule as Add Livestock) ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    if (typeof QLV === 'undefined') { return; }
+
+    /* Cost box, placed above the Save / Cancel buttons of the quick livestock panel */
+    $('#qlvPanel').children('.quick-actions').last().before(
+        '<div class="form-group">' +
+        '<label for="qlvCost">Cost</label>' +
+        '<input type="number" class="form-control" id="qlvCost" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0.00" aria-describedby="qlvCostFb">' +
+        '<div class="invalid-feedback" id="qlvCostFb" data-default="Cost must be 0 or more, with up to 2 decimals.">Cost must be 0 or more, with up to 2 decimals.</div>' +
+        '</div>');
+
+    /* Sent to the server with name, type and stage (default 0.00 every time the panel opens) */
+    QLV.fields.push({
+        key: 'costeach', sel: '#qlvCost', fb: '#qlvCostFb', def: '0.00',
+        money: true, moneyMsg: 'Cost must be 0 or more, with up to 2 decimals.'
+    });
+
+    $('#qlvCost').on('input', function () { $(this).removeClass('is-invalid'); });
 })();
 </script>
 </body>
