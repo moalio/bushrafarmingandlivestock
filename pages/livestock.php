@@ -21524,6 +21524,294 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     saRecalc();
 })();
 </script>
+<!-- ===================== Purchase Livestock: same layout as Add New Sale + Name / Type / Stage search per line ===================== -->
+<style nonce="<?= $n ?>">
+#purchaseModal .sale-head { grid-template-columns: 1.4fr 1fr 1fr; }
+#purchaseModal .sale-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 16px; }
+#purchaseModal .lines-head { margin: 0 0 8px; }
+#purchaseModal .lines-title { font-size: 18px; font-weight: 400; }
+#purchaseModal .sale-lines-box { border: 1px solid var(--line); margin-bottom: 16px; }
+#purchaseModal .sale-lines-box .sale-lines-scroll { border: 0; }
+#purchaseModal .sale-addline { display: flex; justify-content: flex-end; padding: 8px 14px 12px; }
+#purchaseModal .sale-sec { font-size: 15px; font-weight: 400; color: var(--muted); border-bottom: 1px solid var(--line); padding-bottom: 6px; margin: 4px 0 12px; }
+@media (max-width: 767px) { #purchaseModal .sale-head, #purchaseModal .sale-grid { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 575px) { #purchaseModal .sale-head, #purchaseModal .sale-grid { grid-template-columns: 1fr; } }
+
+/* Two columns were added (Type, Stage): Price Each is now the 7th column, so the old "hide 5th" rule is moved */
+#purchaseModal .lines-table { min-width: 1060px; }
+#purchaseModal .lines-table th:nth-child(5), #purchaseModal .lines-table td:nth-child(5) { display: table-cell; }
+#purchaseModal .lines-table th:nth-child(7), #purchaseModal .lines-table td:nth-child(7) { display: none; }
+
+#puLinesBody .pl-livestock,
+#puLinesBody tr.line-row > td:first-child > label.small,
+#puLinesBody tr.line-row > td:first-child > .select2-container { display: none !important; }
+#puLinesBody .pl-search {
+    padding-left: 34px; background-color: #ffffff; background-repeat: no-repeat; background-position: 10px center; background-size: 16px 16px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b727b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E");
+}
+#puLinesBody .pl-sname { margin-bottom: 4px; }
+#puLinesBody tr.pl-res-row > td { padding: 0 8px 8px; border-top: 0; background: #ffffff; }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var LIMIT = 100, BOX = '.pl-sname, .pl-stype, .pl-sstage';
+
+    /* ================= 1. LAYOUT (moves the existing elements, handlers are kept) ================= */
+    var $body = $('#purchaseModal .modal-body');
+    function grp(sel) { return $(sel).closest('.form-group'); }
+
+    var $paid = grp('#puPaid'), $acc = grp('#puAccount'), $note = grp('#puNote'), $pay = grp('#puPayable');
+    $pay.removeClass('mt-3');
+
+    /* Lines box: table + error line + "Add line" at the bottom right (New livestock stays in the title row) */
+    var $scroll = $body.find('.sale-lines-scroll').first();
+    var $box = $('<div class="sale-lines-box"></div>').insertAfter($('#qlvOk'));
+    $box.append($scroll, $('#puLinesFb'), $('<div class="sale-addline"></div>').append($('#btnAddPurchaseLine')));
+
+    /* Accounts and payment section */
+    var $grid = $('<div class="sale-grid"></div>').append($paid, $acc, $pay, $note);
+    $('<div class="sale-pay"></div>')
+        .append('<h6 class="sale-sec">Accounts and payment</h6>', $grid)
+        .insertAfter($box);
+
+    /* ================= 2. NAME / TYPE / STAGE SEARCH PER LINE ================= */
+    /* Header: first column becomes three search columns (runs once) */
+    $('#puLinesBody').closest('table').find('thead th').first()
+        .after('<th class="w-price"></th><th class="w-price"></th>');
+
+    function plRes($tr) { return $('#puLinesBody tr.pl-res-row[data-for="' + $tr.attr('data-seq') + '"]'); }
+    function plCloseAll() { $('#puLinesBody tr.pl-res-row').prop('hidden', true); }
+
+    /* The three boxes show the animal held by the hidden select */
+    function plFillBoxes($tr) {
+        var a = PLIVE[String($tr.find('.pl-livestock').val() || '')];
+        $tr.find('.pl-sname').val(a ? a.name : '');
+        $tr.find('.pl-stype').val(a ? a.type : '');
+        $tr.find('.pl-sstage').val(a ? a.stage : '');
+    }
+
+    /* Results: the three boxes filter each other (contains, case-insensitive) */
+    function plRender($tr) {
+        var $row = plRes($tr);
+        if (!$row.length) { return; }
+        var n = $.trim($tr.find('.pl-sname').val()), t = $.trim($tr.find('.pl-stype').val()), s = $.trim($tr.find('.pl-sstage').val());
+        if (n === '' && t === '' && s === '') { $row.prop('hidden', true); return; }
+        var ln = n.toLowerCase(), lt = t.toLowerCase(), ls = s.toLowerCase();
+        var rows = $.grep(PL.livestock || [], function (a) {
+            return String(a.name).toLowerCase().indexOf(ln) !== -1 &&
+                   String(a.type).toLowerCase().indexOf(lt) !== -1 &&
+                   String(a.stage).toLowerCase().indexOf(ls) !== -1;
+        });
+        rows.sort(byName);
+        var terms = $.map([n, t, s], function (v) { return v === '' ? null : '"' + v + '"'; });
+        var head = fmtInt(rows.length) + (rows.length === 1 ? ' result' : ' results') + (terms.length ? ' for ' + terms.join(' + ') : '');
+        if (rows.length > LIMIT) { head += ' (showing the first ' + LIMIT + ', type more to narrow)'; }
+        var h = '';
+        $.each(rows.slice(0, LIMIT), function (i, a) {
+            h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
+                 '<span class="sl-res-name">' + esc(a.name) + '</span>' +
+                 '<span>' + esc(a.type) + '</span>' +
+                 '<span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' on hand</span></button>';
+        });
+        $row.find('.sl-res-list').attr('aria-label', head).html(h || '<div class="sl-res-empty">No livestock found.</div>');
+        $row.find('.sl-res-item').first().addClass('is-active');
+        var wasHidden = $row.prop('hidden');
+        $('#puLinesBody tr.pl-res-row').not($row).prop('hidden', true);
+        $row.prop('hidden', false);
+        if (wasHidden && $row[0].scrollIntoView) { $row[0].scrollIntoView({ block: 'nearest' }); }
+    }
+
+    /* Pick a result: fills the hidden select; the existing change handler sets Price Each, Cost Each, account and totals */
+    function plPick($tr, id) {
+        var a = PLIVE[String(id)];
+        if (!a) { return; }
+        var $sel = $tr.find('.pl-livestock');
+        if (!$sel.find('option[value="' + Number(id) + '"]').length) {
+            $sel.append('<option value="' + Number(id) + '">' + esc(a.name + ' (' + a.type + (a.stage ? ', ' + a.stage : '') + ')') + '</option>');
+        }
+        $tr.data('touched', false);               // Price Each follows the chosen animal
+        $sel.val(String(id)).trigger('change');
+        plFillBoxes($tr);
+        $tr.find(BOX).removeClass('is-invalid');
+        plCloseAll();
+        $tr.find('.pl-qty').trigger('focus');
+    }
+
+    /* Every new line gets its three boxes and its results row (wraps puAddLine, logic unchanged) */
+    var prevAddLine = puAddLine;
+    puAddLine = function () {
+        var $tr = prevAddLine.apply(this, arguments);
+        if ($tr && $tr.length && !$tr.find('.pl-sname').length) {
+            var seq = $tr.attr('data-seq');
+            $tr.children('td').first()
+                .prepend('<input type="text" class="form-control pl-search pl-sname" name="pl_q_a1" placeholder="Name..." maxlength="150" autocomplete="new-password" aria-autocomplete="list">')
+                .after('<td class="w-price"><input type="text" class="form-control pl-search pl-stype" name="pl_q_b2" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-autocomplete="list"></td>' +
+                       '<td class="w-price"><input type="text" class="form-control pl-search pl-sstage" name="pl_q_c3" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-autocomplete="list"></td>');
+            $tr.after('<tr class="pl-res-row" data-for="' + seq + '" hidden><td colspan="8"><div class="sl-res">' +
+                      '<div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div></td></tr>');
+            plFillBoxes($tr);
+            puRenumber();
+        }
+        return $tr;
+    };
+
+    /* Labels for the boxes + remove the results row of a removed line */
+    var prevRenumber = puRenumber;
+    puRenumber = function () {
+        prevRenumber.apply(this, arguments);
+        $('#puLinesBody tr.line-row').each(function (i) {
+            var n = i + 1;
+            $(this).find('.pl-sname').attr('aria-label', 'Search name, line ' + n);
+            $(this).find('.pl-stype').attr('aria-label', 'Search type, line ' + n);
+            $(this).find('.pl-sstage').attr('aria-label', 'Search stage, line ' + n);
+        });
+        $('#puLinesBody tr.pl-res-row').each(function () {
+            if (!$('#puLinesBody tr.line-row[data-seq="' + $(this).attr('data-for') + '"]').length) { $(this).remove(); }
+        });
+    };
+
+    /* "Select a livestock item." error: mark and focus the visible Name box */
+    var prevMarkLine = puMarkLine;
+    puMarkLine = function (n, key) {
+        var r = prevMarkLine.apply(this, arguments);
+        if (key === 'livestock') { $('#puLinesBody tr.line-row').eq(n - 1).find('.pl-sname').addClass('is-invalid').trigger('focus'); }
+        return r;
+    };
+
+    /* When a line has a selected animal (quick "New livestock", edit mode), the boxes show it */
+    var prevRecalc = puRecalc;
+    puRecalc = function () {
+        var r = prevRecalc.apply(this, arguments);
+        $('#puLinesBody tr.line-row').each(function () {
+            if ($(this).find('.pl-livestock').val()) { plFillBoxes($(this)); }
+        });
+        return r;
+    };
+
+    /* ---------- Events ---------- */
+    $('#puLinesBody').on('input', BOX, function () {
+        var $tr = $(this).closest('tr.line-row'), $sel = $tr.find('.pl-livestock');
+        $tr.find(BOX).removeClass('is-invalid');
+        if ($sel.val()) { $sel.val('').trigger('change'); $tr.find(BOX).not(this).val(''); }   // typing again clears the old selection
+        plRender($tr);
+    });
+    $('#puLinesBody').on('focusin', BOX, function () { plRender($(this).closest('tr.line-row')); });
+    $('#puLinesBody').on('focusin', 'input, select, button', function () {
+        if (!$(this).is(BOX)) { plCloseAll(); }
+    });
+    $('#puLinesBody').on('mousedown', '.sl-res-item', function (e) { e.preventDefault(); });
+    $('#puLinesBody').on('click', '.sl-res-item', function () {
+        var $res = $(this).closest('tr.pl-res-row');
+        plPick($('#puLinesBody tr.line-row[data-seq="' + $res.attr('data-for') + '"]'), $(this).attr('data-id'));
+    });
+    $('#puLinesBody').on('keydown', BOX, function (e) {
+        var $tr = $(this).closest('tr.line-row'), $row = plRes($tr), open = !$row.prop('hidden');
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { plRender($tr); return; }
+            var $items = $row.find('.sl-res-item');
+            if (!$items.length) { return; }
+            var i = $items.index($items.filter('.is-active'));
+            i = e.key === 'ArrowDown' ? Math.min(i + 1, $items.length - 1) : Math.max(i - 1, 0);
+            $items.removeClass('is-active');
+            var el = $items.eq(i).addClass('is-active')[0];
+            if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+        } else if (e.key === 'Enter') {
+            e.preventDefault();                                   // Enter here never submits the purchase form
+            var $a = $row.find('.sl-res-item.is-active');
+            if (open && $a.length) { plPick($tr, $a.attr('data-id')); }
+        } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            e.stopPropagation();                                  // closes the list, not the modal
+            plCloseAll();
+        }
+    });
+    $(document).on('mousedown', function (e) {
+        if (!$(e.target).closest('.pl-res-row, .pl-search').length) { plCloseAll(); }
+    });
+    $('#purchaseModal').on('hidden.bs.modal', plCloseAll);
+})();
+</script>
+<!-- ===================== Add New Sale: compact one-line rows, no horizontal scroll (same look as Purchase Livestock) ===================== -->
+<style nonce="<?= $n ?>">
+/* No inner scroll box: the modal body scrolls, the table always fits */
+#saleModal .sale-lines-scroll { max-height: none; overflow: visible; }
+#saleModal .sale-lines-scroll .lines-table thead th { position: static; box-shadow: none; }
+#saleModal .lines-table { min-width: 0; width: 100%; table-layout: fixed; }
+
+/* Column widths (sum 100%) */
+#saleModal .lines-table thead th { white-space: normal; }
+#saleModal .lines-table thead th:nth-child(1) { width: 25% !important; }
+#saleModal .lines-table thead th:nth-child(2) { width: 13% !important; }
+#saleModal .lines-table thead th:nth-child(3) { width: 13% !important; }
+#saleModal .lines-table thead th:nth-child(4) { width: 9% !important; }
+#saleModal .lines-table thead th:nth-child(5) { width: 11% !important; }
+#saleModal .lines-table thead th:nth-child(6) { width: 11% !important; }
+#saleModal .lines-table thead th:nth-child(7) { width: 12% !important; text-align: right; }
+#saleModal .lines-table thead th:nth-child(8) { width: 6% !important; }
+
+/* Compact cells */
+#saLinesBody tr.line-row > td { padding: 6px; vertical-align: top; }
+#saLinesBody tr.line-row > td:nth-child(7) { text-align: right; white-space: nowrap; padding-top: 12px; }
+#saLinesBody tr.line-row > td:nth-child(8) { text-align: center; }
+#saLinesBody .lines-table .form-control, #saLinesBody .form-control { min-width: 0; }
+#saLinesBody .sl-sname { margin-bottom: 4px; }
+
+/* Inventory account: small, under the Name box */
+#saLinesBody .sl-inv { height: 30px; padding: 2px 6px; font-size: 13px; }
+#saLinesBody tr.line-row > td:first-child > .mt-1 { margin-top: 4px !important; }
+#saLinesBody tr.line-row > td:first-child > .mt-1 > label { font-size: 12px; color: var(--muted); font-weight: 400; }
+#saLinesBody .line-help { margin-top: 2px; font-size: 12px; }
+#saLinesBody .line-help:empty { display: none; }
+
+/* Results row is part of the table, no extra width */
+#saLinesBody tr.sl-res-row > td { padding: 0 6px 8px; }
+
+/* Small screens: each line becomes a card (no horizontal scroll) */
+@media (max-width: 991px) {
+  #saleModal .lines-table, #saleModal .lines-table tbody { display: block; width: 100%; }
+  #saleModal .lines-table thead { display: none; }
+  #saLinesBody tr.line-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; padding: 10px; border-bottom: 1px solid var(--line); }
+  #saLinesBody tr.line-row > td { display: block; width: auto !important; border: 0; padding: 0; text-align: left; }
+  #saLinesBody tr.line-row > td::before { content: attr(data-label); display: block; font-size: 12px; color: var(--muted); }
+  #saLinesBody tr.line-row > td:nth-child(1) { grid-column: 1 / -1; }
+  #saLinesBody tr.line-row > td:nth-child(7) { text-align: left; padding-top: 0; }
+  #saLinesBody tr.line-row > td:nth-child(8) { grid-column: 1 / -1; text-align: right; }
+  #saLinesBody tr.line-row > td:nth-child(8)::before { display: none; }
+  #saLinesBody tr.sl-res-row { display: block; }
+  #saLinesBody tr.sl-res-row > td { display: block; width: auto !important; padding: 0 10px 8px; }
+}
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+
+    /* Proper column titles (runs once): the three search columns are Name, Type, Stage */
+    var $th = $('#saLinesBody').closest('table').find('thead th');
+    $th.eq(0).text('Name');
+    $th.eq(1).text('Type');
+    $th.eq(2).text('Stage');
+    $th.eq(6).text('Line Total');
+
+    /* Labels used by the small-screen card layout (wraps saAddLine, logic unchanged) */
+    var LABELS = ['Name', 'Type', 'Stage', 'Quantity', 'Cost Each ($)', 'Price Each ($)', 'Line Total', ''];
+    var prevAddLine = saAddLine;
+    saAddLine = function () {
+        var $tr = prevAddLine.apply(this, arguments);
+        if ($tr && $tr.length) {
+            $tr.children('td').each(function (i) { $(this).attr('data-label', LABELS[i] || ''); });
+        }
+        return $tr;
+    };
+
+    /* Rows that already exist when this script runs (none normally) */
+    $('#saLinesBody tr.line-row').each(function () {
+        $(this).children('td').each(function (i) { $(this).attr('data-label', LABELS[i] || ''); });
+    });
+})();
+</script>
 </body>
 </html>
 <!-- end of pages/livestock.php -->
