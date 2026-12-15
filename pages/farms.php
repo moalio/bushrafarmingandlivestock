@@ -3590,6 +3590,94 @@ function farm_fga_delete(PDO $pdo): array
     return ['success' => true, 'message' => 'Finished goods adjustment #' . $id . ' deleted.'];
 }
 
+/* ---------- Payment list (Paid From / Receive In): administrator default + user stars, saved in the database ---------- */
+
+function farm_paylist_user(): int
+{
+    foreach (['userid', 'user_id', 'id'] as $k) {
+        if (isset($_SESSION[$k]) && (int)$_SESSION[$k] > 0) {
+            return (int)$_SESSION[$k];
+        }
+    }
+
+    return 0;
+}
+
+/** Accounts of the Paid From list with their flags: star (my list) and isdefault (administrator list). */
+function farm_paylist_data(PDO $pdo, array $paidfrom): array
+{
+    $uid      = farm_paylist_user();
+    $defaults = [];
+    $stars    = [];
+    try {
+        $defaults = array_map('intval', $pdo->query('SELECT accountid FROM accounts WHERE showinpayment = 1')->fetchAll(PDO::FETCH_COLUMN));
+        if ($uid > 0) {
+            $st = $pdo->prepare('SELECT accountid FROM useraccountstars WHERE userid = :u');
+            $st->execute(['u' => $uid]);
+            $stars = array_map('intval', $st->fetchAll(PDO::FETCH_COLUMN));
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        error_log('[farms payment list] ' . $e->getMessage());
+    }
+    $out = [];
+    foreach ($paidfrom as $id => $name) {
+        $out[] = ['id' => (int)$id, 'name' => (string)$name, 'star' => in_array((int)$id, $stars, true) ? 1 : 0, 'balance' => farm_money(farm_balance($pdo, (int)$id)), 'isdefault' => in_array((int)$id, $defaults, true) ? 1 : 0];
+    }
+
+    return ['accounts' => $out, 'admin' => dt_has_permission(10, 1) ? 1 : 0];
+}
+
+/** scope "me": star / un-star for the signed-in user. scope "default": administrator only, sets accounts.showinpayment. */
+function farm_paylist_set(PDO $pdo): array
+{
+    $scope = (string)($_POST['scope'] ?? '');
+    $id    = max(0, (int)($_POST['accountid'] ?? 0));
+    $on    = (string)($_POST['on'] ?? '') === '1';
+    if (!in_array($scope, ['me', 'default'], true)) {
+        throw new FarmFail('Unknown list.', '');
+    }
+    if (!isset(farm_accounts($pdo)['paidfrom'][$id])) {
+        throw new FarmFail('The selected account does not exist.', '');
+    }
+    if ($scope === 'default') {
+        if (!dt_has_permission(10, 1)) {
+            throw new FarmFail('Only an administrator can change the default list.', '');
+        }
+        farm_run($pdo, static function () use ($pdo, $id, $on): void {
+            $pdo->prepare('UPDATE accounts SET showinpayment = :v WHERE accountid = :i')->execute(['v' => $on ? 1 : 0, 'i' => $id]);
+            farm_log($pdo, 'Update', 'Payment list default ' . ($on ? 'on' : 'off') . ': account #' . $id);
+        });
+
+        return ['success' => true, 'message' => 'Default list saved for every user.'];
+    }
+    $uid = farm_paylist_user();
+    if ($uid <= 0) {
+        throw new FarmFail('Sign in again to save your list.', '');
+    }
+    if ($on) {
+        $pdo->prepare('INSERT IGNORE INTO useraccountstars (userid, accountid) VALUES (:u, :a)')->execute(['u' => $uid, 'a' => $id]);
+    } else {
+        $pdo->prepare('DELETE FROM useraccountstars WHERE userid = :u AND accountid = :a')->execute(['u' => $uid, 'a' => $id]);
+    }
+
+    return ['success' => true, 'message' => 'Your list was saved.'];
+}
+
+/** Removes every star of the signed-in user, so the default list is used again. */
+function farm_paylist_reset(PDO $pdo): array
+{
+    $uid = farm_paylist_user();
+    if ($uid <= 0) {
+        throw new FarmFail('Sign in again to change your list.', '');
+    }
+    $pdo->prepare('DELETE FROM useraccountstars WHERE userid = :u')->execute(['u' => $uid]);
+
+    return ['success' => true, 'message' => 'Your list was reset. The default list is used.'];
+}
+
 function farm_handle_post(): never
 {
     if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
@@ -3618,6 +3706,8 @@ function farm_handle_post(): never
             'adjustmentsave'   => farm_adjustment_save($pdo),
             'adjustmentdelete' => farm_adjustment_delete($pdo),
             'wipdetail'        => farm_wip_detail($pdo),
+            'paylistset'       => farm_paylist_set($pdo),
+            'paylistreset'     => farm_paylist_reset($pdo),
             'wipmatsave'       => farm_wip_material_save($pdo),
             'wipmatdelete'     => farm_wip_material_delete($pdo),
             'wipcostsave'      => farm_wip_cost_save($pdo),
@@ -3698,6 +3788,7 @@ $rmRows       = $pdo->query('SELECT rawmaterialid, rawmaterialname, unit, availa
 $rmpMaterials = array_column($rmRows, 'rawmaterialname', 'rawmaterialid');
 $rmpUnits     = array_column($rmRows, 'unit', 'rawmaterialid');
 $farmAccounts = farm_accounts($pdo);
+$payCfg       = farm_paylist_data($pdo, $farmAccounts['paidfrom']);
 $rmpInventory = $farmAccounts['inventory'];
 $rmpPaidFrom  = $farmAccounts['paidfrom'];
 $rmpPayable   = $farmAccounts['payable'];
@@ -5498,6 +5589,7 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
     var CSRF = <?= json_encode($farmCsrf, $jsonFlags) ?>;
     var CFG  = <?= json_encode($cfg, $jsonFlags) ?>;
     var ADJ  = <?= json_encode($adjCfg, $jsonFlags) ?>;
+    var PAYCFG = <?= json_encode($payCfg, $jsonFlags) ?>;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
@@ -8077,6 +8169,241 @@ function fgDelete($btn) {
     });
 
     render();
+})();
+</script>
+<style nonce="<?= $n ?>">
+.pl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px; }
+.pl-tools .custom-control-label { font-weight: 400; font-size: 13px; }
+.pl-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--line); background: #fff; margin-bottom: 8px; }
+.pl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.pl-row:last-child { border-bottom: 0; }
+.pl-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-weight: 500; color: var(--heading); }
+.pl-empty { padding: 8px 10px; font-size: 13px; color: var(--muted); }
+.pl-star { width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; background: #fff; border: 1px solid var(--line); color: var(--muted); }
+.pl-star:hover { background: #fff; color: var(--warning); border-color: var(--warning); }
+.pl-star.on { color: var(--warning); border-color: var(--warning); }
+.pl-def { display: inline-flex; align-items: center; gap: 4px; margin: 0; font-size: 13px; font-weight: 400; white-space: nowrap; }
+.pl-ok { margin-top: 4px; font-size: 13px; font-weight: 500; color: var(--brand-accent-dark); }
+.pl-ok:empty { margin-top: 0; }
+</style>
+<script nonce="<?= $n ?>">
+/* ===== Payment list: Show all, My list (stars), Default (administrator). Saved in the database. ===== */
+(function () {
+    'use strict';
+    var ACC = PAYCFG.accounts || [], ADMIN = Number(PAYCFG.admin) === 1, showAll = false, busy = false;
+    var FORMS = {
+        rmp: { sel: '#rmp-paidfrom',   modal: '#modal-rmp' },
+        fgp: { sel: '#fgp-paidfrom',   modal: '#modal-fgp' },
+        fgs: { sel: '#fgs-receivedin', modal: '#modal-fgs' }
+    };
+
+    function on1(v) { return Number(v) === 1; }
+    function kindOf(el) {
+        var id = $(el).closest('.modal').attr('id');
+        return id === 'modal-rmp' ? 'rmp' : (id === 'modal-fgp' ? 'fgp' : 'fgs');
+    }
+    function find(id) {
+        var r = null;
+        $.each(ACC, function (i, a) { if (Number(a.id) === id) { r = a; } });
+        return r;
+    }
+
+    /* Rule: my stars override the default; no stars = the default; nothing set = all accounts */
+    function listed() {
+        var hasStar = false, hasDef = false;
+        $.each(ACC, function (i, a) { if (on1(a.star)) { hasStar = true; } if (on1(a.isdefault)) { hasDef = true; } });
+        var key = hasStar ? 'star' : (hasDef ? 'isdefault' : '');
+        return $.grep(ACC, function (a) { return !key || on1(a[key]); });
+    }
+    // keepId = the account selected right now (never removed from under the user)
+    function pick(keepId) {
+        var ids = {};
+        $.each(listed(), function (i, a) { ids[a.id] = true; });
+        return $.grep(ACC, function (a) { return showAll || ids[a.id] || (keepId && String(a.id) === String(keepId)); });
+    }
+
+    function rebuild(k) {
+        var $s = $(FORMS[k].sel), cur = String($s.val() || ''), h = '<option value="">Select account</option>';
+        $.each(pick(cur), function (i, a) { h += '<option value="' + Number(a.id) + '">' + esc(a.name) + '</option>'; });
+        $s.html(h).val(cur);
+        if ($s.val() === null) { $s.val(''); }
+    }
+    function rebuildAll() { $.each(FORMS, function (k) { rebuild(k); }); }
+
+    function modeText() {
+        var s = 0, d = 0;
+        $.each(ACC, function (i, a) { if (on1(a.star)) { s++; } if (on1(a.isdefault)) { d++; } });
+        var t = s ? 'Using your own list (' + s + ' starred). It overrides the default list.'
+                  : (d ? 'Using the default list set by the administrator. Star accounts to make your own list.'
+                       : 'No list is set yet, so every account is shown. Star accounts to make your own list.');
+        return t + (ADMIN ? ' As administrator, tick Default to set the list for every user.' : '');
+    }
+
+    function render(k, msg) {
+        var $p = $(FORMS[k].modal).find('.pl-panel'), h = '';
+        if (!ACC.length) { h = '<div class="pl-empty">No accounts found.</div>'; }
+        $.each(ACC, function (i, a) {
+            var id = Number(a.id), on = on1(a.star);
+            h += '<div class="pl-row" data-id="' + id + '">' +
+                 '<button type="button" class="btn pl-star' + (on ? ' on' : '') + '" aria-pressed="' + (on ? 'true' : 'false') + '" title="' + (on ? 'Remove from my list' : 'Add to my list') + '" ' +
+                 'aria-label="' + esc((on ? 'Remove ' : 'Add ') + a.name + (on ? ' from' : ' to') + ' my list') + '"><i class="' + (on ? 'fas' : 'far') + ' fa-star" aria-hidden="true"></i></button>' +
+                 '<span class="pl-name">' + esc(a.name) + '</span>' +
+                 (ADMIN ? '<label class="pl-def"><input type="checkbox" class="pl-defchk"' + (on1(a.isdefault) ? ' checked' : '') + '> Default</label>' : '') +
+                 '</div>';
+        });
+        $p.find('.pl-list').html(h);
+        $p.find('.pl-mode').text(modeText());
+        $p.find('.pl-ok').text(msg || '');
+    }
+    function refresh(k, msg) { render(k, msg); rebuildAll(); }
+
+    /* ---------- Controls under each select ---------- */
+    function tools(p) {
+        return '<div class="pl-tools">' +
+            '<div class="custom-control custom-checkbox"><input type="checkbox" class="custom-control-input pl-all" id="' + p + 'PayAll">' +
+            '<label class="custom-control-label" for="' + p + 'PayAll">Show all</label></div>' +
+            '<button type="button" class="btn btn-secondary btn-sm pl-manage" aria-expanded="false"><i class="far fa-star mr-1" aria-hidden="true"></i> My list</button>' +
+            '</div>' +
+            '<div class="rmp-panel pl-panel" role="group" hidden>' +
+            '<div class="rmp-panel-title">Payment list</div>' +
+            '<div class="helper-line pl-mode" aria-live="polite"></div>' +
+            '<div class="pl-list"></div>' +
+            '<div class="pl-ok" role="status" aria-live="polite"></div>' +
+            '<button type="button" class="btn btn-secondary btn-sm pl-reset">Use default list</button> ' +
+            '<button type="button" class="btn btn-secondary btn-sm pl-close">Close</button></div>';
+    }
+    $.each(FORMS, function (k, f) { $(f.sel).closest('.form-group').append(tools(k)); });
+
+    /* An edited record may use an account that is not in the list: keep it selectable */
+    var prevSet = rmpSet;
+    rmpSet = function ($el, v) {
+        var a = $el.is('#rmp-paidfrom, #fgp-paidfrom, #fgs-receivedin') ? find(Number(v)) : null;
+        if (a && !$el.find('option[value="' + Number(a.id) + '"]').length) { $el.append(new Option(a.name, a.id)); }
+        return prevSet($el, v);
+    };
+
+    /* ---------- Events ---------- */
+    $(document).on('change', '.pl-all', function () {
+        showAll = this.checked;
+        $('.pl-all').prop('checked', showAll);
+        rebuildAll();
+    });
+    $(document).on('click', '.pl-manage', function () {
+        var k = kindOf(this), $p = $(FORMS[k].modal).find('.pl-panel'), open = $p.prop('hidden');
+        if (open) { render(k); }
+        $p.prop('hidden', !open);
+        $(this).attr('aria-expanded', open ? 'true' : 'false');
+    });
+    $(document).on('click', '.pl-close', function () {
+        var k = kindOf(this);
+        $(FORMS[k].modal).find('.pl-panel').prop('hidden', true);
+        $(FORMS[k].modal).find('.pl-manage').attr('aria-expanded', 'false').trigger('focus');
+    });
+    $(document).on('click', '.pl-star', function () {
+        if (busy) { return; }
+        var k = kindOf(this), id = Number($(this).closest('.pl-row').attr('data-id')), a = find(id);
+        if (!a) { return; }
+        var on = !on1(a.star);
+        busy = true;
+        $(this).prop('disabled', true);
+        farmPost({ action: 'paylistset', scope: 'me', accountid: id, on: on ? 1 : 0 }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); render(k); return; }
+            a.star = on ? 1 : 0;
+            refresh(k, a.name + (on ? ' added to' : ' removed from') + ' your list.');
+            $(FORMS[k].modal).find('.pl-row[data-id="' + id + '"] .pl-star').trigger('focus');
+        }).fail(function () { render(k); }).always(function () { busy = false; });
+    });
+    $(document).on('change', '.pl-defchk', function () {
+        if (busy) { return; }
+        var k = kindOf(this), id = Number($(this).closest('.pl-row').attr('data-id')), a = find(id), on = this.checked;
+        if (!a) { return; }
+        busy = true;
+        farmPost({ action: 'paylistset', scope: 'default', accountid: id, on: on ? 1 : 0 }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); render(k); return; }
+            a.isdefault = on ? 1 : 0;
+            refresh(k, 'Default list saved for every user.');
+        }).fail(function () { render(k); }).always(function () { busy = false; });
+    });
+    $(document).on('click', '.pl-reset', function () {
+        if (busy) { return; }
+        var k = kindOf(this);
+        busy = true;
+        farmPost({ action: 'paylistreset' }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            $.each(ACC, function (i, a) { a.star = 0; });
+            refresh(k, res.message);
+        }).always(function () { busy = false; });
+    });
+
+    /* Every time one of the three modals opens: panel closed, list applied, current value kept */
+    $('#modal-rmp, #modal-fgp, #modal-fgs').on('show.bs.modal', function () {
+        var k = kindOf(this);
+        $(this).find('.pl-panel').prop('hidden', true);
+        $(this).find('.pl-manage').attr('aria-expanded', 'false');
+        $(this).find('.pl-all').prop('checked', showAll);
+        rebuild(k);
+    });
+
+    rebuildAll();
+})();
+</script>
+<style nonce="<?= $n ?>">
+.acc-bal { margin-top: 4px; font-size: 13px; color: var(--muted); }
+.acc-bal.low { color: var(--danger); font-weight: 600; }
+</style>
+<script nonce="<?= $n ?>">
+/* ===== Available balance under the Paid From selects (information and warning only) ===== */
+(function () {
+    'use strict';
+    var PAIRS = [
+        { sel: '#rmp-paidfrom', paid: '#rmp-paid' },
+        { sel: '#fgp-paidfrom', paid: '#fgp-paid' },
+        { sel: '#wc-paidfrom',  paid: '#wc-paid' }
+    ];
+    var BAL = {};
+    $.each(PAYCFG.accounts || [], function (i, a) { BAL[String(a.id)] = { c: Math.round((parseFloat(a.balance) || 0) * 100), n: a.name }; });
+
+    function usd(c) {
+        return (c < 0 ? '-' : '') + '$' + (Math.abs(c) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    $.each(PAIRS, function (i, p) {
+        $(p.sel).after('<div class="acc-bal" aria-live="polite"></div>');
+    });
+
+    function update() {
+        $.each(PAIRS, function (i, p) {
+            var $box = $(p.sel).next('.acc-bal'), b = BAL[String($(p.sel).val() || '')];
+            if (!b) { $box.text('').removeClass('low'); return; }
+            var paid = Math.round((parseFloat($(p.paid).val()) || 0) * 100);
+            if (paid > b.c) {
+                $box.addClass('low').text('Available balance: ' + usd(b.c) + '. The paid amount (' + usd(paid) + ') is more than the balance.');
+            } else {
+                $box.removeClass('low').text('Available balance: ' + usd(b.c));
+            }
+        });
+    }
+    function later() { setTimeout(update, 0); }
+
+    $.each(PAIRS, function (i, p) {
+        $(document).on('change', p.sel, update);
+        $(document).on('input change', p.paid, update);
+    });
+    // After Show all, a star, Default, Use default list, or a form fill / edit
+    $(document).on('click change', '.pl-all, .pl-star, .pl-defchk, .pl-reset, #rmpAddLine, #fgpAddLine', later);
+    $('#modal-rmp, #modal-fgp, #wbCostPanel').on('show.bs.modal shown.bs.modal', later);
+    $('#wbCostAdd').on('click', later);
+    $('#form-rmp, #form-fgp').on('input change', later);
+
+    // A value set by code (edit mode) also refreshes the balance
+    var prevSet2 = rmpSet;
+    rmpSet = function ($el, v) {
+        var r = prevSet2($el, v);
+        later();
+        return r;
+    };
+
+    update();
 })();
 </script>
 </body>

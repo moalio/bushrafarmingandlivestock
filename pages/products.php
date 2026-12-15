@@ -1088,7 +1088,50 @@ function dt_count_references_v2(PDO $pdo, int $id): array
 }
 
 /** Balance of accounts in signed minor units: receipts - payments + transfers in - transfers out - expenses - sale refunds. */
+/** Balance of accounts in signed minor units: journal lines (skipbalance = 0) + receipts, deposits, payments, transfers, expenses, refunds (same formula as chartofaccounts.php). */
 function dt_account_balances_v2(PDO $pdo, ?int $only = null): array
+{
+    $balances = dt_account_balances_v2_old($pdo, $only);
+
+    /* Extra sources that the old list did not read: customer deposits (+) and deposit refunds (-). */
+    foreach ([['customerdeposits', 'accountid', 1], ['customerdepositrefunds', 'accountid', -1]] as [$table, $column, $sign]) {
+        try {
+            $sql    = "SELECT `{$column}` AS accountid, SUM(amount) AS total FROM `{$table}` WHERE `{$column}` IS NOT NULL"
+                . ($only !== null ? " AND `{$column}` = :id" : '') . " GROUP BY `{$column}`";
+            $params = $only !== null ? ['id' => $only] : [];
+            foreach (dt_q($pdo, $sql, $params)->fetchAll() as $r) {
+                $id            = (int)$r['accountid'];
+                $balances[$id] = ($balances[$id] ?? 0) + $sign * dt_sum_to_minor((string)($r['total'] ?? '0'));
+            }
+        } catch (PDOException $e) {
+            if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                throw $e;
+            }
+            dt_log_error('[products balances] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+        }
+    }
+
+    /* Journal lines: debit - credit, only lines that are not already counted by receipts / payments / refunds. */
+    try {
+        $sql    = 'SELECT accountid, SUM(debit - credit) AS total FROM journallines WHERE skipbalance = 0'
+            . ($only !== null ? ' AND accountid = :id' : '') . ' GROUP BY accountid';
+        $params = $only !== null ? ['id' => $only] : [];
+        foreach (dt_q($pdo, $sql, $params)->fetchAll() as $r) {
+            $id            = (int)$r['accountid'];
+            $balances[$id] = ($balances[$id] ?? 0) + dt_sum_to_minor((string)($r['total'] ?? '0'));
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[products balances] skipped journallines: ' . dt_describe_throwable($e));
+    }
+
+    return $balances;
+}
+
+/** Old version (receipts, payments, transfers, expenses, refunds only), used as the base of the new one above. */
+function dt_account_balances_v2_old(PDO $pdo, ?int $only = null): array
 {
     $balances = [];
     foreach (DT_BALANCE_SOURCES_V2 as [$table, $column, $sign]) {
@@ -1371,6 +1414,173 @@ function dt_dropdown_pick(array $items, array $chosen, array $keep): array
     }
 
     return $out;
+}
+
+/* ---------- Payment list: Paid From (Purchase) and Receipt To (Sale) accounts, from the database ---------- */
+
+/** Permission that may set the DEFAULT payment list for everyone: same as the Users menu (menu 10, submenu 1). */
+const DT_PAYLIST_ADMIN = [10, 1];
+
+/** Id of the signed-in user (0 when unknown). If db.php already has a helper for the user id, return it here instead. */
+function dt_paylist_user(): int
+{
+    foreach (['userid', 'user_id', 'id'] as $k) {
+        if (isset($_SESSION[$k]) && (int)$_SESSION[$k] > 0) {
+            return (int)$_SESSION[$k];
+        }
+    }
+
+    return 0;
+}
+
+function dt_paylist_is_admin(): bool
+{
+    return function_exists('dt_has_permission') && (bool)dt_has_permission(DT_PAYLIST_ADMIN[0], DT_PAYLIST_ADMIN[1]);
+}
+
+/** @return array{0:list<int>,1:list<int>} [default ids, my star ids]; a missing table or column counts as none. */
+function dt_paylist_ids(PDO $pdo): array
+{
+    $defaults = [];
+    $stars    = [];
+    $uid      = dt_paylist_user();
+    try {
+        $defaults = array_map('intval', dt_q($pdo, 'SELECT accountid FROM accounts WHERE showinpayment = 1')->fetchAll(PDO::FETCH_COLUMN));
+        if ($uid > 0) {
+            $stars = array_map('intval', dt_q($pdo, 'SELECT accountid FROM useraccountstars WHERE userid = :u', ['u' => $uid])->fetchAll(PDO::FETCH_COLUMN));
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[payment list] skipped: ' . dt_describe_throwable($e));
+    }
+
+    return [$defaults, $stars];
+}
+
+/** Account the edited purchase or invoice already uses (stays selectable even when not in the list). */
+function dt_paylist_keep_ids(PDO $pdo): array
+{
+    $keep = [];
+    $pid  = max(0, (int)($_POST['purchaseid'] ?? 0));
+    $iid  = max(0, (int)($_POST['invoiceid'] ?? 0));
+    try {
+        if ($pid > 0) {
+            $p      = BF_PURCHASES;
+            $keep[] = (int)dt_q($pdo, "SELECT COALESCE(`{$p['account']}`, 0) FROM `{$p['table']}` WHERE `{$p['id']}` = :i", ['i' => $pid])->fetchColumn();
+        }
+        if ($iid > 0) {
+            $v      = BF_INVOICES;
+            $keep[] = (int)dt_q($pdo, "SELECT COALESCE(`{$v['account']}`, 0) FROM `{$v['table']}` WHERE `{$v['id']}` = :i", ['i' => $iid])->fetchColumn();
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[payment list keep] skipped: ' . dt_describe_throwable($e));
+    }
+
+    return array_values(array_filter($keep, static fn (int $i): bool => $i > 0));
+}
+
+/**
+ * 'accounts' becomes the list the user should see; 'payall' carries every account with its flags (star, isdefault, keep, inlist).
+ * Rule: my stars override the default; no stars = the default; nothing set = all accounts.
+ */
+function dt_paylist_apply(PDO $pdo, array $data): array
+{
+    if (!isset($data['accounts']) || !is_array($data['accounts'])) {
+        return $data;
+    }
+    $ids                = array_map(static fn (array $a): int => (int)$a['accountid'], $data['accounts']);
+    [$defaults, $stars] = dt_paylist_ids($pdo);
+    $defaults           = array_values(array_intersect($defaults, $ids));
+    $stars              = array_values(array_intersect($stars, $ids));
+    $base               = $stars !== [] ? $stars : $defaults;
+    $keep               = dt_paylist_keep_ids($pdo);
+
+    $all   = [];
+    $shown = [];
+    foreach ($data['accounts'] as $a) {
+        $id             = (int)$a['accountid'];
+        $a['star']      = in_array($id, $stars, true) ? 1 : 0;
+        $a['isdefault'] = in_array($id, $defaults, true) ? 1 : 0;
+        $a['keep']      = in_array($id, $keep, true) ? 1 : 0;
+        $a['inlist']    = ($base === [] || in_array($id, $base, true) || $a['keep'] === 1) ? 1 : 0;
+        $all[]          = $a;
+        if ($a['inlist'] === 1) {
+            $shown[] = $a;
+        }
+    }
+    if ($shown === []) { // never leave the dropdown empty
+        foreach ($all as $k => $a) {
+            $all[$k]['inlist'] = 1;
+        }
+        $shown = $all;
+    }
+
+    $data['accounts'] = $shown;
+    $data['payall']   = $all;
+    $data['payadmin'] = dt_paylist_is_admin() ? 1 : 0;
+
+    return $data;
+}
+
+/** Action paylistset: scope "me" stars / un-stars an account for the user; scope "default" (administrator only) sets accounts.showinpayment. */
+function dt_act_paylistset(PDO $pdo): array
+{
+    $scope = (string)($_POST['scope'] ?? '');
+    $id    = max(0, (int)($_POST['accountid'] ?? 0));
+    $on    = (string)($_POST['on'] ?? '') === '1';
+    if (!in_array($scope, ['me', 'default'], true)) {
+        throw new DtFail('Unknown list.');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($scope, $id, $on): array {
+        $found = dt_q(
+            $pdo,
+            "SELECT accountid FROM accounts WHERE accountid = :id AND accounttype = 'Assets' AND status = 'ON' AND parentaccountid IS NOT NULL",
+            ['id' => $id]
+        )->fetchColumn();
+        if ($found === false) {
+            throw new DtFail('The selected account does not exist.');
+        }
+
+        if ($scope === 'default') {
+            if (!dt_paylist_is_admin()) {
+                throw new DtFail('Only an administrator can change the default list.', true);
+            }
+            dt_q($pdo, 'UPDATE accounts SET showinpayment = :v WHERE accountid = :id', ['v' => $on ? 1 : 0, 'id' => $id]);
+            dt_log_product($pdo, 'Update', 'Payment list default ' . ($on ? 'on' : 'off') . ': account #' . $id);
+
+            return ['success' => true, 'message' => 'Default list saved.'];
+        }
+
+        $uid = dt_paylist_user();
+        if ($uid <= 0) {
+            throw new DtFail('Sign in again to save your list.');
+        }
+        if ($on) {
+            dt_q($pdo, 'INSERT IGNORE INTO useraccountstars (userid, accountid) VALUES (:u, :a)', ['u' => $uid, 'a' => $id]);
+        } else {
+            dt_q($pdo, 'DELETE FROM useraccountstars WHERE userid = :u AND accountid = :a', ['u' => $uid, 'a' => $id]);
+        }
+
+        return ['success' => true, 'message' => 'Your list was saved.'];
+    });
+}
+
+/** Action paylistreset: removes every star of the signed-in user, so the default list is used again. */
+function dt_act_paylistreset(PDO $pdo): array
+{
+    $uid = dt_paylist_user();
+    if ($uid <= 0) {
+        throw new DtFail('Sign in again to change your list.');
+    }
+    dt_q($pdo, 'DELETE FROM useraccountstars WHERE userid = :u', ['u' => $uid]);
+
+    return ['success' => true, 'message' => 'Your list was reset. The default list is used.'];
 }
 
 /** Paid From / Receipt To accounts: only the ones ticked as "paidfrom" (max 5), plus the ones the edited record already uses. */
@@ -2309,6 +2519,15 @@ function dt_act_delete_v2(PDO $pdo): array
 /** Options for the purchase modal: suppliers (no None row), products, Assets leaf accounts with balance, journal accounts. */
 /** Purchase modal options: same as before, but "Paid From" shows only the ticked "paidfrom" accounts. */
 function dt_act_purchaselookups_v2(PDO $pdo): array
+{
+    $r         = dt_act_purchaselookups_v2_old($pdo); // every Assets account with its balance
+    $r['data'] = dt_paylist_apply($pdo, $r['data']);
+
+    return $r;
+}
+
+/** Old version (legacy "paidfrom" filter), never called. Delete it when you want. */
+function dt_act_purchaselookups_v2_prev(PDO $pdo): array
 {
     $r                      = dt_act_purchaselookups_v2_old($pdo);
     $r['data']['accounts'] = dt_dropdown_paidfrom($pdo, $r['data']['accounts']);
@@ -3903,6 +4122,17 @@ function dt_read_sale_input_v2_old(): array
 /** Sale modal options + the VAT rates of the VAT page (Settings > VAT). */
 function dt_act_salelookups_v2(PDO $pdo): array
 {
+    $r                     = dt_act_salelookups_v2_old($pdo); // every Assets account
+    $r['data']['vats']     = dt_vat_rates_v4($pdo);
+    $r['data']['deposits'] = dt_deposit_account_list($pdo);
+    $r['data']             = dt_paylist_apply($pdo, $r['data']);
+
+    return $r;
+}
+
+/** Old version (legacy "paidfrom" filter), never called. Delete it when you want. */
+function dt_act_salelookups_v2_prev(PDO $pdo): array
+{
     $r                     = dt_act_salelookups_v2_base($pdo);
     $r['data']['deposits'] = dt_deposit_account_list($pdo);
 
@@ -4507,6 +4737,8 @@ function dt_handle_post(): never
         'saleupdate'           => 'dt_act_saleupdate_v3',
         'suppliersave'         => 'dt_act_suppliersave_v3',
         'productquicksave'     => 'dt_act_productquicksave_v3',
+        'paylistset'           => 'dt_act_paylistset',
+        'paylistreset'         => 'dt_act_paylistreset',
         'customersave'         => 'dt_act_customersave_v5',
         'save'            => 'dt_act_save_v2',
         'delete'          => 'dt_act_delete_v2',
@@ -5029,12 +5261,17 @@ function dt_act_purchaseeditlookups_v3(PDO $pdo): array
     foreach ($data['accounts'] as $k => $a) {
         if ($pay['account'] > 0 && (int)$a['accountid'] === $pay['account']) {
             $data['accounts'][$k]['balance'] = dt_signed_decimal(dt_sum_to_minor((string)$a['balance']) + $pay['auto']);
+            foreach ($data['payall'] ?? [] as $pk => $pa) {
+                if ((int)$pa['accountid'] === (int)$a['accountid']) {
+                    $data['payall'][$pk]['balance'] = $data['accounts'][$k]['balance'];
+                }
+            }
         }
     }
     $payable = (int)dt_q($pdo, 'SELECT COALESCE(payableaccountid, 0) FROM purchases WHERE purchaseid = :id', ['id' => $id])->fetchColumn();
 
     return ['success' => true, 'data' => [
-        'suppliers' => $data['suppliers'], 'products' => $data['products'], 'accounts' => $data['accounts'], 'jaccounts' => $data['jaccounts'],
+        'suppliers' => $data['suppliers'], 'products' => $data['products'], 'accounts' => $data['accounts'], 'jaccounts' => $data['jaccounts'], 'payall' => $data['payall'] ?? [], 'payadmin' => $data['payadmin'] ?? 0,
         'purchase' => $purchase, 'lines' => $lines, 'payableaccountid' => $payable, 'manual' => $pay['manual'],
     ]];
 }
@@ -10391,6 +10628,201 @@ $n         = dt_n();
 
     draw('jpPu', [], '');
     draw('jpSa', [], '');
+})();
+</script>
+<!-- ===================== Payment list: Show all, My list (stars), Default (administrator). Saved in the database. ===================== -->
+<style nonce="<?= $n ?>">
+.pl-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px; }
+.pl-tools .custom-control-label { font-weight: 400; font-size: 13px; }
+.pl-list { max-height: 220px; overflow-y: auto; border: 1px solid var(--line); background: #ffffff; margin-bottom: 8px; }
+.pl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.pl-row:last-child { border-bottom: 0; }
+.pl-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-weight: 500; color: var(--heading); }
+.pl-empty { padding: 8px 10px; font-size: 13px; color: var(--muted); }
+.pl-star { width: 28px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; background: #ffffff; border: 1px solid var(--line); color: var(--muted); }
+.pl-star:hover { background: #ffffff; color: var(--warning); border-color: var(--warning); }
+.pl-star.on { color: var(--warning); border-color: var(--warning); }
+.pl-def { display: inline-flex; align-items: center; gap: 4px; margin: 0; font-size: 13px; font-weight: 400; white-space: nowrap; }
+.pl-ok { margin-top: 4px; font-size: 13px; font-weight: 500; color: var(--brand-accent-dark); }
+.pl-ok:empty { margin-top: 0; }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var PAYALL = [], PAYADMIN = false, showAll = false, busy = false;
+    var FORMS = {
+      pu: { sel: '#puAccount', modal: '#purchaseModal' },
+      sa: { sel: '#saAccount', modal: '#saleModal' }
+    };
+
+    function on1(v) { return Number(v) === 1; }
+    function kindOf(el) { return $(el).closest('#purchaseModal').length ? 'pu' : 'sa'; }
+    function find(id) {
+      var r = null;
+      $.each(PAYALL, function (i, a) { if (Number(a.accountid) === id) { r = a; } });
+      return r;
+    }
+
+    /* Same rule as the server: my stars, else the default, else everything (the account already used stays) */
+    function recompute() {
+      var hasStar = false, hasDef = false, any = false;
+      $.each(PAYALL, function (i, a) { if (on1(a.star)) { hasStar = true; } if (on1(a.isdefault)) { hasDef = true; } });
+      var key = hasStar ? 'star' : (hasDef ? 'isdefault' : '');
+      $.each(PAYALL, function (i, a) {
+        a.inlist = (!key || on1(a[key]) || on1(a.keep)) ? 1 : 0;
+        if (a.inlist === 1) { any = true; }
+      });
+      if (!any) { $.each(PAYALL, function (i, a) { a.inlist = 1; }); }
+    }
+
+    // keepId = the account selected right now (never removed from under the user)
+    function pick(keepId) {
+      return $.grep(PAYALL, function (a) {
+        return showAll || on1(a.inlist) || (keepId && Number(a.accountid) === Number(keepId));
+      });
+    }
+
+    function rebuild(k) {
+      var f = FORMS[k];
+      if (!$(f.modal).hasClass('show')) { return; }       // a closed modal reloads its lookups when it opens
+      var cur = String($(f.sel).val() || ''), list = pick(cur), h = '<option value="">Select account</option>';
+      $.each(list, function (i, r) { h += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+      $(f.sel).html(h).val(cur);
+      if ($(f.sel).val() === null) { $(f.sel).val(''); }
+      if (k === 'pu') { PL.accounts = list; puIndex(); puRecalc(); }
+      else { SL.accounts = list; saRecalc(); }
+    }
+
+    function modeText() {
+      var s = 0, d = 0;
+      $.each(PAYALL, function (i, a) { if (on1(a.star)) { s++; } if (on1(a.isdefault)) { d++; } });
+      var t = s ? 'Using your own list (' + s + ' starred). It overrides the default list.'
+                : (d ? 'Using the default list set by the administrator. Star accounts to make your own list.'
+                     : 'No list is set yet, so every account is shown. Star accounts to make your own list.');
+      return t + (PAYADMIN ? ' As administrator, tick Default to set the list for every user.' : '');
+    }
+
+    function render(k, msg) {
+      var $p = $(FORMS[k].modal).find('.pl-panel'), h = '';
+      if (!PAYALL.length) { h = '<div class="pl-empty">No accounts found.</div>'; }
+      $.each(PAYALL, function (i, a) {
+        var id = Number(a.accountid), on = on1(a.star), label = a.code + ' ' + a.accountname;
+        h += '<div class="pl-row" data-id="' + id + '">' +
+             '<button type="button" class="btn pl-star' + (on ? ' on' : '') + '" aria-pressed="' + (on ? 'true' : 'false') + '" title="' + (on ? 'Remove from my list' : 'Add to my list') + '" ' +
+             'aria-label="' + esc((on ? 'Remove ' : 'Add ') + label + (on ? ' from' : ' to') + ' my list') + '"><i class="' + (on ? 'fas' : 'far') + ' fa-star" aria-hidden="true"></i></button>' +
+             '<span class="pl-name">' + esc(label) + '</span>' +
+             (PAYADMIN ? '<label class="pl-def"><input type="checkbox" class="pl-defchk"' + (on1(a.isdefault) ? ' checked' : '') + '> Default</label>' : '') +
+             '</div>';
+      });
+      $p.find('.pl-list').html(h);
+      $p.find('.pl-mode').text(modeText());
+      $p.find('.pl-ok').text(msg || '');
+    }
+
+    function refresh(k, msg) {
+      recompute();
+      render(k, msg);
+      rebuild('pu');
+      rebuild('sa');
+    }
+
+    /* ---------- Controls under both selects ---------- */
+    function tools(p) {
+      return '<div class="pl-tools">' +
+        '<div class="custom-control custom-checkbox"><input type="checkbox" class="custom-control-input pl-all" id="' + p + 'PayAll">' +
+        '<label class="custom-control-label" for="' + p + 'PayAll">Show all</label></div>' +
+        '<button type="button" class="btn btn-secondary btn-sm pl-manage" aria-expanded="false" aria-controls="' + p + 'PayPanel"><i class="far fa-star mr-1" aria-hidden="true"></i> My list</button>' +
+        '</div>' +
+        '<div class="quick-panel pl-panel" id="' + p + 'PayPanel" role="group" aria-labelledby="' + p + 'PayTitle" hidden>' +
+        '<div class="quick-title" id="' + p + 'PayTitle">Payment list</div>' +
+        '<div class="helper-line pl-mode" aria-live="polite"></div>' +
+        '<div class="pl-list"></div>' +
+        '<div class="pl-ok" role="status" aria-live="polite"></div>' +
+        '<div class="quick-actions"><button type="button" class="btn btn-secondary btn-sm pl-reset">Use default list</button>' +
+        '<button type="button" class="btn btn-secondary btn-sm pl-close">Close</button></div></div>';
+    }
+    $('#puAccount').closest('.form-group').append(tools('pu'));
+    $('#saAccount').closest('.form-group').append(tools('sa'));
+
+    /* ---------- Take the full list from every lookups answer (new or edit, purchase or sale) ---------- */
+    var prevApi = api;
+    api = function (data) {
+      var req = prevApi(data);
+      if (data && /^(purchase|sale)(edit)?lookups$/.test(data.action)) {
+        req.done(function (res) {
+          if (!res || !res.success || !res.data || !res.data.payall || !res.data.payall.length) { return; }
+          PAYALL = res.data.payall;
+          PAYADMIN = on1(res.data.payadmin);
+          if (showAll) { res.data.accounts = pick(0); }   // callers read res.data.accounts after this
+        });
+      }
+      return req;
+    };
+
+    /* ---------- Events ---------- */
+    $(document).on('change', '.pl-all', function () {
+      showAll = this.checked;
+      $('.pl-all').prop('checked', showAll);
+      rebuild('pu');
+      rebuild('sa');
+    });
+
+    $(document).on('click', '.pl-manage', function () {
+      var k = kindOf(this), $p = $(FORMS[k].modal).find('.pl-panel'), open = $p.prop('hidden');
+      if (open) { render(k); }
+      $p.prop('hidden', !open);
+      $(this).attr('aria-expanded', open ? 'true' : 'false');
+    });
+    $(document).on('click', '.pl-close', function () {
+      var k = kindOf(this);
+      $(FORMS[k].modal).find('.pl-panel').prop('hidden', true);
+      $(FORMS[k].modal).find('.pl-manage').attr('aria-expanded', 'false').trigger('focus');
+    });
+
+    $(document).on('click', '.pl-star', function () {
+      if (busy) { return; }
+      var k = kindOf(this), id = Number($(this).closest('.pl-row').attr('data-id')), a = find(id);
+      if (!a) { return; }
+      var on = !on1(a.star);
+      busy = true;
+      $(this).prop('disabled', true);
+      api({ action: 'paylistset', scope: 'me', accountid: id, on: on ? 1 : 0 }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); render(k); return; }
+        a.star = on ? 1 : 0;
+        refresh(k, a.code + ' ' + a.accountname + (on ? ' added to' : ' removed from') + ' your list.');
+        $(FORMS[k].modal).find('.pl-row[data-id="' + id + '"] .pl-star').trigger('focus');
+      }).fail(function () { render(k); }).always(function () { busy = false; });
+    });
+
+    $(document).on('change', '.pl-defchk', function () {
+      if (busy) { return; }
+      var k = kindOf(this), id = Number($(this).closest('.pl-row').attr('data-id')), a = find(id), on = this.checked;
+      if (!a) { return; }
+      busy = true;
+      api({ action: 'paylistset', scope: 'default', accountid: id, on: on ? 1 : 0 }).done(function (res) {
+        if (!res.success) { if (res.blocked) { toastr.warning(res.message); } else { toastr.error(res.message); } render(k); return; }
+        a.isdefault = on ? 1 : 0;
+        refresh(k, 'Default list saved for every user.');
+      }).fail(function () { render(k); }).always(function () { busy = false; });
+    });
+
+    $(document).on('click', '.pl-reset', function () {
+      if (busy) { return; }
+      var k = kindOf(this);
+      busy = true;
+      api({ action: 'paylistreset' }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        $.each(PAYALL, function (i, a) { a.star = 0; });
+        refresh(k, res.message);
+      }).always(function () { busy = false; });
+    });
+
+    /* Every time a modal opens: panel closed, "Show all" shows the current choice */
+    $('#purchaseModal, #saleModal').on('show.bs.modal', function () {
+      $(this).find('.pl-panel').prop('hidden', true);
+      $(this).find('.pl-manage').attr('aria-expanded', 'false');
+      $(this).find('.pl-all').prop('checked', showAll);
+    });
 })();
 </script>
 </body>
