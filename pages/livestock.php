@@ -21683,9 +21683,9 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         if (t.paid > 0n) { rows.push({ name: nm($('#saAccount')[0]) || 'Receipt account not selected', dr: t.paid, cr: 0n }); }
         if (dep > 0n)    { rows.push({ name: nm($('#saDepAcc')[0]) || 'Customer Deposit account not selected', dr: dep, cr: 0n }); }
         if (due > 0n)    { rows.push({ name: nm($('#saReceivable')[0]) || 'Receivable account not selected', dr: due, cr: 0n }); }
-        if (cost > 0n)   { rows.push({ name: nm($('#saCogs')[0]) || 'Cost of Goods Sold account not selected', dr: cost, cr: 0n }); }
+        if (cost > 0n)   { /* preview: COGS row hidden (saved journal unchanged) */ }
         rows.push({ name: nm($('#saRevenue')[0]) || 'Sales Revenue account not selected', dr: 0n, cr: t.total });
-        $.each(order, function (i, n) { rows.push({ name: n, dr: 0n, cr: costBy[n] }); });
+        // preview: inventory rows hidden (saved journal unchanged)  $.each(order, function (i, n) { rows.push({ name: n, dr: 0n, cr: costBy[n] }); });
         draw('sj', rows);
     }
 
