@@ -20694,7 +20694,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         var a = byId($sel.val());
         $('#leSType').val(a ? a.type : '');
         $('#leSStage').val(a ? a.stage : '');
-        $('#leSPicked').text(a ? 'Selected: ' + a.name + ' (' + a.type + ', ' + a.stage + ')' : '');
+        $('#leSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' (' + fmtInt(a.currentstock) + ' in stock)' : '');
     }
 
     function render() {
@@ -20702,7 +20702,14 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         var list = $.grep(rows(), function (a) {
             return String(a.type).toLowerCase().indexOf(t) !== -1 && String(a.stage).toLowerCase().indexOf(s) !== -1;
         });
-        list.sort(byName);
+        list.sort(function (x, y) { var a = String(x.type).toLowerCase(), b = String(y.type).toLowerCase(); if (a !== b) { return a < b ? -1 : 1; } a = String(x.stage).toLowerCase(); b = String(y.stage).toLowerCase(); return a < b ? -1 : (a > b ? 1 : 0); });
+var seenTS = {}, uniq = [];
+$.each(list, function (i, a) {
+    var k = String(a.type).toLowerCase() + '|' + String(a.stage).toLowerCase(), j = seenTS[k];
+    if (j === undefined) { seenTS[k] = uniq.length; uniq.push(a); }
+    else if (Number(a.currentstock) > Number(uniq[j].currentstock)) { uniq[j] = a; }
+});
+list = uniq;
         var h = '';
         $.each(list.slice(0, LIMIT), function (i, a) {
             h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
@@ -22384,6 +22391,10 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     $('#qlvCost').on('input', function () { $(this).removeClass('is-invalid'); });
 })();
 </script>
+<style nonce="<?= $n ?>">
+#lexpModal .sl-res-name { display: none; }
+#lexpModal .sl-res-item { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+</style>
 </body>
 </html>
 <!-- end of pages/livestock.php -->
