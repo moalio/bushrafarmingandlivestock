@@ -21394,6 +21394,136 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     $('#saleModal').on('hidden.bs.modal', slCloseAll);
 })();
 </script>
+<!-- ===================== Journal Entry Preview: Purchase and Sale modals (display only, BigInt money) ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+
+    /* ---------- Inject the preview table (same look as the Adjustments / Expenses preview) ---------- */
+    var TBL = '<div class="mt-3"><h6 class="lines-title">Journal Entry Preview</h6><div class="table-scroll">' +
+        '<table class="table table-bordered table-sm"><thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>' +
+        '<tbody id="@Journal"></tbody>' +
+        '<tfoot><tr><th>Total</th><th class="text-right" id="@Dr">0.00</th><th class="text-right" id="@Cr">0.00</th></tr></tfoot></table></div></div>';
+    function mk(p) { return TBL.replace(/@/g, p); }
+    $('#purchaseModal .modal-body').append(mk('pj'));
+    $('#saleModal .modal-body').append(mk('sj'));
+
+    /* ---------- Helpers ---------- */
+    function nm(sel) { return (sel && sel.value && sel.selectedIndex >= 0) ? sel.options[sel.selectedIndex].text : ''; }
+
+    // rows = [{ name, dr, cr }] (BigInt cents); msg = { text, err } replaces the rows
+    function draw(p, rows, msg) {
+        var $b = $('#' + p + 'Journal').empty(), dr = 0n, cr = 0n;
+        if (msg) {
+            $b.append($('<tr>').append($('<td colspan="3">').toggleClass('text-danger', !!msg.err).text(msg.text)));
+        } else {
+            $.each(rows, function (i, r) {
+                $b.append($('<tr>').append(
+                    $('<td>').css('padding-left', r.cr > 0n ? '32px' : '').text(r.name),
+                    $('<td class="text-right">').text(r.dr > 0n ? minorPlain(r.dr) : ''),
+                    $('<td class="text-right">').text(r.cr > 0n ? minorPlain(r.cr) : '')));
+                dr += r.dr; cr += r.cr;
+            });
+        }
+        $('#' + p + 'Dr').text(minorPlain(dr));
+        $('#' + p + 'Cr').text(minorPlain(cr));
+    }
+
+    /* ================= PURCHASE: Dr inventory accounts, Cr paid-from, Cr payable ================= */
+    function pjRender() {
+        var map = {}, order = [], total = 0n;
+        $('#puLinesBody tr.line-row').each(function () {
+            var v = puLineValues($(this));
+            if (!puQtyOk(v) || !RE_PRICE.test(v.cost)) { return; }
+            var t = BigInt(v.qty) * toMinor(v.cost, 2);
+            if (t <= 0n) { return; }
+            var n = nm($(this).find('.pl-debit')[0]) || 'Inventory account not selected';
+            if (!(n in map)) { map[n] = 0n; order.push(n); }
+            map[n] += t;
+            total += t;
+        });
+        if (total <= 0n) { draw('pj', [], { text: 'Enter the items to see the entry.' }); return; }
+
+        var raw = $.trim($('#puPaid').val()) || '0';
+        var paid = RE_PAID.test(raw) ? toMinor(raw, 2) : -1n;
+        if (paid < 0n || paid > total) { draw('pj', [], { err: true, text: 'Paid Amount cannot be below 0 or above the Total Amount.' }); return; }
+
+        var rows = [];
+        $.each(order, function (i, n) { rows.push({ name: n, dr: map[n], cr: 0n }); });
+        if (paid > 0n) { rows.push({ name: nm($('#puAccount')[0]) || 'Paid-from account not selected', dr: 0n, cr: paid }); }
+        if (total - paid > 0n) { rows.push({ name: nm($('#puPayable')[0]) || 'Payable account not selected', dr: 0n, cr: total - paid }); }
+        draw('pj', rows);
+    }
+
+    var prevPuRecalc = puRecalc;
+    puRecalc = function () {
+        var r = prevPuRecalc.apply(this, arguments);
+        pjRender();
+        return r;
+    };
+    $('#puPayable, #puAccount').on('change', pjRender);
+    $('#puLinesBody').on('change', '.pl-debit', pjRender);
+    $('#purchaseModal').on('show.bs.modal shown.bs.modal', pjRender);
+
+    /* ================= SALE: Dr receipt / deposit / receivable / COGS, Cr revenue, Cr inventory ================= */
+    // Cost each of a line: the cost saved on the invoice (edit), otherwise the current cost of the animal
+    function costOf(lid) {
+        lid = String(lid);
+        if (saEditId > 0 && SL && SL.lines) {
+            for (var i = 0; i < SL.lines.length; i++) {
+                if (String(SL.lines[i].livestockid) === lid && SL.lines[i].costeach !== undefined) { return String(SL.lines[i].costeach); }
+            }
+        }
+        var a = SLIVE[lid];
+        return (a && a.costeach !== undefined) ? String(a.costeach) : '0';
+    }
+
+    function sjRender(t) {
+        if (!t || t.total === undefined) { return; }
+        if (t.total <= 0n) { draw('sj', [], { text: 'Enter the items to see the entry.' }); return; }
+
+        var costBy = {}, order = [], cost = 0n;
+        $('#saLinesBody tr.line-row').each(function () {
+            var v = saLineValues($(this)), unit = costOf(v.item);
+            if (!SLIVE[String(v.item)] || !saQtyOk(v) || !RE_PRICE.test(unit)) { return; }
+            var c = BigInt(v.qty) * toMinor(unit, 2);
+            if (c <= 0n) { return; }
+            var n = nm($(this).find('.sl-inv')[0]) || 'Inventory account not selected';
+            if (!(n in costBy)) { costBy[n] = 0n; order.push(n); }
+            costBy[n] += c;
+            cost += c;
+        });
+
+        var rawD = $.trim($('#saDeposit').val()) || '0';
+        var dep = RE_PAID.test(rawD) ? toMinor(rawD, 2) : 0n;
+        var due = t.total - t.paid - dep;
+        if (due < 0n) { draw('sj', [], { err: true, text: 'Paid amount plus deposit used cannot be more than the total.' }); return; }
+
+        var rows = [];
+        if (t.paid > 0n) { rows.push({ name: nm($('#saAccount')[0]) || 'Receipt account not selected', dr: t.paid, cr: 0n }); }
+        if (dep > 0n)    { rows.push({ name: nm($('#saDepAcc')[0]) || 'Customer Deposit account not selected', dr: dep, cr: 0n }); }
+        if (due > 0n)    { rows.push({ name: nm($('#saReceivable')[0]) || 'Receivable account not selected', dr: due, cr: 0n }); }
+        if (cost > 0n)   { rows.push({ name: nm($('#saCogs')[0]) || 'Cost of Goods Sold account not selected', dr: cost, cr: 0n }); }
+        rows.push({ name: nm($('#saRevenue')[0]) || 'Sales Revenue account not selected', dr: 0n, cr: t.total });
+        $.each(order, function (i, n) { rows.push({ name: n, dr: 0n, cr: costBy[n] }); });
+        draw('sj', rows);
+    }
+
+    var prevSaRecalc = saRecalc;
+    saRecalc = function () {
+        var t = prevSaRecalc.apply(this, arguments);
+        sjRender(t);
+        return t;
+    };
+    // Account selects do not call saRecalc by themselves: refresh the preview when they change
+    $('#saRevenue, #saReceivable, #saCogs, #saAccount, #saDepAcc').on('change', function () { saRecalc(); });
+    $('#saLinesBody').on('change', '.sl-inv', function () { saRecalc(); });
+
+    /* ---------- First draw ---------- */
+    pjRender();
+    saRecalc();
+})();
+</script>
 </body>
 </html>
 <!-- end of pages/livestock.php -->

@@ -10288,5 +10288,110 @@ $n         = dt_n();
     $('#purchaseModal').on('shown.bs.modal', spLoad);
 })();
 </script>
+<style nonce="<?= $n ?>">
+.jp-table { font-size: 14px; margin-bottom: 0; }
+.jp-table thead th, .jp-table tfoot th { background: var(--surface); color: var(--heading); font-weight: 600; }
+.jp-table .jp-cr { padding-left: 32px; }
+.jp-table .jp-amt { text-align: right; white-space: nowrap; }
+</style>
+<script nonce="<?= $n ?>">
+/* ===================== Journal Entry Preview: Purchase and Sale modals ===================== */
+(function () {
+    'use strict';
+
+    function box(id) {
+        return '<div class="mt-3"><h6 class="lines-title">Journal Entry Preview</h6><div class="table-scroll">' +
+            '<table class="table table-bordered table-sm jp-table"><thead><tr><th>Account</th><th class="jp-amt">Debit</th><th class="jp-amt">Credit</th></tr></thead>' +
+            '<tbody id="' + id + 'Body"></tbody>' +
+            '<tfoot><tr><th>Total</th><th class="jp-amt" id="' + id + 'Dr">$0.00</th><th class="jp-amt" id="' + id + 'Cr">$0.00</th></tr></tfoot></table></div></div>';
+    }
+    $('#puLinesFb').after(box('jpPu'));
+    $('#saLinesFb').after(box('jpSa'));
+
+    function lbl(sel, ph) {
+        var $s = $(sel);
+        return $s.val() ? $.trim($s.find('option:selected').text()) : ph;
+    }
+
+    function draw(id, rows, msg) {
+        var $b = $('#' + id + 'Body').empty(), dr = 0n, cr = 0n;
+        if (msg) {
+            $b.append($('<tr>').append($('<td colspan="3" class="text-danger">').text(msg)));
+        } else if (!rows.length) {
+            $b.append($('<tr>').append($('<td colspan="3">').text('Enter the items to see the entry.')));
+        } else {
+            $.each(rows, function (i, r) {
+                dr += r.d; cr += r.c;
+                $b.append($('<tr>').append(
+                    $('<td>').toggleClass('jp-cr', r.c > 0n).text(r.n),
+                    $('<td class="jp-amt">').text(r.d > 0n ? minorMoney(r.d) : ''),
+                    $('<td class="jp-amt">').text(r.c > 0n ? minorMoney(r.c) : '')
+                ));
+            });
+        }
+        $('#' + id + 'Dr').text(minorMoney(dr));
+        $('#' + id + 'Cr').text(minorMoney(cr));
+    }
+
+    /* ---------- Purchase: Dr inventory per line, Cr paid-from (paid), Cr payable (unpaid) ---------- */
+    function puPreview() {
+        var by = {}, keys = [], total = 0n, rows = [];
+        $('#puLinesBody tr.line-row').each(function () {
+            var $tr = $(this), v = puVals($tr);
+            if (!RE_QTY4.test(v.qty) || !/[1-9]/.test(v.qty) || !RE_PRICE.test(v.cost)) { return; }
+            var t = (toMinor(v.qty, 4) * toMinor(v.cost, 2) + 5000n) / 10000n;   // same rule as the server
+            if (t <= 0n) { return; }
+            var k = v.debit || '0';
+            if (!by[k]) { by[k] = { n: v.debit ? lbl($tr.find('.pl-debit')) : 'Inventory account not selected', a: 0n }; keys.push(k); }
+            by[k].a += t; total += t;
+        });
+        if (total <= 0n) { draw('jpPu', [], ''); return; }
+        var raw = $.trim($('#puPaid').val()) || '0', paid = RE_PAID.test(raw) ? toMinor(raw, 2) : 0n, due = total - paid;
+        if (due < 0n) { draw('jpPu', [], 'Paid amount cannot be more than the total cost.'); return; }
+        $.each(keys, function (i, k) { rows.push({ n: by[k].n, d: by[k].a, c: 0n }); });
+        if (paid > 0n) { rows.push({ n: lbl('#puAccount', 'Paid-from account not selected'), d: 0n, c: paid }); }
+        if (due > 0n)  { rows.push({ n: lbl('#puPayable', 'Payable account not selected'), d: 0n, c: due }); }
+        draw('jpPu', rows, '');
+    }
+
+    var prevPu = puRecalc;
+    puRecalc = function () { var r = prevPu.apply(this, arguments); puPreview(); return r; };
+    $('#puPayable').on('change', puPreview);
+    $('#purchaseModal').on('shown.bs.modal', puPreview);
+
+    /* ---------- Sale: Dr receiving, Dr deposit, Dr receivable, Dr COGS; Cr revenue, Cr inventory per line ---------- */
+    function saPreview(t) {
+        if (!t) { return; }
+        var by = {}, keys = [], cost = 0n, rows = [];
+        $('#saLinesBody tr.line-row').each(function () {
+            var $tr = $(this), v = saVals($tr), p = SPROD[String(v.item)];
+            if (!p || !saQtyOk(v)) { return; }
+            var c = BigInt(v.qty) * toMinor(p.unitcost, 2);
+            if (c <= 0n) { return; }
+            var k = v.inv || '0';
+            if (!by[k]) { by[k] = { n: v.inv ? lbl($tr.find('.sl-inv')) : 'Inventory account not selected', a: 0n }; keys.push(k); }
+            by[k].a += c; cost += c;
+        });
+        if (t.total <= 0n) { draw('jpSa', [], ''); return; }
+        var dr = $.trim($('#saDeposit').val()) || '0', dep = RE_PAID.test(dr) ? toMinor(dr, 2) : 0n, due = t.total - t.paid - dep;
+        if (due < 0n) { draw('jpSa', [], 'Paid amount plus deposit used cannot be more than the total.'); return; }
+        if (t.paid > 0n) { rows.push({ n: lbl('#saAccount', 'Receiving account not selected'), d: t.paid, c: 0n }); }
+        if (dep > 0n)    { rows.push({ n: lbl('#saDepAcc', 'Customer Deposit account not selected'), d: dep, c: 0n }); }
+        if (due > 0n)    { rows.push({ n: lbl('#saReceivable', 'Receivable account not selected'), d: due, c: 0n }); }
+        if (cost > 0n)   { rows.push({ n: lbl('#saCogs', 'Cost of Goods Sold account not selected'), d: cost, c: 0n }); }
+        rows.push({ n: lbl('#saRevenue', 'Sales Revenue account not selected'), d: 0n, c: t.total });
+        $.each(keys, function (i, k) { rows.push({ n: by[k].n, d: 0n, c: by[k].a }); });
+        draw('jpSa', rows, '');
+    }
+
+    var prevSa = saRecalc;
+    saRecalc = function () { var t = prevSa.apply(this, arguments); saPreview(t); return t; };
+    $('#saRevenue, #saReceivable, #saCogs, #saAccount, #saDepAcc').on('change', function () { saRecalc(); });
+    $('#saleModal').on('shown.bs.modal', function () { saRecalc(); });
+
+    draw('jpPu', [], '');
+    draw('jpSa', [], '');
+})();
+</script>
 </body>
 </html>
