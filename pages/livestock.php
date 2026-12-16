@@ -8628,7 +8628,7 @@ function dt_act_lexplist(PDO $pdo): array
     header('Cache-Control: no-store');
     foreach (dt_q(
         $pdo,
-        "SELECT e.livestockexpenseid AS id, e.livestockid, e.expensedate, e.expensetype, e.treatment, e.payee, e.amount, e.paidamount,
+        "SELECT e.livestockexpenseid AS id, e.livestockid, l.`{$s['type']}` AS ltype, l.`{$s['stage']}` AS lstage, e.expensedate, e.expensetype, e.treatment, e.payee, e.amount, e.paidamount,
                 COALESCE(l.`{$s['name']}`, '') AS name
            FROM livestockexpenses e LEFT JOIN `{$s['table']}` l ON l.`{$s['id']}` = e.livestockid
           ORDER BY e.expensedate DESC, e.livestockexpenseid DESC"
@@ -8645,6 +8645,8 @@ function dt_act_lexplist(PDO $pdo): array
                 )->fetchAll(PDO::FETCH_COLUMN))
                 : (string)$r['name'],
             'expensetype' => (string)$r['expensetype'],
+            'ltype'       => (string)($r['ltype'] ?? ''),
+            'lstage'      => (string)($r['lstage'] ?? ''),
             'treatment'   => (string)$r['treatment'],
             'payee'       => (string)($r['payee'] ?? ''),
             'amount'      => dt_signed_decimal($amount),
@@ -9573,7 +9575,7 @@ function dt_modal_lexpenses(): void
           <table id="lexpTable" class="table table-hover table-bordered">
             <thead>
               <tr>
-                <th class="px60">#</th><th class="px120">Date</th><th>Livestock</th><th class="px120">Type</th>
+                <th class="px60">#</th><th class="px120">Date</th><th class="px140">Type</th><th class="px140">Stage</th>
                 <th class="px120">Treatment</th><th>Payee</th><th class="px120">Amount</th><th class="px120">Paid</th>
                 <th class="px120">Balance due</th><th class="px140 text-center">Action</th>
               </tr>
@@ -21190,8 +21192,8 @@ list = uniq;
         columns: [
           { data: 'id' },
           { data: 'expensedate', className: 'text-nowrap' },
-          { data: 'name', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
-          { data: 'expensetype', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'ltype', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+          { data: 'lstage', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
           { data: 'treatment', render: function (d, type) { return type === 'display' ? '<span class="badge ' + treatCls(d) + '">' + esc(d) + '</span>' : d; } },
           { data: 'payee', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
           moneyCol('amount'), moneyCol('paid'), moneyCol('balance'),
