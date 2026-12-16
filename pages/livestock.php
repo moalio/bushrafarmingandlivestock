@@ -14868,7 +14868,7 @@ $n         = dt_n();
           render: function (d, type) { return type === 'display' ? Number(d).toLocaleString('en-US') : d; }
         },
         {
-          data: 'costeach', className: 'text-right',
+          data: function (row) { return baseCostEach(row); }, className: 'text-right',
           render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
         },
         {
