@@ -5417,6 +5417,36 @@ function dt_act_list(PDO $pdo): array
     $s    = BF_LIVESTOCK;
     $rows = dt_q(
         $pdo,
+        "SELECT l.`{$s['id']}` AS livestockid, l.`{$s['name']}` AS name, l.`{$s['type']}` AS type, l.`{$s['stock']}` AS currentstock,
+                l.`{$s['cost']}` AS costeach, l.`{$s['price']}` AS priceeach, l.`{$s['stage']}` AS stage,
+                (SELECT COALESCE(SUM(e.capitalizedamount), 0) FROM livestockexpenses e WHERE e.livestockid = l.`{$s['id']}`)
+              + (SELECT COALESCE(SUM(i.capitalizedamount), 0) FROM livestockstoreissues i WHERE i.livestockid = l.`{$s['id']}`) AS addedcosts
+           FROM `{$s['table']}` l ORDER BY l.`{$s['name']}` ASC"
+    )->fetchAll();
+
+    $out = [];
+    foreach ($rows as $r) {
+        $out[] = [
+            'livestockid'  => (int)$r['livestockid'],
+            'name'         => (string)($r['name'] ?? ''),
+            'type'         => (string)($r['type'] ?? ''),
+            'currentstock' => (int)($r['currentstock'] ?? 0),
+            'costeach'     => dt_signed_decimal(dt_sum_to_minor((string)($r['costeach'] ?? '0'))),
+            'priceeach'    => dt_signed_decimal(dt_sum_to_minor((string)($r['priceeach'] ?? '0'))),
+            'addedcosts'   => dt_signed_decimal(dt_sum_to_minor((string)($r['addedcosts'] ?? '0'))),
+            'stage'        => (string)($r['stage'] ?? ''),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** Old version, never called (delete it when you want). */
+function dt_act_list_old2(PDO $pdo): array
+{
+    $s    = BF_LIVESTOCK;
+    $rows = dt_q(
+        $pdo,
         "SELECT `{$s['id']}` AS livestockid, `{$s['name']}` AS name, `{$s['type']}` AS type, `{$s['stock']}` AS currentstock,
                 `{$s['cost']}` AS costeach, `{$s['price']}` AS priceeach, `{$s['stage']}` AS stage
            FROM `{$s['table']}` ORDER BY `{$s['name']}` ASC"
@@ -12195,6 +12225,7 @@ function dt_view_list(): void
                       <th class="px140">Current Stock</th>
                       <th class="px120">Cost Each</th>
                       <th class="px120">Price Each</th>
+                      <th class="px120">Added Costs</th>
                       <th class="px120">Total Cost</th>
                       <th class="px120">Stage</th>
                       <th class="px220 text-center">Action</th>
@@ -14755,7 +14786,7 @@ $n         = dt_n();
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
     /* ---------- DataTable ---------- */
-    var exportCols = { columns: [0, 1, 2, 3, 4, 6, 7] };
+    var exportCols = { columns: [0, 1, 2, 3, 4, 6, 7, 8] };
 
     var table = $('#livestockTable').DataTable({
       ajax: {
@@ -14779,6 +14810,10 @@ $n         = dt_n();
         },
         {
           data: 'priceeach', className: 'text-right',
+          render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
+        },
+        {
+          data: 'addedcosts', className: 'text-right',
           render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
         },
         {
