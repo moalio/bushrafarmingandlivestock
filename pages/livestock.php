@@ -5417,6 +5417,59 @@ function dt_act_list(PDO $pdo): array
     $s    = BF_LIVESTOCK;
     $rows = dt_q(
         $pdo,
+        "SELECT `{$s['id']}` AS livestockid, `{$s['name']}` AS name, `{$s['type']}` AS type, `{$s['stock']}` AS currentstock,
+                `{$s['cost']}` AS costeach, `{$s['price']}` AS priceeach, `{$s['stage']}` AS stage
+           FROM `{$s['table']}` ORDER BY `{$s['name']}` ASC"
+    )->fetchAll();
+
+    /* Capitalized amounts per livestock row (minor units). Expenses are spread over the Type + Stage group; store issues stay on their own row. */
+    $exp = [];
+    foreach (dt_q($pdo, 'SELECT livestockid, COALESCE(SUM(capitalizedamount), 0) AS c FROM livestockexpenses GROUP BY livestockid')->fetchAll() as $e) {
+        $exp[(int)$e['livestockid']] = dt_sum_to_minor((string)$e['c']);
+    }
+    $iss = [];
+    foreach (dt_q($pdo, 'SELECT livestockid, COALESCE(SUM(capitalizedamount), 0) AS c FROM livestockstoreissues GROUP BY livestockid')->fetchAll() as $e) {
+        $iss[(int)$e['livestockid']] = dt_sum_to_minor((string)$e['c']);
+    }
+
+    $grpStock = [];
+    $grpExp   = [];
+    foreach ($rows as $r) {
+        $k            = mb_strtolower((string)($r['type'] ?? '')) . '|' . mb_strtolower((string)($r['stage'] ?? ''));
+        $grpStock[$k] = ($grpStock[$k] ?? 0) + (int)($r['currentstock'] ?? 0);
+        $grpExp[$k]   = ($grpExp[$k] ?? 0) + ($exp[(int)$r['livestockid']] ?? 0);
+    }
+
+    $out = [];
+    foreach ($rows as $r) {
+        $id    = (int)$r['livestockid'];
+        $stock = (int)($r['currentstock'] ?? 0);
+        $k     = mb_strtolower((string)($r['type'] ?? '')) . '|' . mb_strtolower((string)($r['stage'] ?? ''));
+        $gs    = $grpStock[$k] ?? 0;
+        $share = ($gs > 0 && $stock > 0) ? intdiv(2 * ($grpExp[$k] ?? 0) * $stock + $gs, 2 * $gs) : 0;
+        $added = $share + ($iss[$id] ?? 0);
+
+        $out[] = [
+            'livestockid'  => $id,
+            'name'         => (string)($r['name'] ?? ''),
+            'type'         => (string)($r['type'] ?? ''),
+            'currentstock' => $stock,
+            'costeach'     => dt_signed_decimal(dt_sum_to_minor((string)($r['costeach'] ?? '0'))),
+            'priceeach'    => dt_signed_decimal(dt_sum_to_minor((string)($r['priceeach'] ?? '0'))),
+            'addedcosts'   => dt_signed_decimal($added),
+            'stage'        => (string)($r['stage'] ?? ''),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+/** Old version, never called (delete it when you want). */
+function dt_act_list_old3(PDO $pdo): array
+{
+    $s    = BF_LIVESTOCK;
+    $rows = dt_q(
+        $pdo,
         "SELECT l.`{$s['id']}` AS livestockid, l.`{$s['name']}` AS name, l.`{$s['type']}` AS type, l.`{$s['stock']}` AS currentstock,
                 l.`{$s['cost']}` AS costeach, l.`{$s['price']}` AS priceeach, l.`{$s['stage']}` AS stage,
                 (SELECT COALESCE(SUM(e.capitalizedamount), 0) FROM livestockexpenses e WHERE e.livestockid = l.`{$s['id']}`)
@@ -14786,6 +14839,15 @@ $n         = dt_n();
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
     /* ---------- DataTable ---------- */
+    // Cost Each shown in the list = stored cost each minus the added cost per animal (stored value is never changed)
+    function baseCostEach(row) {
+      var stock = BigInt(Number(row.currentstock));
+      var add = toMinorSigned(row.addedcosts || '0');
+      if (stock <= 0n || add <= 0n) { return row.costeach; }
+      var base = toMinorSigned(row.costeach) - (2n * add + stock) / (2n * stock);
+      if (base < 0n) { base = 0n; }
+      return (base / 100n).toString() + '.' + (base % 100n).toString().padStart(2, '0');
+    }
     var exportCols = { columns: [0, 1, 2, 3, 4, 6, 7, 8] };
 
     var table = $('#livestockTable').DataTable({
@@ -14805,7 +14867,7 @@ $n         = dt_n();
           render: function (d, type) { return type === 'display' ? Number(d).toLocaleString('en-US') : d; }
         },
         {
-          data: 'costeach', className: 'text-right',
+          data: function (row) { return baseCostEach(row); }, className: 'text-right',
           render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
         },
         {
