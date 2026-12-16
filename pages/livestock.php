@@ -8628,7 +8628,7 @@ function dt_act_lexplist(PDO $pdo): array
     header('Cache-Control: no-store');
     foreach (dt_q(
         $pdo,
-        "SELECT e.livestockexpenseid AS id, e.expensedate, e.expensetype, e.treatment, e.payee, e.amount, e.paidamount,
+        "SELECT e.livestockexpenseid AS id, e.livestockid, e.expensedate, e.expensetype, e.treatment, e.payee, e.amount, e.paidamount,
                 COALESCE(l.`{$s['name']}`, '') AS name
            FROM livestockexpenses e LEFT JOIN `{$s['table']}` l ON l.`{$s['id']}` = e.livestockid
           ORDER BY e.expensedate DESC, e.livestockexpenseid DESC"
@@ -8638,7 +8638,12 @@ function dt_act_lexplist(PDO $pdo): array
         $out[]  = [
             'id'          => (int)$r['id'],
             'expensedate' => (string)$r['expensedate'],
-            'name'        => (string)$r['name'],
+            'name'        => $r['treatment'] === 'Capitalize'
+                ? implode(', ', dt_q(
+                    $pdo,
+                    "SELECT `{$s['name']}` FROM `{$s['table']}` WHERE `{$s['id']}` IN (" . implode(',', array_map('intval', dt_lexp_group_ids($pdo, (int)$r['livestockid']))) . ") ORDER BY `{$s['name']}` ASC"
+                )->fetchAll(PDO::FETCH_COLUMN))
+                : (string)$r['name'],
             'expensetype' => (string)$r['expensetype'],
             'treatment'   => (string)$r['treatment'],
             'payee'       => (string)($r['payee'] ?? ''),
