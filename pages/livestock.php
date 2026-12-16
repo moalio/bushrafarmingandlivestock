@@ -8641,7 +8641,7 @@ function dt_act_lexplist(PDO $pdo): array
             'name'        => $r['treatment'] === 'Capitalize'
                 ? implode(', ', dt_q(
                     $pdo,
-                    "SELECT `{$s['name']}` FROM `{$s['table']}` WHERE `{$s['id']}` IN (" . implode(',', array_map('intval', dt_lexp_group_ids($pdo, (int)$r['livestockid']))) . ") ORDER BY `{$s['name']}` ASC"
+                    "SELECT CONCAT(`{$s['type']}`, ' - ', `{$s['stage']}`) FROM `{$s['table']}` WHERE `{$s['id']}` = " . (int)$r['livestockid']
                 )->fetchAll(PDO::FETCH_COLUMN))
                 : (string)$r['name'],
             'expensetype' => (string)$r['expensetype'],
