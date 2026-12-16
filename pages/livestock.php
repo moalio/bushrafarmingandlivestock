@@ -5457,6 +5457,7 @@ function dt_act_list(PDO $pdo): array
             'costeach'     => dt_signed_decimal(dt_sum_to_minor((string)($r['costeach'] ?? '0'))),
             'priceeach'    => dt_signed_decimal(dt_sum_to_minor((string)($r['priceeach'] ?? '0'))),
             'addedcosts'   => dt_signed_decimal($added),
+            'addedtotal'   => dt_signed_decimal(($grpExp[$k] ?? 0) + ($iss[$id] ?? 0)),
             'stage'        => (string)($r['stage'] ?? ''),
         ];
     }
@@ -14875,7 +14876,7 @@ $n         = dt_n();
           render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
         },
         {
-          data: 'addedcosts', className: 'text-right',
+          data: 'addedtotal', className: 'text-right',
           render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
         },
         {
