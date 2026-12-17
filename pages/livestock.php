@@ -9181,7 +9181,7 @@ function dt_act_sspurchasesave(PDO $pdo): array
             throw new DtFail('A purchase without a supplier must be paid in full.', false, 'paidamount');
         }
         $due  = $total - $paid;
-        $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
+        // Debit account = selected inventoryaccountid (validated below by dt_pick_account)
         /* 'receivable' rule = an ON Assets sub-account */
         $from = $paid > 0 ? dt_pick_account($pdo, dt_ss_int('paidfromaccountid'), 'receivable', true, 'Paid From account', 'paidfromaccountid') : 0;
         $pay  = $due > 0 ? dt_pick_account($pdo, dt_ss_int('payableaccountid'), 'payable', true, 'Payable account', 'payableaccountid') : 0;
@@ -9230,8 +9230,8 @@ function dt_act_sstransfersave(PDO $pdo): array
         if ($total > DT_MAX_TOTAL_MINOR) {
             throw new DtFail('The transfer total is too large.', false, 'quantity');
         }
-        $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
-        $from = dt_q($pdo, "SELECT accountid FROM accounts WHERE status = 'ON' AND (accountrole = 'productinventory' OR code = '1800') ORDER BY code LIMIT 1")->fetchColumn();
+        // Debit account = selected inventoryaccountid (validated below by dt_pick_account)
+        $from = 0; // Credit account = selected fgaccountid (validated below by dt_pick_account)
         if ($from === false) {
             throw new DtFail('The Product Inventory account is missing or OFF in the Chart of Accounts.');
         }
@@ -9261,7 +9261,7 @@ function dt_act_sstransfersave_old(PDO $pdo): array
             throw new DtFail('Select a finished good.', false, 'finishedgoodid');
         }
         [$each, $total] = dt_ss_average($pdo, 'finishedgoodstock', 'finishedgoodid', $fg, $qty);
-        $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
+        // Debit account = selected inventoryaccountid (validated below by dt_pick_account)
         $inv  = dt_pick_account($pdo, dt_ss_int('inventoryaccountid'), 'inventory', true, 'Debit account', 'inventoryaccountid');
         $from = dt_pick_account($pdo, dt_ss_int('fgaccountid'), 'inventory', true, 'Credit account', 'fgaccountid');
         if ($from === $inv) {
@@ -9375,7 +9375,7 @@ function dt_act_sslookups(PDO $pdo): array
     foreach (dt_q($pdo, "SELECT a.accountid, a.code, a.accountname FROM accounts a WHERE a.status = 'ON' AND a.accounttype = 'Assets' AND a.accountname LIKE '%livestock%' AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll() as $sa) {
         $r['data']['storeaccts'][] = ['accountid' => (int)$sa['accountid'], 'code' => (string)$sa['code'], 'accountname' => (string)$sa['accountname']];
     }
-    $r['data']['storeinv'] = (string)(dt_q($pdo, "SELECT CONCAT(code, ' ', accountname) FROM accounts WHERE status = 'ON' AND (FIND_IN_SET('storeinventory', dropdownroles) OR code = '1700') ORDER BY code LIMIT 1")->fetchColumn() ?: '');
+    $r['data']['storeinv'] = '';
     foreach (dt_q($pdo, 'SELECT productid, productname, salesunit, quantity, unitcost FROM products ORDER BY productname')->fetchAll() as $p) {
         $r['data']['products'][] = ['id' => (int)$p['productid'], 'name' => (string)$p['productname'], 'unit' => (string)$p['salesunit'], 'qty' => (int)$p['quantity'], 'ucost' => (string)$p['unitcost']];
     }
