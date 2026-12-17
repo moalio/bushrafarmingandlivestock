@@ -9184,7 +9184,8 @@ function dt_act_sspurchasesave(PDO $pdo): array
         $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
         /* 'receivable' rule = an ON Assets sub-account */
         $from = $paid > 0 ? dt_pick_account($pdo, dt_ss_int('paidfromaccountid'), 'receivable', true, 'Paid From account', 'paidfromaccountid') : 0;
-        $pay  = $due > 0 ? dt_pick_account($pdo, dt_ss_int('payableaccountid') ?: dt_ss_account($pdo, 'storepayable', '2300'), 'payable', true, 'Payable account', 'payableaccountid') : 0;
+        $pay  = $due > 0 ? dt_pick_account($pdo, dt_ss_int('payableaccountid'), 'payable', true, 'Payable account', 'payableaccountid') : 0;
+        $inv  = dt_pick_account($pdo, dt_ss_int('inventoryaccountid'), 'inventory', true, 'Debit account', 'inventoryaccountid');
         dt_lock_accounts($pdo, [$from]);
         $new = dt_ss_insert($pdo, 'livestockstorepurchases', $pk + [
             'supplierid' => $supplier, 'purchasedate' => $date, 'reference' => $ref, 'totalamount' => dt_ss_dec($total),
@@ -9234,7 +9235,11 @@ function dt_act_sstransfersave(PDO $pdo): array
         if ($from === false) {
             throw new DtFail('The Product Inventory account is missing or OFF in the Chart of Accounts.');
         }
-        $from = (int)$from;
+        $inv  = dt_pick_account($pdo, dt_ss_int('inventoryaccountid'), 'inventory', true, 'Debit account', 'inventoryaccountid');
+        $from = dt_pick_account($pdo, dt_ss_int('fgaccountid'), 'inventory', true, 'Credit account', 'fgaccountid');
+        if ($from === $inv) {
+            throw new DtFail('Debit and Credit accounts must be different.', false, 'fgaccountid');
+        }
         $new  = dt_ss_insert($pdo, 'livestockstoretransfers', $pk + [
             'finishedgoodid' => null, 'productid' => $pid, 'itemid' => $item, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
             'totalcost' => dt_ss_dec($total), 'transferdate' => $date, 'inventoryaccountid' => $inv, 'fgaccountid' => $from, 'note' => $note,
@@ -9257,7 +9262,11 @@ function dt_act_sstransfersave_old(PDO $pdo): array
         }
         [$each, $total] = dt_ss_average($pdo, 'finishedgoodstock', 'finishedgoodid', $fg, $qty);
         $inv  = dt_ss_account($pdo, 'storeinventory', '1700');
-        $from = dt_ss_account($pdo, 'fginventory', '1600');
+        $inv  = dt_pick_account($pdo, dt_ss_int('inventoryaccountid'), 'inventory', true, 'Debit account', 'inventoryaccountid');
+        $from = dt_pick_account($pdo, dt_ss_int('fgaccountid'), 'inventory', true, 'Credit account', 'fgaccountid');
+        if ($from === $inv) {
+            throw new DtFail('Debit and Credit accounts must be different.', false, 'fgaccountid');
+        }
         $new  = dt_ss_insert($pdo, 'livestockstoretransfers', $pk + [
             'finishedgoodid' => $fg, 'itemid' => $item, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
             'totalcost' => dt_ss_dec($total), 'transferdate' => $date, 'inventoryaccountid' => $inv, 'fgaccountid' => $from, 'note' => $note,
@@ -9285,7 +9294,10 @@ function dt_act_ssissuesave(PDO $pdo): array
         }
         [$each, $total] = dt_ss_average($pdo, 'livestockstorestock', 'itemid', $item, $qty);
         $debit = dt_pick_account($pdo, dt_ss_int('debitaccountid'), $cap ? 'inventory' : 'cogs', true, 'Debit account', 'debitaccountid');
-        $inv   = dt_ss_account($pdo, 'storeinventory', '1700');
+        $inv   = dt_pick_account($pdo, dt_ss_int('inventoryaccountid'), 'inventory', true, 'Credit account', 'inventoryaccountid');
+        if ($inv === $debit) {
+            throw new DtFail('Debit and Credit accounts must be different.', false, 'debitaccountid');
+        }
         $new   = dt_ss_insert($pdo, 'livestockstoreissues', $pk + [
             'livestockid' => $lid, 'itemid' => $item, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
             'totalcost' => dt_ss_dec($total), 'issuedate' => $date, 'treatment' => $treat, 'debitaccountid' => $debit,
@@ -9320,7 +9332,7 @@ function dt_act_ssadjustsave(PDO $pdo): array
             [$each, $total] = dt_ss_average($pdo, 'livestockstorestock', 'itemid', $item, $qty);
         }
         $ctr = dt_pick_account($pdo, dt_ss_int('counteraccountid'), $up ? 'revenue' : 'cogs', true, $up ? 'Gain account' : 'Loss account', 'counteraccountid');
-        $inv = dt_ss_account($pdo, 'storeinventory', '1700');
+        $inv = dt_pick_account($pdo, dt_ss_int('inventoryaccountid'), 'inventory', true, $up ? 'Debit account' : 'Credit account', 'inventoryaccountid');
         $new = dt_ss_insert($pdo, 'livestockstoreadjustments', $pk + [
             'itemid' => $item, 'adjustmenttype' => $type, 'quantity' => dt_ss_dec($qty), 'costeach' => dt_ss_dec($each),
             'totalcost' => dt_ss_dec($total), 'adjustmentdate' => $date, 'reason' => $reason,
@@ -9359,8 +9371,13 @@ function dt_act_sslookups(PDO $pdo): array
 {
     $r = dt_act_sslookups_old($pdo);
     $r['data']['products'] = [];
-    foreach (dt_q($pdo, 'SELECT productid, productname, salesunit, quantity FROM products ORDER BY productname')->fetchAll() as $p) {
-        $r['data']['products'][] = ['id' => (int)$p['productid'], 'name' => (string)$p['productname'], 'unit' => (string)$p['salesunit'], 'qty' => (int)$p['quantity']];
+    $r['data']['storeaccts'] = [];
+    foreach (dt_q($pdo, "SELECT a.accountid, a.code, a.accountname FROM accounts a WHERE a.status = 'ON' AND a.accounttype = 'Assets' AND a.accountname LIKE '%livestock%' AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll() as $sa) {
+        $r['data']['storeaccts'][] = ['accountid' => (int)$sa['accountid'], 'code' => (string)$sa['code'], 'accountname' => (string)$sa['accountname']];
+    }
+    $r['data']['storeinv'] = (string)(dt_q($pdo, "SELECT CONCAT(code, ' ', accountname) FROM accounts WHERE status = 'ON' AND (FIND_IN_SET('storeinventory', dropdownroles) OR code = '1700') ORDER BY code LIMIT 1")->fetchColumn() ?: '');
+    foreach (dt_q($pdo, 'SELECT productid, productname, salesunit, quantity, unitcost FROM products ORDER BY productname')->fetchAll() as $p) {
+        $r['data']['products'][] = ['id' => (int)$p['productid'], 'name' => (string)$p['productname'], 'unit' => (string)$p['salesunit'], 'qty' => (int)$p['quantity'], 'ucost' => (string)$p['unitcost']];
     }
 
     return $r;
@@ -9370,8 +9387,8 @@ function dt_act_sslookups_old(PDO $pdo): array
 {
     $fg = [];
     try {
-        foreach (dt_q($pdo, 'SELECT finishedgoodid, finishedgoodname, availablequantity FROM finishedgoodstock ORDER BY finishedgoodname')->fetchAll() as $r) {
-            $fg[] = ['id' => (int)$r['finishedgoodid'], 'name' => (string)$r['finishedgoodname'], 'qty' => dt_signed_decimal(dt_sum_to_minor((string)$r['availablequantity']))];
+        foreach (dt_q($pdo, 'SELECT finishedgoodid, finishedgoodname, availablequantity, stockcost FROM finishedgoodstock ORDER BY finishedgoodname')->fetchAll() as $r) {
+            $fg[] = ['id' => (int)$r['finishedgoodid'], 'name' => (string)$r['finishedgoodname'], 'qty' => dt_signed_decimal(dt_sum_to_minor((string)$r['availablequantity'])), 'cost' => dt_signed_decimal(dt_sum_to_minor((string)$r['stockcost']))];
         }
     } catch (PDOException $e) {
         if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
@@ -9381,8 +9398,8 @@ function dt_act_sslookups_old(PDO $pdo): array
     }
 
     $items = [];
-    foreach (dt_q($pdo, 'SELECT itemid, itemname, unit, availablequantity FROM livestockstorestock ORDER BY itemname')->fetchAll() as $r) {
-        $items[] = ['id' => (int)$r['itemid'], 'name' => (string)$r['itemname'], 'unit' => (string)$r['unit'], 'qty' => dt_signed_decimal(dt_sum_to_minor((string)$r['availablequantity']))];
+    foreach (dt_q($pdo, 'SELECT itemid, itemname, unit, availablequantity, stockcost FROM livestockstorestock ORDER BY itemname')->fetchAll() as $r) {
+        $items[] = ['id' => (int)$r['itemid'], 'name' => (string)$r['itemname'], 'unit' => (string)$r['unit'], 'qty' => dt_signed_decimal(dt_sum_to_minor((string)$r['availablequantity'])), 'cost' => dt_signed_decimal(dt_sum_to_minor((string)$r['stockcost']))];
     }
 
     return ['success' => true, 'data' => ['finishedgoods' => $fg, 'items' => $items]];
@@ -9452,14 +9469,18 @@ function dt_modal_store(): void
             <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssSrc">Source <span class="req">*</span></label><select class="form-control" id="ssSrc"><option value="">Select</option><option value="fg">Finished Good</option><option value="product">Product</option></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer" id="ssFgWrap"><label for="ssFg">Finished Good (from) <span class="req">*</span></label><select class="form-control" id="ssFg"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer" id="ssProdWrap"><label for="ssProd">Product (from) <span class="req">*</span></label><select class="form-control" id="ssProd"></select></div>
-            <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssLive">Livestock <span class="req">*</span></label><select class="form-control" id="ssLive"></select></div>
+            <div class="form-group col-md-8 ss-b" data-k="storeissue"><label for="ssLive">Livestock <span class="req">*</span></label><select class="form-control" id="ssLive"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssAdjType">Type <span class="req">*</span></label><select class="form-control" id="ssAdjType"><option value="Increase">Increase</option><option value="Decrease">Decrease</option></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer storeissue storeadjust"><label for="ssItem">Store Item <span class="req">*</span></label><select class="form-control" id="ssItem"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer storeissue storeadjust"><label for="ssQty">Quantity <span class="req">*</span></label><input type="number" class="form-control" id="ssQty" min="0.01" step="0.01" inputmode="decimal"><div class="helper-line" id="ssInfo" aria-live="polite"></div></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssDebA">Debit Account (Inventory) <span class="req">*</span></label><select class="form-control" id="ssDebA"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssCreA">Credit Account <span class="req">*</span></label><select class="form-control" id="ssCreA"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssTreat">Treatment <span class="req">*</span></label><select class="form-control" id="ssTreat"><option value="Expense">Expense</option><option value="Capitalize">Capitalize (adds to Cost Each)</option></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssDebit">Debit Account <span class="req">*</span></label><select class="form-control" id="ssDebit"></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssIssCr">Credit Account (Store Inventory) <span class="req">*</span></label><select class="form-control" id="ssIssCr"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssCost">Cost Each ($) (Increase only)</label><input type="number" class="form-control" id="ssCost" min="0" step="0.01" inputmode="decimal" value="0"></div>
             <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssReason">Reason <span class="req">*</span></label><input type="text" class="form-control" id="ssReason" maxlength="100"></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssAdjInv">Debit Account (Inventory) <span class="req">*</span></label><select class="form-control" id="ssAdjInv"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssCtr">Gain / Loss Account <span class="req">*</span></label><select class="form-control" id="ssCtr"></select></div>
           </div>
 
@@ -9472,12 +9493,53 @@ function dt_modal_store(): void
               </table>
             </div>
             <div class="form-row mt-3">
-              <div class="form-group col-md-4"><label for="ssPaid">Paid Amount ($)</label><input type="number" class="form-control" id="ssPaid" min="0" step="0.01" inputmode="decimal" value="0"></div>
-              <div class="form-group col-md-4"><label for="ssFrom">Paid From Account</label><select class="form-control" id="ssFrom"></select></div>
-              <div class="form-group col-md-4"><label for="ssPay">Accounts Payable (unpaid part)</label><select class="form-control" id="ssPay"></select></div>
+              <div class="form-group col-md-3"><label for="ssPaid">Paid Amount ($)</label><input type="number" class="form-control" id="ssPaid" min="0" step="0.01" inputmode="decimal" value="0"></div>
+              <div class="form-group col-md-3"><label for="ssFrom">Paid From Account</label><select class="form-control" id="ssFrom"></select></div>
+              <div class="form-group col-md-3"><label for="ssInv">Debit Account (Inventory) <span class="req">*</span></label><select class="form-control" id="ssInv"></select></div>
+              <div class="form-group col-md-3"><label for="ssPay">Accounts Payable (unpaid part)</label><select class="form-control" id="ssPay"></select></div>
             </div>
           </div>
 
+          <div class="ss-b" data-k="storepurchase">
+            <h6 class="lines-title">Journal Entry Preview</h6>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm">
+                <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+                <tbody id="ssJournal"></tbody>
+                <tfoot><tr><th>Total</th><th class="text-right" id="ssDr">0.00</th><th class="text-right" id="ssCr">0.00</th></tr></tfoot>
+              </table>
+            </div>
+          </div>
+          <div class="ss-b" data-k="storetransfer">
+            <h6 class="lines-title">Journal Entry Preview</h6>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm">
+                <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+                <tbody id="ssTJournal"></tbody>
+                <tfoot><tr><th>Total</th><th class="text-right" id="ssTDrT">0.00</th><th class="text-right" id="ssTCrT">0.00</th></tr></tfoot>
+              </table>
+            </div>
+          </div>
+          <div class="ss-b" data-k="storeissue">
+            <h6 class="lines-title">Journal Entry Preview</h6>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm">
+                <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+                <tbody id="ssIJournal"></tbody>
+                <tfoot><tr><th>Total</th><th class="text-right" id="ssIDrT">0.00</th><th class="text-right" id="ssICrT">0.00</th></tr></tfoot>
+              </table>
+            </div>
+          </div>
+          <div class="ss-b" data-k="storeadjust">
+            <h6 class="lines-title">Journal Entry Preview</h6>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm">
+                <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+                <tbody id="ssAJournal"></tbody>
+                <tfoot><tr><th>Total</th><th class="text-right" id="ssADrT">0.00</th><th class="text-right" id="ssACrT">0.00</th></tr></tfoot>
+              </table>
+            </div>
+          </div>
           <div class="form-group"><label for="ssNote">Note</label><input type="text" class="form-control" id="ssNote" maxlength="255"></div>
         </div>
         <div class="modal-footer">
@@ -18739,7 +18801,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       if ($tr.data('touched')) { return; }
       var a = PLIVE[String($tr.find('.pl-livestock').val() || '')];
       $tr.find('.pl-price').val(a ? a.priceeach : '0');
-      if (!$tr.data('costtouched')) { $tr.find('.pl-costeach').val(a ? a.costeach : '0'); } // Cost Each comes from Add Livestock
+      if (!$tr.data('costtouched')) { var lr = a ? table.rows().data().toArray().filter(function (r) { return String(r.livestockid) === String(a.livestockid); })[0] : null; $tr.find('.pl-costeach').val(lr ? baseCostEach(lr) : (a ? a.costeach : '0')); } // Cost Each = same as Livestock List (without Added Costs)
       if (!$tr.data('costwired')) { $tr.data('costwired', true); $tr.on('input', '.pl-costeach', function () { $tr.data('costtouched', true); }); } // typed cost is kept
     }
 
@@ -21398,7 +21460,7 @@ list = uniq;
     };
     var FM = { date: '#ssDate', supplierid: '#ssSupplier', reference: '#ssRef', finishedgoodid: '#ssFg', livestockid: '#ssLive', itemid: '#ssItem',
       quantity: '#ssQty', treatment: '#ssTreat', debitaccountid: '#ssDebit', adjustmenttype: '#ssAdjType', costeach: '#ssCost', reason: '#ssReason',
-      counteraccountid: '#ssCtr', paidamount: '#ssPaid', paidfromaccountid: '#ssFrom', payableaccountid: '#ssPay', note: '#ssNote' };
+      counteraccountid: '#ssCtr', paidamount: '#ssPaid', paidfromaccountid: '#ssFrom', payableaccountid: '#ssPay', inventoryaccountid: '#ssInv', note: '#ssNote' };
 
     /* ---------- List ---------- */
     function renderList() {
@@ -21442,7 +21504,7 @@ list = uniq;
         jaTake(a.data);
         api({ action: 'sslookups' }).done(function (b) {
           if (!b.success) { toastr.error(b.message); d.reject(); return; }
-          lk.fg = b.data.finishedgoods; lk.products = b.data.products || []; lk.items = b.data.items; LK = lk; d.resolve();
+          lk.fg = b.data.finishedgoods; lk.products = b.data.products || []; lk.items = b.data.items; lk.storeinv = b.data.storeinv || ''; lk.storeaccts = b.data.storeaccts || []; LK = lk; d.resolve();
         }).fail(function () { d.reject(); });
       }).fail(function () { d.reject(); });
       return d.promise();
@@ -21459,12 +21521,15 @@ list = uniq;
     }
     function fillDebit(keep) {
       var key = $('#ssTreat').val() === 'Capitalize' ? 'inventory' : 'cogs';
-      $('#ssDebit').html(jaOpts(key, 'Select account')); jaSet('#ssDebit', keep, JA.defaults[key]);
+      $('#ssDebit').html(jaOpts(key, 'Select account')); jaSet('#ssDebit', keep, 0);
     }
     function fillCtr(keep) {
       var up = $('#ssAdjType').val() === 'Increase', key = up ? 'revenue' : 'cogs';
-      $('#ssCtr').html(jaOpts(key, up ? 'Select gain account' : 'Select loss account')); jaSet('#ssCtr', keep, JA.defaults[key]);
+      $('#ssCtr').html(jaOpts(key, up ? 'Select gain account' : 'Select loss account')); jaSet('#ssCtr', keep, 0);
       $('#ssCost').prop('disabled', !up);
+      $('label[for="ssCtr"]').html((up ? 'Credit Account (Gain)' : 'Debit Account (Loss)') + ' <span class="req">*</span>');
+      $('label[for="ssAdjInv"]').html((up ? 'Debit Account (Inventory)' : 'Credit Account (Inventory)') + ' <span class="req">*</span>');
+      adRender();
     }
 
     /* ---------- Purchase lines ---------- */
@@ -21485,7 +21550,28 @@ list = uniq;
       });
       var pr = $.trim($('#ssPaid').val()) || '0', paid = RP.test(pr) ? toMinor(pr, 2) : 0n, bal = tot - paid;
       $('#ssTot').text(minorMoney(tot)); $('#ssPaidView').text(minorMoney(paid)); $('#ssBal').text(minorMoney(bal < 0n ? 0n : bal));
+      ssJournal(tot, paid);
     }
+    function ssJournal(tot, paid) {
+      var $b = $('#ssJournal').empty(), sum = 0n;
+      function nm(sel, ph) { var e = $(sel)[0]; return e.value ? e.options[e.selectedIndex].text : ph; }
+      function row(name, dr, cr) {
+        $b.append($('<tr>').append(
+          $('<td>').css('padding-left', cr > 0n ? '32px' : '').text(name),
+          $('<td class="text-right">').text(dr > 0n ? minorPlain(dr) : ''),
+          $('<td class="text-right">').text(cr > 0n ? minorPlain(cr) : '')));
+      }
+      if (tot <= 0n || paid > tot) {
+        $b.append($('<tr>').append($('<td colspan="3">').text(paid > tot ? 'Paid cannot be more than the total.' : 'Enter the items to see the entry.')));
+      } else {
+        row(nm('#ssInv', 'Debit account not selected'), tot, 0n);
+        if (paid > 0n) { row(nm('#ssFrom', 'Paid From account not selected'), 0n, paid); }
+        if (tot - paid > 0n) { row(nm('#ssPay', 'Credit account not selected'), 0n, tot - paid); }
+        sum = tot;
+      }
+      $('#ssDr, #ssCr').text(minorPlain(sum));
+    }
+    $('#ssFrom, #ssPay, #ssInv').on('change', function () { recalc(); });
     function addLine(item, qty, cost) {
       var $tr = $(lineHtml()).appendTo('#ssLines');
       if (item) { $tr.find('.ssl-item').val(String(item)); }
@@ -21506,8 +21592,212 @@ list = uniq;
       $('#ssProdWrap').prop('hidden', src !== 'product');
     }
     $('#ssSrc').on('change', srcToggle);
+    /* ---------- Transfer: live Journal Entry Preview (display only; the server calculates the saved amount) ---------- */
+    function trMn(s) { s = String(s == null ? '' : s); return /^\d{1,12}(\.\d{1,2})?$/.test(s) ? toMinor(s, 2) : null; }
+    function trAmt() {
+      var qs = $.trim($('#ssQty').val()), src = $('#ssSrc').val(), q = RQ.test(qs) ? toMinor(qs, 2) : 0n, id, hit = null;
+      if (q <= 0n) { return null; }
+      if (src === 'fg') {
+        id = String($('#ssFg').val() || '');
+        $.each((LK && LK.fg) || [], function (i, x) { if (String(x.id) === id) { hit = x; } });
+        if (!hit) { return null; }
+        var av = trMn(hit.qty), cs = trMn(hit.cost || '0');
+        if (av === null || cs === null || av <= 0n || q > av) { return null; }
+        return q === av ? cs : (2n * cs * q + av) / (2n * av);
+      }
+      if (src === 'product') {
+        id = String($('#ssProd').val() || '');
+        $.each((LK && LK.products) || [], function (i, x) { if (String(x.id) === id) { hit = x; } });
+        var uc = hit ? trMn(hit.ucost || '0') : null;
+        if (uc === null || q % 100n !== 0n) { return null; }
+        return (q / 100n) * uc;
+      }
+      return null;
+    }
+    function trRender() {
+      var $b = $('#ssTJournal').empty(), t = trAmt(), sum = 0n;
+      function nm2(sel, ph) { var e = $(sel)[0]; return (e && e.value) ? e.options[e.selectedIndex].text : ph; }
+      function row(name, dr, cr) {
+        $b.append($('<tr>').append(
+          $('<td>').css('padding-left', cr > 0n ? '32px' : '').text(name),
+          $('<td class="text-right">').text(dr > 0n ? minorPlain(dr) : ''),
+          $('<td class="text-right">').text(cr > 0n ? minorPlain(cr) : '')));
+      }
+      if (t === null || t <= 0n) {
+        $b.append($('<tr>').append($('<td colspan="3">').text('Select the source and enter the quantity to see the entry.')));
+      } else {
+        row(nm2('#ssDebA', 'Debit account not selected'), t, 0n);
+        row(nm2('#ssCreA', 'Credit account not selected'), 0n, t);
+        sum = t;
+      }
+      $('#ssTDrT, #ssTCrT').text(minorPlain(sum));
+    }
+    $('#ssDebA, #ssCreA, #ssSrc, #ssFg, #ssProd').on('change', trRender);
+    $('#ssQty').on('input', trRender);
     $('#ssTreat').on('change', function () { fillDebit(0); });
+
+    /* ---------- Issue: Livestock Type and Stage search (same as New Livestock Expense); #ssLive stays as the hidden holder of the id ---------- */
+    var IBOX = '#ssSType, #ssSStage';
+    $('#ssLive').closest('.form-group').children('label').first().html('Livestock Type and Stage <span class="req">*</span>').attr('for', 'ssSType');
+    $('#ssLive').prop('hidden', true).after(
+      '<div class="form-row" id="ssSearch">' +
+        '<div class="col-6"><input type="text" class="form-control le-search" id="ssSType" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-label="Search livestock type"></div>' +
+        '<div class="col-6"><input type="text" class="form-control le-search" id="ssSStage" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-label="Search livestock stage"></div>' +
+      '</div>' +
+      '<div class="helper-line" id="ssSPicked" aria-live="polite"></div>' +
+      '<div class="sl-res" id="ssSRes" style="margin-top:4px" hidden><div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div>');
+
+    function isRows() { return (LK && LK.livestock) || []; }
+    function isById(id) { var r = null; $.each(isRows(), function (i, a) { if (Number(a.livestockid) === Number(id)) { r = a; } }); return r; }
+    function isClose() { $('#ssSRes').prop('hidden', true); }
+    function isSync() {
+      var a = isById($('#ssLive').val());
+      $('#ssSType').val(a ? a.type : ''); $('#ssSStage').val(a ? a.stage : '');
+      $('#ssSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' (' + fmtInt($.grep(isRows(), function (x) { return String(x.type).toLowerCase() === String(a.type).toLowerCase() && String(x.stage).toLowerCase() === String(a.stage).toLowerCase(); }).reduce(function (s, x) { return s + Number(x.currentstock); }, 0)) + ' in stock)' : '');
+    }
+    function isFind() {
+      var t = $.trim($('#ssSType').val()).toLowerCase(), s = $.trim($('#ssSStage').val()).toLowerCase();
+      var list = $.grep(isRows(), function (a) { return String(a.type).toLowerCase().indexOf(t) !== -1 && String(a.stage).toLowerCase().indexOf(s) !== -1; });
+      list.sort(function (x, y) { var a = String(x.type).toLowerCase(), b = String(y.type).toLowerCase(); if (a !== b) { return a < b ? -1 : 1; } a = String(x.stage).toLowerCase(); b = String(y.stage).toLowerCase(); return a < b ? -1 : (a > b ? 1 : 0); });
+      var seen = {}, uniq = [];
+      $.each(list, function (i, a) {
+        var k = String(a.type).toLowerCase() + '|' + String(a.stage).toLowerCase(), j = seen[k];
+        if (j === undefined) { seen[k] = uniq.length; uniq.push($.extend({}, a, { total: Number(a.currentstock) })); }
+        else { var t0 = uniq[j].total + Number(a.currentstock); if (Number(a.currentstock) > Number(uniq[j].currentstock)) { uniq[j] = $.extend({}, a); } uniq[j].total = t0; }
+      });
+      var h = '';
+      $.each(uniq.slice(0, 100), function (i, a) {
+        h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
+             '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+             '<span class="sl-res-stock">' + fmtInt(a.total) + ' in stock</span></button>';
+      });
+      $('#ssSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
+      $('#ssSRes .sl-res-item').first().addClass('is-active');
+      $('#ssSRes').prop('hidden', false);
+    }
+    function isPick(id) {
+      if (!isById(id)) { return; }
+      $('#ssLive').val(String(id)).trigger('change');
+      isSync(); $(IBOX).removeClass('is-invalid'); isClose();
+      $('#ssItem').trigger('focus');
+    }
+    $(IBOX).on('input', function () {
+      $(IBOX).removeClass('is-invalid');
+      if ($('#ssLive').val()) { $('#ssLive').val('').trigger('change'); $('#ssSPicked').text(''); }
+      isFind();
+    });
+    $(IBOX).on('focus', isFind);
+    $('#ssSRes').on('mousedown', '.sl-res-item', function (e) { e.preventDefault(); });
+    $('#ssSRes').on('click', '.sl-res-item', function () { isPick($(this).attr('data-id')); });
+    $(IBOX).on('keydown', function (e) {
+      var open = !$('#ssSRes').prop('hidden'), $items = $('#ssSRes .sl-res-item');
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (!open) { isFind(); return; }
+        if (!$items.length) { return; }
+        var i = $items.index($items.filter('.is-active'));
+        i = e.key === 'ArrowDown' ? Math.min(i + 1, $items.length - 1) : Math.max(i - 1, 0);
+        $items.removeClass('is-active');
+        var el = $items.eq(i).addClass('is-active')[0];
+        if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        var $a = $items.filter('.is-active');
+        if (open && $a.length) { isPick($a.attr('data-id')); }
+      } else if (e.key === 'Escape' && open) {
+        e.preventDefault(); e.stopPropagation(); isClose();
+      }
+    });
+    $(document).on('mousedown', function (e) { if (!$(e.target).closest('#ssSRes, #ssSearch').length) { isClose(); } });
+    new MutationObserver(function () {
+      if ($('#ssLive').hasClass('is-invalid')) { $(IBOX).addClass('is-invalid'); $('#ssSType').trigger('focus'); } else { $(IBOX).removeClass('is-invalid'); }
+    }).observe($('#ssLive')[0], { attributes: true, attributeFilter: ['class'] });
+    $('#ssModal').on('hidden.bs.modal', isClose);
+
+    /* ---------- Issue: live Journal Entry Preview (display only; the server calculates the saved amount) ---------- */
+    function isMn(s) { s = String(s == null ? '' : s); return /^\d{1,12}(\.\d{1,2})?$/.test(s) ? toMinor(s, 2) : null; }
+    function isAmt() {
+      var qs = $.trim($('#ssQty').val()), id = String($('#ssItem').val() || ''), q = RQ.test(qs) ? toMinor(qs, 2) : 0n, hit = null;
+      if (q <= 0n || !id) { return null; }
+      $.each((LK && LK.items) || [], function (i, x) { if (String(x.id) === id) { hit = x; } });
+      if (!hit) { return null; }
+      var av = isMn(hit.qty), cs = isMn(hit.cost || '0');
+      if (av === null || cs === null) { return null; }
+      if (EDIT && KIND === 'storeissue' && String(EDIT.itemid) === id) {   // editing puts the old issue back into stock first
+        var oq = isMn(EDIT.quantity), oc = isMn(EDIT.totalcost);
+        if (oq !== null && oc !== null) { av += oq; cs += oc; }
+      }
+      if (av <= 0n || q > av) { return null; }
+      return q === av ? cs : (2n * cs * q + av) / (2n * av);
+    }
+    function isRender() {
+      var $b = $('#ssIJournal').empty(), t = isAmt(), sum = 0n;
+      function nm3(sel, ph) { var e = $(sel)[0]; return (e && e.value) ? e.options[e.selectedIndex].text : ph; }
+      function row(name, dr, cr) {
+        $b.append($('<tr>').append(
+          $('<td>').css('padding-left', cr > 0n ? '32px' : '').text(name),
+          $('<td class="text-right">').text(dr > 0n ? minorPlain(dr) : ''),
+          $('<td class="text-right">').text(cr > 0n ? minorPlain(cr) : '')));
+      }
+      if (t === null || t <= 0n) {
+        $b.append($('<tr>').append($('<td colspan="3">').text('Select the store item and enter the quantity to see the entry.')));
+      } else {
+        row(nm3('#ssDebit', 'Debit account not selected'), t, 0n);
+        row(nm3('#ssIssCr', 'Credit account not selected'), 0n, t);
+        sum = t;
+      }
+      $('#ssIDrT, #ssICrT').text(minorPlain(sum));
+    }
+    $('#ssDebit, #ssIssCr, #ssItem, #ssTreat').on('change', isRender);
+    $('#ssQty').on('input', isRender);
     $('#ssAdjType').on('change', function () { fillCtr(0); });
+
+    /* ---------- Adjustment: live Journal Entry Preview (display only; the server calculates the saved amount) ---------- */
+    function adMn(s) { s = String(s == null ? '' : s); return /^\d{1,12}(\.\d{1,2})?$/.test(s) ? toMinor(s, 2) : null; }
+    function adAmt() {
+      var up = $('#ssAdjType').val() === 'Increase', qs = $.trim($('#ssQty').val()), q = RQ.test(qs) ? toMinor(qs, 2) : 0n;
+      if (q <= 0n) { return null; }
+      if (up) {
+        var cc = $.trim($('#ssCost').val()) || '0';
+        return RC.test(cc) ? (q * toMinor(cc, 2) + 50n) / 100n : null;
+      }
+      var id = String($('#ssItem').val() || ''), hit = null;
+      if (!id) { return null; }
+      $.each((LK && LK.items) || [], function (i, x) { if (String(x.id) === id) { hit = x; } });
+      if (!hit) { return null; }
+      var av = adMn(hit.qty), cs = adMn(hit.cost || '0');
+      if (av === null || cs === null) { return null; }
+      if (EDIT && KIND === 'storeadjust' && String(EDIT.itemid) === id) {   // editing reverses the old adjustment first
+        var oq = adMn(EDIT.quantity), oc = adMn(EDIT.totalcost), sg = EDIT.adjustmenttype === 'Increase' ? -1n : 1n;
+        if (oq !== null && oc !== null) { av += sg * oq; cs += sg * oc; }
+      }
+      if (av <= 0n || q > av) { return null; }
+      return q === av ? cs : (2n * cs * q + av) / (2n * av);
+    }
+    function adRender() {
+      var $b = $('#ssAJournal').empty(), t = adAmt(), up = $('#ssAdjType').val() === 'Increase', sum = 0n;
+      function nm4(sel, ph) { var e = $(sel)[0]; return (e && e.value) ? e.options[e.selectedIndex].text : ph; }
+      function row(name, dr, cr) {
+        $b.append($('<tr>').append(
+          $('<td>').css('padding-left', cr > 0n ? '32px' : '').text(name),
+          $('<td class="text-right">').text(dr > 0n ? minorPlain(dr) : ''),
+          $('<td class="text-right">').text(cr > 0n ? minorPlain(cr) : '')));
+      }
+      if (t === null || t <= 0n) {
+        $b.append($('<tr>').append($('<td colspan="3">').text('Select the store item, enter the quantity (and the cost for an Increase) to see the entry.')));
+      } else if (up) {
+        row(nm4('#ssAdjInv', 'Debit account not selected'), t, 0n);
+        row(nm4('#ssCtr', 'Credit account not selected'), 0n, t);
+        sum = t;
+      } else {
+        row(nm4('#ssCtr', 'Debit account not selected'), t, 0n);
+        row(nm4('#ssAdjInv', 'Credit account not selected'), 0n, t);
+        sum = t;
+      }
+      $('#ssADrT, #ssACrT').text(minorPlain(sum));
+    }
+    $('#ssAdjInv, #ssCtr, #ssItem, #ssAdjType').on('change', adRender);
+    $('#ssQty, #ssCost').on('input', adRender);
 
     /* ---------- Open the form (new or edit) ---------- */
     function clearErr() { $('#ssErr').prop('hidden', true).text(''); $('#ssForm .is-invalid').removeClass('is-invalid'); }
@@ -21533,7 +21823,11 @@ list = uniq;
           $.each(LK.accounts, function (i, r) { a += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname + ' (' + moneyS(r.balance) + ')') + '</option>'; });
           $('#ssFrom').html(a);
           $('#ssPay').html(jaOpts('payable', 'Select account'));
-          jaSet('#ssPay', row ? row.payableaccountid : 0, JA.defaults.payable);
+          jaSet('#ssPay', row ? row.payableaccountid : 0, 0);
+          var iv = '<option value="">Select account</option>';
+          $.each(LK.storeaccts || [], function (i, r) { iv += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+          $('#ssInv').html(iv);
+          jaSet('#ssInv', row ? row.inventoryaccountid : 0, 0);
           $('#ssLines').empty();
           if (row) {
             $('#ssSupplier').val(String(row.supplierid)); $('#ssRef').val(row.reference); $('#ssPaid').val(row.paidamount);
@@ -21558,6 +21852,11 @@ list = uniq;
             $('#ssQty').val(row.quantity);
           }
           srcToggle();
+          var dv = '<option value="">Select account</option>';
+          $.each(LK.storeaccts || [], function (i, r) { dv += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+          $('#ssDebA').html(dv); jaSet('#ssDebA', row ? row.inventoryaccountid : 0, 0);
+          $('#ssCreA').html(jaOpts('inventory', 'Select account')); jaSet('#ssCreA', row ? row.fgaccountid : 0, 0);
+          trRender();
         }
         if (k === 'storeissue') {
           var l = '<option value="">Select livestock</option>';
@@ -21565,10 +21864,18 @@ list = uniq;
           $('#ssLive').html(l);
           if (row) { $('#ssLive').val(String(row.livestockid)); $('#ssItem').val(String(row.itemid)); $('#ssQty').val(row.quantity); $('#ssTreat').val(row.treatment); }
           fillDebit(row ? row.debitaccountid : 0);
+          var ic = '<option value="">Select account</option>';
+          $.each(LK.storeaccts || [], function (i, r) { ic += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+          $('#ssIssCr').html(ic); jaSet('#ssIssCr', row ? row.inventoryaccountid : 0, 0);
+          isSync(); isRender();
         }
         if (k === 'storeadjust') {
           if (row) { $('#ssAdjType').val(row.adjustmenttype); $('#ssItem').val(String(row.itemid)); $('#ssQty').val(row.quantity); $('#ssCost').val(row.costeach); $('#ssReason').val(row.reason); }
           fillCtr(row ? row.counteraccountid : 0);
+          var ai = '<option value="">Select account</option>';
+          $.each(LK.storeaccts || [], function (i, r) { ai += '<option value="' + Number(r.accountid) + '">' + esc(r.code + ' ' + r.accountname) + '</option>'; });
+          $('#ssAdjInv').html(ai); jaSet('#ssAdjInv', row ? row.inventoryaccountid : 0, 0);
+          adRender();
         }
         info();
         gotoModal('#ssModal');
@@ -21602,10 +21909,16 @@ list = uniq;
           lines.push({ itemid: $(this).find('.ssl-item').val() || 0, quantity: $.trim($(this).find('.ssl-qty').val()), costeach: $.trim($(this).find('.ssl-cost').val()) });
         });
         d.supplierid = $('#ssSupplier').val() || 0; d.reference = $.trim($('#ssRef').val());
-        d.paidamount = $.trim($('#ssPaid').val()) || '0'; d.paidfromaccountid = $('#ssFrom').val() || 0; d.payableaccountid = $('#ssPay').val() || 0;
+        d.paidamount = $.trim($('#ssPaid').val()) || '0'; d.paidfromaccountid = $('#ssFrom').val() || 0; d.payableaccountid = $('#ssPay').val() || 0; d.inventoryaccountid = $('#ssInv').val() || 0;
+        if (!d.inventoryaccountid) { $('#ssInv').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the Debit account.').prop('hidden', false); return; }
         d.lines = JSON.stringify(lines);
       } else {
         d.itemid = $('#ssItem').val() || 0; d.quantity = $.trim($('#ssQty').val());
+        if (k === 'storetransfer') {
+          d.inventoryaccountid = $('#ssDebA').val() || 0; d.fgaccountid = $('#ssCreA').val() || 0;
+          if (!d.inventoryaccountid) { $('#ssDebA').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the Debit account.').prop('hidden', false); return; }
+          if (!d.fgaccountid) { $('#ssCreA').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the Credit account.').prop('hidden', false); return; }
+        }
         if (k === 'storetransfer') {
           if (!$('#ssSrc').val()) { $('#ssSrc').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the source.').prop('hidden', false); return; }
           if ($('#ssSrc').val() === 'product') {
@@ -21615,10 +21928,17 @@ list = uniq;
             d.finishedgoodid = $('#ssFg').val() || 0;
           }
         }
-        if (k === 'storeissue') { d.livestockid = $('#ssLive').val() || 0; d.treatment = $('#ssTreat').val(); d.debitaccountid = $('#ssDebit').val() || 0; }
+        if (k === 'storeissue') {
+          d.livestockid = $('#ssLive').val() || 0; d.treatment = $('#ssTreat').val(); d.debitaccountid = $('#ssDebit').val() || 0; d.inventoryaccountid = $('#ssIssCr').val() || 0;
+          if (!d.livestockid) { $('#ssSType').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the livestock type and stage.').prop('hidden', false); return; }
+          if (!d.debitaccountid) { $('#ssDebit').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the Debit account.').prop('hidden', false); return; }
+          if (!d.inventoryaccountid) { $('#ssIssCr').addClass('is-invalid').trigger('focus'); $('#ssErr').text('Select the Credit account.').prop('hidden', false); return; }
+        }
         if (k === 'storeadjust') {
           d.adjustmenttype = $('#ssAdjType').val(); d.costeach = $.trim($('#ssCost').val()) || '0';
-          d.reason = $.trim($('#ssReason').val()); d.counteraccountid = $('#ssCtr').val() || 0;
+          d.reason = $.trim($('#ssReason').val()); d.counteraccountid = $('#ssCtr').val() || 0; d.inventoryaccountid = $('#ssAdjInv').val() || 0;
+          if (!d.inventoryaccountid) { $('#ssAdjInv').addClass('is-invalid').trigger('focus'); $('#ssErr').text(($('#ssAdjType').val() === 'Increase' ? 'Select the Debit (Inventory) account.' : 'Select the Credit (Inventory) account.')).prop('hidden', false); return; }
+          if (!d.counteraccountid) { $('#ssCtr').addClass('is-invalid').trigger('focus'); $('#ssErr').text(($('#ssAdjType').val() === 'Increase' ? 'Select the Credit (Gain) account.' : 'Select the Debit (Loss) account.')).prop('hidden', false); return; }
         }
       }
 
@@ -22577,6 +22897,227 @@ list = uniq;
 #lexpModal .sl-res-name { display: none; }
 #lexpModal .sl-res-item { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
 </style>
+<!-- ===================== Record Birth: short form, others auto-filled from Name ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var $form = $('#livestockForm'), saving = false;
+    $form.append('<datalist id="lBirthNames"></datalist>');
+
+    function isBirth() { return !!window.lvBirth && Number($('#lId').val()) === 0; }
+    function rows() { return table.rows().data().toArray(); }
+
+    // Same name on several rows: add Type and Stage so the right one can be picked
+    function labelOf(r) {
+        var name = String(r.name).toLowerCase();
+        var same = rows().filter(function (x) { return String(x.name).toLowerCase() === name; }).length;
+        return same > 1 ? r.name + ' (' + r.type + ', ' + r.stage + ')' : String(r.name);
+    }
+    function picked() {
+        var v = $.trim($('#lName').val()).toLowerCase(), hit = null;
+        $.each(rows(), function (i, r) { if (v !== '' && labelOf(r).toLowerCase() === v) { hit = r; } });
+        return hit;
+    }
+
+    function apply() {
+        if (!isBirth()) { return; }
+        var r = picked(), typed = $.trim($('#lName').val());
+        var q = $.trim($('#lStock').val()), born = RE_QTY.test(q) ? Number(q) : 0;
+
+        // The old code shows these again while typing, so hide them every time
+        $('#lCostEach').closest('.form-row').prop('hidden', true);
+        $('#lpriceeach').closest('.form-group').prop('hidden', true);
+
+        lslFill('#lType', LSL.types, 'Select type', r ? r.type : '');
+        lslFill('#lStage', LSL.stages, 'Select stage', r ? r.stage : '');
+        $('#lCostEach').val(r ? r.costeach : '0.00');
+        $('#lpriceeach').val(r ? r.priceeach : '0.00');
+
+        $('#lNameExists')
+            .text(r ? 'Type: ' + r.type + ' | Stage: ' + r.stage + ' | Cost Each: ' + moneyS(baseCostEach(r)) + ' | Added Cost: ' + moneyS(r.addedtotal) + ' | In stock: ' + fmtInt(r.currentstock)
+                    : (typed ? 'Choose an existing animal from the list. For a new one, use Add Livestock.' : ''))
+            .prop('hidden', typed === '');
+
+        $('#lOpeningInfo').text(r && born > 0
+            ? 'Birth value: ' + minorMoney(BigInt(born) * toMinor(r.costeach, 2)) + '. Stock after birth: ' + fmtInt(Number(r.currentstock) + born) + '.'
+            : '');
+        $('#btnSaveLivestock').prop('disabled', saving);
+    }
+
+    $('#livestockModal').on('show.bs.modal', function () {
+        var birth = isBirth();
+        $('#lType, #lStage').closest('.form-group').prop('hidden', birth);
+        $('label[for="lStock"]').html((birth ? 'Quantity Born' : 'Current Stock') + ' <span class="req">*</span>');
+        if (!birth) { $('#lName').removeAttr('list'); return; }
+
+        var h = '';
+        $.each(rows(), function (i, r) { h += '<option value="' + escAttr(labelOf(r)) + '">'; });
+        $('#lBirthNames').html(h);
+        $('#lName').attr('list', 'lBirthNames');
+
+        // Credit account: preselect code 4100 (you can still change it)
+        var gain = $('#lEquityAccount option').filter(function () { return /^4100\b/.test($(this).text()); }).val();
+        if (gain) { $('#lEquityAccount').val(gain); }
+        apply();
+    });
+    $('#lName, #lStock').on('input change', apply);
+
+    // Runs before the Add / Edit submit handler, and only for Record Birth
+    $form[0].addEventListener('submit', function (e) {
+        if (!isBirth()) { return; }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (saving) { return; }
+        clearInvalid();
+
+        var r = picked();
+        var q = $.trim($('#lStock').val()), date = $.trim($('#lOpeningDate').val());
+        var inv = $('#lInvAccount').val() || '', credit = $('#lEquityAccount').val() || '';
+
+        if (!r) { $('#lNameFb').text('Choose an existing animal from the list.'); $('#lName').addClass('is-invalid').trigger('focus'); return; }
+        if (!RE_QTY.test(q) || Number(q) <= 0) { $('#lStockFb').text('Enter the number born (greater than 0).'); $('#lStock').addClass('is-invalid').trigger('focus'); return; }
+        if (!realDate(date)) { $('#lOpeningDate').addClass('is-invalid').trigger('focus'); return; }
+        if (!inv) { $('#lInvAccount').addClass('is-invalid').trigger('focus'); return; }
+        if (!credit) { $('#lEquityAccount').addClass('is-invalid').trigger('focus'); return; }
+
+        saving = true;
+        $('#btnSaveLivestock').prop('disabled', true);
+        api({
+            action: 'ladjsave', adjustmentid: 0, livestockid: r.livestockid, adjustmenttype: 'Increase',
+            quantity: q, costeach: r.costeach, adjustmentdate: date, reason: 'Born on the farm', note: '',
+            inventoryaccountid: inv, counteraccountid: credit
+        }).done(function (res) {
+            if (res.success) {
+                toastr.success('Birth recorded for ' + r.name + '. ' + res.message);
+                $('#livestockModal').modal('hide');
+                afterChange();
+                return;
+            }
+            var map = { livestockid: '#lName', quantity: '#lStock', adjustmentdate: '#lOpeningDate',
+                        inventoryaccountid: '#lInvAccount', counteraccountid: '#lEquityAccount' };
+            if (map[res.field]) { $(map[res.field]).addClass('is-invalid').siblings('.invalid-feedback').text(res.message); }
+            toastr.error(res.message);
+        }).always(function () {
+            saving = false;
+            $('#btnSaveLivestock').prop('disabled', false);
+        });
+    }, true);
+})();
+</script>
+<!-- ===================== Record Birth: Name / Type / Stage search with stock ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var LIMIT = 100, BOX = '#bName, #bType, #bStage';
+    var $name = $('#lName'), $label = $('label[for="lName"], label[for="bName"]');
+
+    function box(id, text, max) {
+        return '<div class="col-4"><input type="text" class="form-control le-search" id="' + id + '" placeholder="' + text +
+               '" maxlength="' + max + '" autocomplete="new-password" aria-label="Search livestock ' + text.replace('...', '') + '"></div>';
+    }
+    $name.before(
+        '<div id="bSearch" hidden><div class="form-row">' + box('bName', 'Name...', 150) + box('bType', 'Type...', 100) + box('bStage', 'Stage...', 50) + '</div>' +
+        '<div class="sl-res" id="bRes" style="margin-top:4px" hidden><div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div></div>');
+
+    function isBirth() { return !!window.lvBirth && Number($('#lId').val()) === 0; }
+    function rows() { return table.rows().data().toArray(); }
+    function low(v) { return String(v).toLowerCase(); }
+    function closeList() { $('#bRes').prop('hidden', true); }
+
+    // Same value the Record Birth script matches on
+    function labelOf(r) {
+        var same = rows().filter(function (x) { return low(x.name) === low(r.name); }).length;
+        return same > 1 ? r.name + ' (' + r.type + ', ' + r.stage + ')' : String(r.name);
+    }
+
+    function render() {
+        var n = low($.trim($('#bName').val())), t = low($.trim($('#bType').val())), s = low($.trim($('#bStage').val()));
+        // After a pick, show every animal again so another one can be chosen
+        if ($name.val() !== '') { n = t = s = ''; }
+        var list = $.grep(rows(), function (a) {
+            return low(a.name).indexOf(n) !== -1 && low(a.type).indexOf(t) !== -1 && low(a.stage).indexOf(s) !== -1;
+        });
+        list.sort(byName);
+        var h = '';
+        $.each(list.slice(0, LIMIT), function (i, a) {
+            h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
+                 '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
+        });
+        $('#bRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
+        $('#bRes .sl-res-item').first().addClass('is-active');
+        $('#bRes').prop('hidden', false);
+    }
+
+    function pick(id) {
+        var r = null;
+        $.each(rows(), function (i, a) { if (Number(a.livestockid) === Number(id)) { r = a; } });
+        if (!r) { return; }
+        $('#bName').val(r.name);
+        $('#bType').val(r.type);
+        $('#bStage').val(r.stage);
+        $(BOX).removeClass('is-invalid');
+        $name.val(labelOf(r)).trigger('input');   // the Record Birth script fills the rest
+        closeList();
+        $('#lStock').trigger('focus').trigger('select');
+    }
+
+    $(BOX).on('input', function () {
+        $(BOX).removeClass('is-invalid');
+        if ($name.val() !== '') {                 // typing again clears the old selection
+            $name.val('').trigger('input');
+            $(BOX).not(this).val('');
+        }
+        render();
+    });
+    $(BOX).on('focus click', render);
+    $('#bRes').on('mousedown', '.sl-res-item', function (e) { e.preventDefault(); });
+    $('#bRes').on('click', '.sl-res-item', function () { pick($(this).attr('data-id')); });
+
+    $(BOX).on('keydown', function (e) {
+        var open = !$('#bRes').prop('hidden'), $items = $('#bRes .sl-res-item');
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { render(); return; }
+            if (!$items.length) { return; }
+            var i = $items.index($items.filter('.is-active'));
+            i = e.key === 'ArrowDown' ? Math.min(i + 1, $items.length - 1) : Math.max(i - 1, 0);
+            $items.removeClass('is-active');
+            var el = $items.eq(i).addClass('is-active')[0];
+            if (el) { el.scrollIntoView({ block: 'nearest' }); }
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            var $a = $items.filter('.is-active');
+            if (open && $a.length) { pick($a.attr('data-id')); }
+        } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            e.stopPropagation();                  // closes the list, not the modal
+            closeList();
+        } else if (e.key === 'Tab') {
+            closeList();
+        }
+    });
+    $(document).on('mousedown', function (e) { if (!$(e.target).closest('#bSearch').length) { closeList(); } });
+
+    // Show the Record Birth error on the visible boxes too
+    new MutationObserver(function () {
+        $(BOX).toggleClass('is-invalid', isBirth() && $name.hasClass('is-invalid'));
+    }).observe($name[0], { attributes: true, attributeFilter: ['class'] });
+
+    $('#livestockModal').on('show.bs.modal', function () {
+        var birth = isBirth();
+        $(BOX).val('').removeClass('is-invalid');
+        closeList();
+        $('#bSearch').prop('hidden', !birth);
+        $name.prop('hidden', birth);
+        $label.attr('for', birth ? 'bName' : 'lName')
+              .html((birth ? 'Name, Type and Stage' : 'Name') + ' <span class="req">*</span>');
+        if (birth) { $name.removeAttr('list'); }
+    });
+    $('#livestockModal').on('shown.bs.modal', function () { if (isBirth()) { $('#bName').trigger('focus'); } });
+    $('#livestockModal').on('hidden.bs.modal', closeList);
+})();
+</script>
 </body>
 </html>
 <!-- end of pages/livestock.php -->
