@@ -17134,6 +17134,8 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
     var QU_DEFAULTS = {};
     $.each(QU_FIELDS, function (key, pair) { QU_DEFAULTS[key] = $(pair[1]).text(); });
     var QU_LINE_KEYS = { livestock: '.ql-livestock', quantity: '.ql-qty', priceeach: '.ql-price' };
+    $('#quLinesBody').closest('table').find('thead th.w-qty').first()
+      .after('<th class="w-price">Cost Each ($)</th><th class="w-price" title="Same as Added Costs in the Livestock List">Added Cost ($)</th>');
 
     /* ---------- Walk-in customer (quotation) ---------- */
     QU_FIELDS.walkinname   = ['#quWalkinName', '#quWalkinNameFb'];
@@ -17204,6 +17206,8 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
           '<div class="invalid-feedback" id="qlFb' + seq + '" data-default="Select a livestock item.">Select a livestock item.</div></td>' +
         '<td class="w-qty"><input type="number" class="form-control ql-qty" min="1" max="999999" step="1" inputmode="numeric" aria-describedby="qlQtyFb' + seq + '">' +
           '<div class="invalid-feedback" id="qlQtyFb' + seq + '" data-default="Quantity must be a whole number greater than 0.">Quantity must be a whole number greater than 0.</div></td>' +
+        '<td class="w-price"><input type="text" class="form-control ql-costeach" value="" readonly tabindex="-1" aria-readonly="true"></td>' +
+        '<td class="w-price"><input type="text" class="form-control ql-addedcost" value="" readonly tabindex="-1" aria-readonly="true"></td>' +
         '<td class="w-price"><input type="number" class="form-control ql-price" min="0" max="9999999.99" step="0.01" inputmode="decimal" value="0" aria-describedby="qlpriceeachFb' + seq + '">' +
           '<div class="invalid-feedback" id="qlpriceeachFb' + seq + '" data-default="Price Each must be 0 or more, with up to 2 decimals.">Price Each must be 0 or more, with up to 2 decimals.</div></td>' +
         '<td class="w-total ln-total-cell"><output class="ql-total">$0.00</output></td>' +
@@ -17219,6 +17223,8 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
         $tr.find('.ql-qty').attr('aria-label', 'Quantity, line ' + n);
         $tr.find('.ql-price').attr('aria-label', 'Price Each, line ' + n);
         $tr.find('.ql-total').attr('aria-label', 'Line total, line ' + n);
+        $tr.find('.ql-costeach').attr('aria-label', 'Cost Each, line ' + n);
+        $tr.find('.ql-addedcost').attr('aria-label', 'Added Cost, line ' + n);
         $tr.find('.btn-remove').attr('aria-label', 'Remove line ' + n).prop('disabled', $rows.length === 1);
       });
     }
@@ -17256,6 +17262,10 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       $tr.find('.line-warn').text(warn);
       var t = quLineTotal(v);
       $tr.find('.ql-total').text(t === null ? '$0.00' : minorMoney(t));
+      var lr = null;
+      table.rows().every(function () { if (String(this.data().livestockid) === String(v.item)) { lr = this.data(); } });
+      $tr.find('.ql-costeach').val(lr ? moneyS(baseCostEach(lr)) : '');
+      $tr.find('.ql-addedcost').val(lr ? moneyS(lr.addedtotal || '0') : '');
     }
 
     function quRecalc() {
@@ -21975,7 +21985,7 @@ list = uniq;
 
     /* Header cell, right after Quantity (once) */
     $('#saLinesBody').closest('table').find('thead th.w-qty').first()
-        .after('<th class="w-price" title="Calculated by the system (weighted average cost)">Cost Each ($)</th>');
+        .after('<th class="w-price" title="Calculated by the system (weighted average cost)">Cost Each ($)</th><th class="w-price" title="Same as Added Costs in the Livestock List">Added Cost ($)</th>');
 
     /* Cost Each of a livestock item:
        edit sale = the cost already saved on that invoice line, otherwise the current Cost Each of the animal */
@@ -21993,13 +22003,20 @@ list = uniq;
 
     function saCostRow($tr) {
         var c = saCostOf($tr.find('.sl-livestock').val());
-        $tr.find('.sl-costeach').val(c === '' ? '' : moneyS(c));
+        var lr = null, lid = String($tr.find('.sl-livestock').val() || '');
+        table.rows().every(function () { if (String(this.data().livestockid) === lid) { lr = this.data(); } });
+        var add = lr ? toMinorSigned(lr.addedtotal || '0') : 0n;
+        var base = c === '' ? null : toMinorSigned(c) - add;
+        if (base !== null && base < 0n) { base = 0n; }
+        $tr.find('.sl-costeach').val(base === null ? '' : minorMoney(base));
+        $tr.find('.sl-addedcost').val(c === '' ? '' : minorMoney(add));
     }
 
     function saCostAll() {
         $('#saLinesBody tr.line-row').each(function (i) {
             saCostRow($(this));
             $(this).find('.sl-costeach').attr('aria-label', 'Cost Each, line ' + (i + 1));
+            $(this).find('.sl-addedcost').attr('aria-label', 'Added Cost, line ' + (i + 1));
         });
     }
 
@@ -22008,7 +22025,7 @@ list = uniq;
     saAddLine = function () {
         var $tr = prevAddLine.apply(this, arguments);
         if ($tr && $tr.length && !$tr.find('.sl-costeach').length) {
-            $tr.find('td.w-qty').after('<td class="w-price"><input type="text" class="form-control sl-costeach" value="" readonly tabindex="-1" aria-readonly="true"></td>');
+            $tr.find('td.w-qty').after('<td class="w-price"><input type="text" class="form-control sl-costeach" value="" readonly tabindex="-1" aria-readonly="true"></td><td class="w-price"><input type="text" class="form-control sl-addedcost" value="" readonly tabindex="-1" aria-readonly="true"></td>');
             saCostAll();
         }
         return $tr;
@@ -22185,7 +22202,7 @@ list = uniq;
                 .prepend('<input type="text" class="form-control sl-search sl-sname" name="sl_q_a1" placeholder="Name..." maxlength="150" autocomplete="new-password" aria-autocomplete="list">')
                 .after('<td class="w-price"><input type="text" class="form-control sl-search sl-stype" name="sl_q_b2" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-autocomplete="list"></td>' +
                        '<td class="w-price"><input type="text" class="form-control sl-search sl-sstage" name="sl_q_c3" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-autocomplete="list"></td>');
-            $tr.after('<tr class="sl-res-row" data-for="' + seq + '" hidden><td colspan="8"><div class="sl-res">' +
+            $tr.after('<tr class="sl-res-row" data-for="' + seq + '" hidden><td colspan="9"><div class="sl-res">' +
                       '<div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div></td></tr>');
             slFillBoxes($tr);
             if (typeof saLocked !== 'undefined' && saLocked) { $tr.find(BOX).prop('disabled', true); }
@@ -22618,11 +22635,22 @@ list = uniq;
 #saleModal .lines-table thead th:nth-child(6) { width: 11% !important; }
 #saleModal .lines-table thead th:nth-child(7) { width: 12% !important; text-align: right; }
 #saleModal .lines-table thead th:nth-child(8) { width: 6% !important; }
+#saleModal .lines-table thead th:nth-child(1) { width: 22% !important; }
+#saleModal .lines-table thead th:nth-child(2) { width: 11% !important; }
+#saleModal .lines-table thead th:nth-child(3) { width: 11% !important; }
+#saleModal .lines-table thead th:nth-child(4) { width: 8% !important; }
+#saleModal .lines-table thead th:nth-child(5) { width: 10% !important; }
+#saleModal .lines-table thead th:nth-child(6) { width: 10% !important; }
+#saleModal .lines-table thead th:nth-child(7) { width: 10% !important; text-align: left; }
+#saleModal .lines-table thead th:nth-child(8) { width: 12% !important; text-align: right; }
+#saleModal .lines-table thead th:nth-child(9) { width: 6% !important; }
 
 /* Compact cells */
 #saLinesBody tr.line-row > td { padding: 6px; vertical-align: top; }
 #saLinesBody tr.line-row > td:nth-child(7) { text-align: right; white-space: nowrap; padding-top: 12px; }
-#saLinesBody tr.line-row > td:nth-child(8) { text-align: center; }
+#saLinesBody tr.line-row > td:nth-child(7) { text-align: left; white-space: normal; padding-top: 6px; }
+#saLinesBody tr.line-row > td:nth-child(8) { text-align: right; white-space: nowrap; padding-top: 12px; }
+#saLinesBody tr.line-row > td:nth-child(9) { text-align: center; }
 #saLinesBody .lines-table .form-control, #saLinesBody .form-control { min-width: 0; }
 #saLinesBody .sl-sname { margin-bottom: 4px; }
 
@@ -22644,9 +22672,9 @@ list = uniq;
   #saLinesBody tr.line-row > td { display: block; width: auto !important; border: 0; padding: 0; text-align: left; }
   #saLinesBody tr.line-row > td::before { content: attr(data-label); display: block; font-size: 12px; color: var(--muted); }
   #saLinesBody tr.line-row > td:nth-child(1) { grid-column: 1 / -1; }
-  #saLinesBody tr.line-row > td:nth-child(7) { text-align: left; padding-top: 0; }
-  #saLinesBody tr.line-row > td:nth-child(8) { grid-column: 1 / -1; text-align: right; }
-  #saLinesBody tr.line-row > td:nth-child(8)::before { display: none; }
+  #saLinesBody tr.line-row > td:nth-child(8) { text-align: left; padding-top: 0; }
+  #saLinesBody tr.line-row > td:nth-child(9) { grid-column: 1 / -1; text-align: right; }
+  #saLinesBody tr.line-row > td:nth-child(9)::before { display: none; }
   #saLinesBody tr.sl-res-row { display: block; }
   #saLinesBody tr.sl-res-row > td { display: block; width: auto !important; padding: 0 10px 8px; }
 }
@@ -22660,10 +22688,10 @@ list = uniq;
     $th.eq(0).text('Name');
     $th.eq(1).text('Type');
     $th.eq(2).text('Stage');
-    $th.eq(6).text('Line Total');
+    $th.eq(7).text('Line Total');
 
     /* Labels used by the small-screen card layout (wraps saAddLine, logic unchanged) */
-    var LABELS = ['Name', 'Type', 'Stage', 'Quantity', 'Cost Each ($)', 'Price Each ($)', 'Line Total', ''];
+    var LABELS = ['Name', 'Type', 'Stage', 'Quantity', 'Cost Each ($)', 'Added Cost ($)', 'Price Each ($)', 'Line Total', ''];
     var prevAddLine = saAddLine;
     saAddLine = function () {
         var $tr = prevAddLine.apply(this, arguments);
