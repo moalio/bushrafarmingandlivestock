@@ -5422,6 +5422,10 @@ function dt_act_list(PDO $pdo): array
            FROM `{$s['table']}` ORDER BY `{$s['name']}` ASC"
     )->fetchAll();
 
+    $saved = [];
+    foreach (dt_q($pdo, "SELECT `{$s['id']}` AS id, addedeach, addedpool FROM `{$s['table']}`")->fetchAll() as $x) {
+        $saved[(int)$x['id']] = $x;
+    }
     /* Capitalized amounts per livestock row (minor units). Expenses are spread over the Type + Stage group; store issues stay on their own row. */
     $exp = [];
     foreach (dt_q($pdo, 'SELECT livestockid, COALESCE(SUM(capitalizedamount), 0) AS c FROM livestockexpenses GROUP BY livestockid')->fetchAll() as $e) {
@@ -5447,7 +5451,17 @@ function dt_act_list(PDO $pdo): array
         $k     = mb_strtolower((string)($r['type'] ?? '')) . '|' . mb_strtolower((string)($r['stage'] ?? ''));
         $gs    = $grpStock[$k] ?? 0;
         $share = ($gs > 0 && $stock > 0) ? intdiv(2 * ($grpExp[$k] ?? 0) * $stock + $gs, 2 * $gs) : 0;
-        $added = $share + ($iss[$id] ?? 0);
+        $added   = $share + ($iss[$id] ?? 0);
+        /* Added Costs is frozen: recalculated ONLY when expenses / store issues change, never by purchase, sale or return. */
+        $perUnit = $stock > 0 ? intdiv(2 * $added + $stock, 2 * $stock) : 0;
+        $sig     = ($grpExp[$k] ?? 0) + ($iss[$id] ?? 0);
+        $sv      = $saved[$id] ?? ['addedeach' => null, 'addedpool' => null];
+        $each    = $sv['addedeach'] === null ? -1 : dt_sum_to_minor((string)$sv['addedeach']);
+        if ($each < 0 || $sv['addedpool'] === null || dt_sum_to_minor((string)$sv['addedpool']) !== $sig || ($each === 0 && $sig > 0 && $stock > 0)) {
+            $each = $perUnit;
+            dt_q($pdo, "UPDATE `{$s['table']}` SET addedeach = :e, addedpool = :p WHERE `{$s['id']}` = :id", ['e' => dt_minor_to_decimal($each, 2), 'p' => dt_minor_to_decimal($sig, 2), 'id' => $id]);
+        }
+        $added = $each * $stock;
 
         $out[] = [
             'livestockid'  => $id,
@@ -5457,7 +5471,7 @@ function dt_act_list(PDO $pdo): array
             'costeach'     => dt_signed_decimal(dt_sum_to_minor((string)($r['costeach'] ?? '0'))),
             'priceeach'    => dt_signed_decimal(dt_sum_to_minor((string)($r['priceeach'] ?? '0'))),
             'addedcosts'   => dt_signed_decimal($added),
-            'addedtotal'   => dt_signed_decimal($stock > 0 ? intdiv(2 * $added + $stock, 2 * $stock) : 0),
+            'addedtotal'   => dt_signed_decimal($stock > 0 ? $each : 0),
             'stage'        => (string)($r['stage'] ?? ''),
         ];
     }
@@ -6118,8 +6132,8 @@ function dt_act_purchasesave(PDO $pdo): array
         foreach ($latest as $lid => $l) {
             dt_q(
                 $pdo,
-                "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c, `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
-                ['c' => dt_minor_to_decimal($l['costeach'], 2), 'p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
+                "UPDATE `{$s['table']}` SET `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
+                ['p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
             );
         }
 
@@ -6137,8 +6151,7 @@ function dt_act_purchasesave(PDO $pdo): array
         }
         ksort($wq);
         foreach ($wq as $lid => $qty) {
-            $avg = dt_weighted_cost((int)$animals[$lid]['stock'], (string)$animals[$lid]['costeach'], $qty, $wc[$lid]);
-            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($avg, 2), 'id' => $lid]);
+            // Cost Each is never changed by a purchase.
         }
 
         /* g. Double entry: Dr the chosen inventory accounts, Cr paying account, Cr the chosen payable account. */
@@ -6267,8 +6280,8 @@ function dt_act_purchasesave_old2(PDO $pdo): array
         foreach ($latest as $lid => $l) {
             dt_q(
                 $pdo,
-                "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c, `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
-                ['c' => dt_minor_to_decimal($l['costeach'], 2), 'p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
+                "UPDATE `{$s['table']}` SET `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
+                ['p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
             );
         }
 
@@ -10809,8 +10822,8 @@ function dt_act_purchaseupdate(PDO $pdo): array
         foreach ($latest as $lid => $l) {
             dt_q(
                 $pdo,
-                "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c, `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
-                ['c' => dt_minor_to_decimal($l['costeach'], 2), 'p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
+                "UPDATE `{$s['table']}` SET `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
+                ['p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
             );
         }
 
@@ -10998,8 +11011,8 @@ function dt_act_purchaseupdate_old2(PDO $pdo): array
         foreach ($latest as $lid => $l) {
             dt_q(
                 $pdo,
-                "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c, `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
-                ['c' => dt_minor_to_decimal($l['costeach'], 2), 'p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
+                "UPDATE `{$s['table']}` SET `{$s['price']}` = :p WHERE `{$s['id']}` = :id",
+                ['p' => dt_minor_to_decimal($l['priceeach'], 2), 'id' => $lid]
             );
         }
 
