@@ -23159,6 +23159,140 @@ list = uniq;
     $('#livestockModal').on('hidden.bs.modal', closeList);
 })();
 </script>
+<!-- ===================== Livestock Adjustment: Name / Type / Stage search (same as Record Birth) ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var LIMIT = 100, BOX = '#laSName, #laSType, #laSStage', pendingLid = 0;
+    var $sel = $('#laLivestock');
+    if (!$sel.length) { return; }
+
+    /* Layout: Livestock group takes a full row, Type and Date share the next row */
+    $sel.closest('.form-group').removeClass('col-md-6').addClass('col-12')
+        .children('label').first().html('Name, Type and Stage <span class="req">*</span>').attr('for', 'laSName');
+    $('#laType, #laDate').closest('.form-group').removeClass('col-md-3').addClass('col-md-6');
+
+    function box(id, text, max) {
+        return '<div class="col-4"><input type="text" class="form-control le-search" id="' + id + '" placeholder="' + text +
+               '" maxlength="' + max + '" autocomplete="new-password" aria-autocomplete="list" aria-label="Search livestock ' + text.replace('...', '') + '"></div>';
+    }
+
+    /* The select stays as the hidden holder of the livestock id (old code and server keep using it) */
+    $sel.prop('hidden', true).after(
+        '<div class="form-row" id="laSearch">' + box('laSName', 'Name...', 150) + box('laSType', 'Type...', 100) + box('laSStage', 'Stage...', 50) + '</div>' +
+        '<div class="helper-line" id="laSPicked" aria-live="polite"></div>' +
+        '<div class="sl-res" id="laSRes" style="margin-top:4px" hidden><div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div>');
+
+    function rows() { return table.rows().data().toArray(); }
+    function low(v) { return String(v).toLowerCase(); }
+    function byId(id) {
+        var r = null;
+        $.each(rows(), function (i, a) { if (Number(a.livestockid) === Number(id)) { r = a; } });
+        return r;
+    }
+    function closeList() { $('#laSRes').prop('hidden', true); }
+
+    /* Boxes show the animal held by the hidden select */
+    function syncBoxes() {
+        var a = byId($sel.val());
+        $('#laSName').val(a ? a.name : '');
+        $('#laSType').val(a ? a.type : '');
+        $('#laSStage').val(a ? a.stage : '');
+        $('#laSPicked').text(a ? 'Selected: ' + a.name + ' / ' + a.type + ' / ' + a.stage + ' (' + fmtInt(a.currentstock) + ' in stock)' : '');
+    }
+
+    /* The three boxes filter each other (contains, case-insensitive) */
+    function render() {
+        var n = low($.trim($('#laSName').val())), t = low($.trim($('#laSType').val())), s = low($.trim($('#laSStage').val()));
+        if ($sel.val()) { n = t = s = ''; }     // after a pick, show every animal again so another one can be chosen
+        var list = $.grep(rows(), function (a) {
+            return low(a.name).indexOf(n) !== -1 && low(a.type).indexOf(t) !== -1 && low(a.stage).indexOf(s) !== -1;
+        });
+        list.sort(byName);
+        var h = '';
+        $.each(list.slice(0, LIMIT), function (i, a) {
+            h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
+                 '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
+        });
+        $('#laSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
+        $('#laSRes .sl-res-item').first().addClass('is-active');
+        $('#laSRes').prop('hidden', false);
+    }
+
+    function pick(id) {
+        if (!byId(id)) { return; }
+        $sel.val(String(id)).trigger('change');   // existing handler: recalc (on hand, cost each, journal) + clears the error
+        syncBoxes();
+        $(BOX).removeClass('is-invalid');
+        closeList();
+        $('#laType').trigger('focus');
+    }
+
+    /* ---------- Events ---------- */
+    $(BOX).on('input', function () {
+        $(BOX).removeClass('is-invalid');
+        if ($sel.val()) { $sel.val('').trigger('change'); $('#laSPicked').text(''); $(BOX).not(this).val(''); }   // typing again clears the old selection
+        render();
+    });
+    $(BOX).on('focus click', render);
+    $('#laSRes').on('mousedown', '.sl-res-item', function (e) { e.preventDefault(); });
+    $('#laSRes').on('click', '.sl-res-item', function () { pick($(this).attr('data-id')); });
+    $(BOX).on('keydown', function (e) {
+        var open = !$('#laSRes').prop('hidden'), $items = $('#laSRes .sl-res-item');
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { render(); return; }
+            if (!$items.length) { return; }
+            var i = $items.index($items.filter('.is-active'));
+            i = e.key === 'ArrowDown' ? Math.min(i + 1, $items.length - 1) : Math.max(i - 1, 0);
+            $items.removeClass('is-active');
+            var el = $items.eq(i).addClass('is-active')[0];
+            if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+        } else if (e.key === 'Enter') {
+            e.preventDefault();                                   // never submits the adjustment form from here
+            var $a = $items.filter('.is-active');
+            if (open && $a.length) { pick($a.attr('data-id')); }
+        } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            e.stopPropagation();                                  // closes the list, not the modal
+            closeList();
+        } else if (e.key === 'Tab') {
+            closeList();
+        }
+    });
+    $(document).on('mousedown', function (e) {
+        if (!$(e.target).closest('#laSRes, #laSearch').length) { closeList(); }
+    });
+
+    /* The old code marks the hidden select invalid (client or server error): show it on the visible boxes */
+    new MutationObserver(function () {
+        if ($sel.hasClass('is-invalid')) { $(BOX).addClass('is-invalid'); $('#laSName').trigger('focus'); }
+        else { $(BOX).removeClass('is-invalid'); }
+    }).observe($sel[0], { attributes: true, attributeFilter: ['class'] });
+
+    /* Edit: remember the saved livestock (the form reset of the old code clears the select) */
+    var prevApi = api;
+    api = function (data) {
+        var req = prevApi(data);
+        if (data && data.action === 'ladjget') {
+            req.done(function (res) {
+                pendingLid = (res && res.success && res.data) ? Number(res.data.livestockid) : 0;
+            });
+        }
+        return req;
+    };
+
+    $('#livestockAdjModal').on('show.bs.modal', function () {
+        if (pendingLid > 0 && !$sel.val() && $sel.find('option[value="' + pendingLid + '"]').length) { $sel.val(String(pendingLid)).trigger('change'); }
+        pendingLid = 0;
+        closeList();
+        syncBoxes();
+    });
+    $('#livestockAdjModal').on('shown.bs.modal', function () { if (!$sel.val()) { $('#laSName').trigger('focus'); } });
+    $('#livestockAdjModal').on('hidden.bs.modal', closeList);
+})();
+</script>
 </body>
 </html>
 <!-- end of pages/livestock.php -->
