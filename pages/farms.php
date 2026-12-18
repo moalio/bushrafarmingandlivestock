@@ -5692,8 +5692,8 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
           <div class="form-group col-md-6">
             <label for="mv-direction">Direction <span class="req">*</span></label>
             <select class="form-control" id="mv-direction" required>
-              <option value="ToProduct">Farm item to Products</option>
-              <option value="FromProduct">Products to Farm item</option>
+              <option value="ToProduct">Farm Item to Product</option>
+              <option value="FromProduct">Product Item to Farm</option>
             </select>
             <div class="invalid-feedback">Direction is required.</div>
           </div>
@@ -5718,7 +5718,7 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
             <div class="invalid-feedback">Farm item is required.</div>
           </div>
           <div class="form-group col-md-6">
-            <label for="mv-product">Product <span class="req">*</span></label>
+            <label for="mv-product">Product Item Type <span class="req">*</span></label>
             <select class="form-control" id="mv-product" required></select>
             <div class="invalid-feedback">Product is required.</div>
           </div>
