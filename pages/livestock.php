@@ -23309,6 +23309,185 @@ list = uniq;
     $('#livestockAdjModal').on('hidden.bs.modal', closeList);
 })();
 </script>
+<!-- ===================== Make Quotation: Name / Type / Stage search per line (same as Purchase Livestock) ===================== -->
+<style nonce="<?= $n ?>">
+#quotationModal .lines-table { min-width: 960px; width: 100%; table-layout: fixed; }
+#quotationModal .lines-table thead th { white-space: normal; }
+#quotationModal .lines-table thead th:nth-child(1) { width: 20% !important; }
+#quotationModal .lines-table thead th:nth-child(2) { width: 10% !important; }
+#quotationModal .lines-table thead th:nth-child(3) { width: 13% !important; }
+#quotationModal .lines-table thead th:nth-child(4) { width: 8% !important; }
+#quotationModal .lines-table thead th:nth-child(5) { width: 9% !important; }
+#quotationModal .lines-table thead th:nth-child(6) { width: 9% !important; }
+#quotationModal .lines-table thead th:nth-child(7) { width: 10% !important; }
+#quotationModal .lines-table thead th:nth-child(8) { width: 15% !important; }
+#quotationModal .lines-table thead th:nth-child(9) { width: 6% !important; }
+#quLinesBody .form-control { min-width: 0; }
+
+/* the old dropdown (and its Select2 box) stays only as the hidden holder of the livestock id */
+#quLinesBody .ql-livestock,
+#quLinesBody tr.line-row > td:first-child > .select2-container { display: none !important; }
+
+#quLinesBody .ql-search {
+    padding-left: 34px; background-color: #ffffff; background-repeat: no-repeat; background-position: 10px center; background-size: 16px 16px;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b727b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E");
+}
+#quLinesBody .ql-sname { margin-bottom: 4px; }
+#quLinesBody tr.ql-res-row > td { padding: 0 8px 8px; border-top: 0; background: #ffffff; }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var LIMIT = 100, BOX = '.ql-sname, .ql-stype, .ql-sstage';
+
+    /* Header: the first column becomes three search columns (runs once) */
+    $('#quLinesBody').closest('table').find('thead th').first().text('Name')
+        .after('<th>Type</th><th>Stage</th>');
+
+    function qlRes($tr) { return $('#quLinesBody tr.ql-res-row[data-for="' + $tr.attr('data-seq') + '"]'); }
+    function qlCloseAll() { $('#quLinesBody tr.ql-res-row').prop('hidden', true); }
+
+    /* The three boxes show the animal held by the hidden select */
+    function qlFillBoxes($tr) {
+        var a = QLIVE[String($tr.find('.ql-livestock').val() || '')];
+        $tr.find('.ql-sname').val(a ? a.name : '');
+        $tr.find('.ql-stype').val(a ? a.type : '');
+        $tr.find('.ql-sstage').val(a ? a.stage : '');
+    }
+
+    /* Results: the three boxes filter each other (contains, case-insensitive) */
+    function qlRender($tr) {
+        var $row = qlRes($tr);
+        if (!$row.length) { return; }
+        var n = $.trim($tr.find('.ql-sname').val()), t = $.trim($tr.find('.ql-stype').val()), s = $.trim($tr.find('.ql-sstage').val());
+        if (n === '' && t === '' && s === '') { $row.prop('hidden', true); return; }
+        var ln = n.toLowerCase(), lt = t.toLowerCase(), ls = s.toLowerCase();
+        var rows = $.grep(QL.livestock || [], function (a) {
+            return String(a.name).toLowerCase().indexOf(ln) !== -1 &&
+                   String(a.type).toLowerCase().indexOf(lt) !== -1 &&
+                   String(a.stage).toLowerCase().indexOf(ls) !== -1;
+        });
+        rows.sort(byName);
+        var terms = $.map([n, t, s], function (v) { return v === '' ? null : '"' + v + '"'; });
+        var head = fmtInt(rows.length) + (rows.length === 1 ? ' result' : ' results') + (terms.length ? ' for ' + terms.join(' + ') : '');
+        if (rows.length > LIMIT) { head += ' (showing the first ' + LIMIT + ', type more to narrow)'; }
+        var h = '';
+        $.each(rows.slice(0, LIMIT), function (i, a) {
+            h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
+                 '<span class="sl-res-name">' + esc(a.name) + '</span>' +
+                 '<span>' + esc(a.type) + '</span>' +
+                 '<span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' on hand</span></button>';
+        });
+        $row.find('.sl-res-list').attr('aria-label', head).html(h || '<div class="sl-res-empty">No livestock found.</div>');
+        $row.find('.sl-res-item').first().addClass('is-active');
+        var wasHidden = $row.prop('hidden');
+        $('#quLinesBody tr.ql-res-row').not($row).prop('hidden', true);
+        $row.prop('hidden', false);
+        if (wasHidden && $row[0].scrollIntoView) { $row[0].scrollIntoView({ block: 'nearest' }); }
+    }
+
+    /* Pick a result: fills the hidden select; the existing change handler sets Price Each, Cost Each, Added Cost and totals */
+    function qlPick($tr, id) {
+        var a = QLIVE[String(id)];
+        if (!a) { return; }
+        var $sel = $tr.find('.ql-livestock');
+        if (!$sel.find('option[value="' + Number(id) + '"]').length) {
+            $sel.append('<option value="' + Number(id) + '">' + esc(a.name + ' (' + a.type + (a.stage ? ', ' + a.stage : '') + ')') + '</option>');
+        }
+        $tr.data('touched', false);               // Price Each follows the chosen animal
+        $sel.val(String(id)).trigger('change');
+        qlFillBoxes($tr);
+        $tr.find(BOX).removeClass('is-invalid');
+        qlCloseAll();
+        $tr.find('.ql-qty').trigger('focus');
+    }
+
+    /* Every new line gets its three boxes and its results row (wraps quAddLine, logic unchanged) */
+    var prevAddLine = quAddLine;
+    quAddLine = function () {
+        var $tr = prevAddLine.apply(this, arguments);
+        if ($tr && $tr.length && !$tr.find('.ql-sname').length) {
+            var seq = $tr.attr('data-seq');
+            $tr.children('td').first()
+                .prepend('<input type="text" class="form-control ql-search ql-sname" name="ql_q_a1" placeholder="Name..." maxlength="150" autocomplete="new-password" aria-autocomplete="list">')
+                .after('<td><input type="text" class="form-control ql-search ql-stype" name="ql_q_b2" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-autocomplete="list"></td>' +
+                       '<td><input type="text" class="form-control ql-search ql-sstage" name="ql_q_c3" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-autocomplete="list"></td>');
+            $tr.after('<tr class="ql-res-row" data-for="' + seq + '" hidden><td colspan="9"><div class="sl-res">' +
+                      '<div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div></td></tr>');
+            qlFillBoxes($tr);
+            quRenumber();
+        }
+        return $tr;
+    };
+
+    /* Labels for the boxes + remove the results row of a removed line */
+    var prevRenumber = quRenumber;
+    quRenumber = function () {
+        prevRenumber.apply(this, arguments);
+        $('#quLinesBody tr.line-row').each(function (i) {
+            var n = i + 1;
+            $(this).find('.ql-sname').attr('aria-label', 'Search name, line ' + n);
+            $(this).find('.ql-stype').attr('aria-label', 'Search type, line ' + n);
+            $(this).find('.ql-sstage').attr('aria-label', 'Search stage, line ' + n);
+        });
+        $('#quLinesBody tr.ql-res-row').each(function () {
+            if (!$('#quLinesBody tr.line-row[data-seq="' + $(this).attr('data-for') + '"]').length) { $(this).remove(); }
+        });
+    };
+
+    /* "Select a livestock item." error: mark and focus the visible Name box */
+    var prevMarkLine = quMarkLine;
+    quMarkLine = function (n, key) {
+        var r = prevMarkLine.apply(this, arguments);
+        if (key === 'livestock') { $('#quLinesBody tr.line-row').eq(n - 1).find('.ql-sname').addClass('is-invalid').trigger('focus'); }
+        return r;
+    };
+
+    /* ---------- Events ---------- */
+    $('#quLinesBody').on('input', BOX, function () {
+        var $tr = $(this).closest('tr.line-row'), $sel = $tr.find('.ql-livestock');
+        $tr.find(BOX).removeClass('is-invalid');
+        if ($sel.val()) { $sel.val('').trigger('change'); $tr.find(BOX).not(this).val(''); }   // typing again clears the old selection
+        qlRender($tr);
+    });
+    $('#quLinesBody').on('focusin', BOX, function () { qlRender($(this).closest('tr.line-row')); });
+    $('#quLinesBody').on('focusin', 'input, select, button', function () {
+        if (!$(this).is(BOX)) { qlCloseAll(); }
+    });
+    $('#quLinesBody').on('mousedown', '.sl-res-item', function (e) { e.preventDefault(); });
+    $('#quLinesBody').on('click', '.sl-res-item', function () {
+        var $res = $(this).closest('tr.ql-res-row');
+        qlPick($('#quLinesBody tr.line-row[data-seq="' + $res.attr('data-for') + '"]'), $(this).attr('data-id'));
+    });
+    $('#quLinesBody').on('keydown', BOX, function (e) {
+        var $tr = $(this).closest('tr.line-row'), $row = qlRes($tr), open = !$row.prop('hidden');
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { qlRender($tr); return; }
+            var $items = $row.find('.sl-res-item');
+            if (!$items.length) { return; }
+            var i = $items.index($items.filter('.is-active'));
+            i = e.key === 'ArrowDown' ? Math.min(i + 1, $items.length - 1) : Math.max(i - 1, 0);
+            $items.removeClass('is-active');
+            var el = $items.eq(i).addClass('is-active')[0];
+            if (el && el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+        } else if (e.key === 'Enter') {
+            e.preventDefault();                                   // Enter here never submits the quotation form
+            var $a = $row.find('.sl-res-item.is-active');
+            if (open && $a.length) { qlPick($tr, $a.attr('data-id')); }
+        } else if (e.key === 'Escape' && open) {
+            e.preventDefault();
+            e.stopPropagation();                                  // closes the list, not the modal
+            qlCloseAll();
+        }
+    });
+    $(document).on('mousedown', function (e) {
+        if (!$(e.target).closest('.ql-res-row, .ql-search').length) { qlCloseAll(); }
+    });
+    $('#quotationModal').on('hidden.bs.modal', qlCloseAll);
+})();
+</script>
 </body>
 </html>
 <!-- end of pages/livestock.php -->
