@@ -15913,7 +15913,7 @@ $n         = dt_n();
     }
 
     function lvOpeningRefresh() {
-      var adding = window.lvFromAdd;
+      var adding = window.lvFromAdd || lvEditing; // Edit shows the same fields as Add: Name, Type, Cost, Stage
       $('#lStock').closest('.form-group').prop('hidden', adding);
       $('#lCostEach').closest('.form-row').prop('hidden', false); // the row stays visible
 $('#lpriceeach').closest('.form-group').prop('hidden', adding); // Price Each hidden only in Add mode
