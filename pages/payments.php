@@ -1336,11 +1336,11 @@ function dt_act_save(PDO $pdo): array
         if ($d['id'] > 0) {
             dt_log_payment($pdo, 'Update', dt_payment_text('updated', $paymentId, $d['purchase'], $d['to'], $partyName));
 
-            return ['success' => true, 'message' => 'Payment updated successfully.'];
+            return ['success' => true, 'message' => 'Payment updated successfully.', 'paymentid' => $paymentId];
         }
         dt_log_payment($pdo, 'Add', dt_payment_text('added', $paymentId, $d['purchase'], $d['to'], $partyName));
 
-        return ['success' => true, 'message' => 'Payment added successfully.'];
+        return ['success' => true, 'message' => 'Payment added successfully.', 'paymentid' => $paymentId];
     });
 }
 
@@ -1380,6 +1380,197 @@ function dt_act_delete(PDO $pdo): array
 }
 
 /**
+ * Company profile (name, phone, email, address) and logo as a PNG/JPEG data URI for the voucher PDF.
+ * Same source as the invoices: companyprofile. A missing table or column falls back to the defaults.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{name:string,phone:string,email:string,address:string,logo:string} Profile.
+ */
+function dt_company_profile(PDO $pdo): array
+{
+    $co   = ['name' => 'Bushra Farming and Livestock', 'phone' => '', 'email' => '', 'address' => '', 'logo' => ''];
+    $file = '';
+    $r    = false;
+    try {
+        $r = dt_q($pdo, 'SELECT companyname, phone, email, address, logofile FROM companyprofile ORDER BY companyprofileid ASC LIMIT 1')->fetch();
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[payments company] ' . dt_describe_throwable($e));
+    }
+    if (is_array($r)) {
+        $name       = trim((string)($r['companyname'] ?? ''));
+        $co['name'] = $name !== '' ? $name : $co['name'];
+        foreach (['phone', 'email', 'address'] as $k) {
+            $co[$k] = trim((string)($r[$k] ?? ''));
+        }
+        $file = trim((string)($r['logofile'] ?? ''));
+    }
+
+    $path = '';
+    $root = realpath(__DIR__ . '/..');
+    if ($file !== '' && $root !== false) {
+        $p = realpath($root . '/' . ltrim($file, '/\\'));
+        if ($p !== false && str_starts_with($p, $root . DIRECTORY_SEPARATOR) && is_file($p)) {
+            $path = $p;
+        }
+    }
+    if ($path === '') {
+        $url = dt_find_logo(DT_LOGO_FILE);
+        if ($url !== '') {
+            $p = realpath(__DIR__ . '/' . rawurldecode($url));
+            if ($p !== false && is_file($p)) {
+                $path = $p;
+            }
+        }
+    }
+    if ($path !== '' && filesize($path) <= 1048576) {
+        $mime = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg'][strtolower(pathinfo($path, PATHINFO_EXTENSION))] ?? '';
+        $bin  = $mime !== '' ? file_get_contents($path) : false;
+        if ($bin !== false) {
+            $co['logo'] = 'data:' . $mime . ';base64,' . base64_encode($bin);
+        }
+    }
+
+    return $co;
+}
+
+/**
+ * Remaining balance and its label for a payee (what we still owe; a loan is "Loan Outstanding"), never below 0.
+ *
+ * @param PDO    $pdo   Connection.
+ * @param string $type  Supplier | Customer | Lender.
+ * @param int    $party Party id.
+ *
+ * @return array{0:string,1:string} [minor units as decimal string, label].
+ */
+function dt_voucher_balance(PDO $pdo, string $type, int $party): array
+{
+    $owe = $party > 0 ? max(0, dt_we_owe($pdo, $type, $party)) : 0;
+
+    return [dt_minor_to_decimal($owe), $type === 'Lender' ? 'Loan Outstanding' : 'Remaining Balance'];
+}
+
+/**
+ * AJAX: data of one saved payment for the Send Payment Voucher box (email, WhatsApp, print).
+ * Only payee-facing data: no debit or credit accounts.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ */
+function dt_act_voucher(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['paymentid'] ?? 0));
+    $row = dt_q(
+        $pdo,
+        'SELECT p.paymentid, p.paidto, p.supplierid, p.customerid, p.lenderid, p.purchaseid, p.amount, p.paymentdate, a.accountname
+           FROM payments p LEFT JOIN accounts a ON a.accountid = p.accountid
+          WHERE p.paymentid = :id',
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        return dt_fail('Payment not found.');
+    }
+
+    $type    = (string)$row['paidto'];
+    $partyId = dt_row_party_id($row);
+    $sql     = match ($type) {
+        'Customer' => "SELECT name, COALESCE(NULLIF(companycontact, ''), NULLIF(representativecontact, ''), '') AS phone FROM customers WHERE customerid = :id",
+        'Lender'   => "SELECT name, COALESCE(contact, '') AS phone FROM lenders WHERE lenderid = :id",
+        default    => "SELECT name, COALESCE(contact, '') AS phone FROM suppliers WHERE supplierid = :id",
+    };
+    $party = dt_q($pdo, $sql, ['id' => $partyId])->fetch();
+    $co    = dt_company_profile($pdo);
+    [$balance, $balanceLabel] = dt_voucher_balance($pdo, $type, $partyId);
+
+    return [
+        'success' => true,
+        'voucher' => [
+            'company'      => $co['name'],
+            'cophone'      => $co['phone'],
+            'coemail'      => $co['email'],
+            'coaddress'    => $co['address'],
+            'cologo'       => $co['logo'],
+            'no'           => (int)$row['paymentid'],
+            'to'           => $type,
+            'party'        => is_array($party) ? (string)$party['name'] : '',
+            'phone'        => is_array($party) ? (string)$party['phone'] : '',
+            'amount'       => dt_minor_to_decimal(dt_sum_to_minor((string)$row['amount'])),
+            'date'         => substr((string)$row['paymentdate'], 0, 10),
+            'method'       => trim((string)($row['accountname'] ?? '')),
+            'purchase'     => $row['purchaseid'] !== null ? '#' . (int)$row['purchaseid'] : '',
+            'balance'      => $balance,
+            'balancelabel' => $balanceLabel,
+        ],
+    ];
+}
+
+/**
+ * AJAX: email the voucher PDF (built in the browser) as an attachment.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ */
+function dt_act_email(PDO $pdo): array
+{
+    $id  = max(0, (int)($_POST['paymentid'] ?? 0));
+    $to  = trim((string)($_POST['email'] ?? ''));
+    $b64 = (string)($_POST['pdf'] ?? '');
+
+    if (filter_var($to, FILTER_VALIDATE_EMAIL) === false || strlen($to) > 150) {
+        return dt_fail('Enter a valid email address.');
+    }
+    if ($b64 === '' || strlen($b64) > 3000000) {
+        return dt_fail('The voucher PDF is missing or too large.');
+    }
+    $pdf = base64_decode($b64, true);
+    if ($pdf === false || !str_starts_with($pdf, '%PDF-')) {
+        return dt_fail('The voucher PDF is not valid. Try again.');
+    }
+    $rec = dt_q($pdo, 'SELECT paymentid, paidto, supplierid, customerid, lenderid, amount FROM payments WHERE paymentid = :id', ['id' => $id])->fetch();
+    if (!is_array($rec)) {
+        return dt_fail('Payment not found.');
+    }
+
+    $type = (string)$rec['paidto'];
+    $pid  = dt_row_party_id($rec);
+    $amt  = '$' . dt_money_minor(dt_sum_to_minor((string)$rec['amount']));
+    $left = '';
+    if ($pid > 0) {
+        [$balance, $label] = dt_voucher_balance($pdo, $type, $pid);
+        $left = $label . ': $' . dt_money_minor(dt_sum_to_minor($balance)) . "\r\n";
+    }
+
+    $co   = dt_company_profile($pdo);
+    $name = trim((string)preg_replace('/[\r\n"]+/', ' ', $co['name']));
+    $from = filter_var($co['email'], FILTER_VALIDATE_EMAIL) !== false ? $co['email'] : '';
+    $bnd  = 'vchr_' . bin2hex(random_bytes(8));
+
+    $headers = ['MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="' . $bnd . '"'];
+    if ($from !== '') {
+        $headers[] = 'From: =?UTF-8?B?' . base64_encode($name) . '?= <' . $from . '>';
+        $headers[] = 'Reply-To: ' . $from;
+    }
+    $subject = '=?UTF-8?B?' . base64_encode('Payment Voucher #' . $id . ' - ' . $name) . '?=';
+    $text    = "Hello,\r\n\r\nThank you.\r\nAmount paid: " . $amt . "\r\n" . $left . "Your payment voucher #{$id} is attached as a PDF.\r\n\r\n" . $name . "\r\n";
+    $msg     = "--{$bnd}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" . chunk_split(base64_encode($text))
+             . "--{$bnd}\r\nContent-Type: application/pdf; name=\"Voucher-{$id}.pdf\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"Voucher-{$id}.pdf\"\r\n\r\n"
+             . chunk_split(base64_encode($pdf)) . "--{$bnd}--\r\n";
+
+    if (!mail($to, $subject, $msg, implode("\r\n", $headers))) {
+        dt_log_error('[payments email] mail() failed for payment #' . $id);
+
+        return dt_fail('The email could not be sent. Check the mail settings of the server.');
+    }
+
+    return ['success' => true, 'message' => 'Payment voucher emailed to ' . $to . '.'];
+}
+
+/**
  * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping.
  *
  * @return never
@@ -1393,6 +1584,7 @@ function dt_handle_post(): never
     $handlers = [
         'list' => 'dt_act_list', 'purchases' => 'dt_act_purchases', 'balance' => 'dt_act_balance',
         'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
+        'voucher' => 'dt_act_voucher', 'email' => 'dt_act_email',
     ];
     $action = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
@@ -1847,7 +2039,7 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .toast-close-button { color: #ffffff; text-shadow: none; }
 
 /* ===== Widths ===== */
-.px60 { width: 60px; } .px120 { width: 120px; }
+.px60 { width: 60px; } .px120 { width: 150px; }
 
 /* ===== Footer and scroll-to-top ===== */
 .footer { border-top: 1px solid rgba(112, 112, 112, 0.2); text-align: center; padding: 19px 30px 20px; color: var(--muted); }
@@ -2207,6 +2399,47 @@ function dt_modal_delete(): void
 <?php
 }
 
+/**
+ * Send payment voucher modal (email, WhatsApp, print), shown after a payment is saved.
+ *
+ * @return void
+ */
+function dt_modal_send(): void
+{
+    ?>
+  <div class="modal fade" id="sendModal" tabindex="-1" role="dialog" aria-labelledby="sendModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="sendModalTitle">Send Payment Voucher</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <p class="mb-3" id="sendSummary"></p>
+          <div class="form-group">
+            <label for="sEmail">Email address</label>
+            <input type="email" class="form-control" id="sEmail" maxlength="150" placeholder="name@example.com" autocomplete="off">
+            <div class="invalid-feedback">Enter a valid email address.</div>
+          </div>
+          <div class="form-group mb-0">
+            <label for="sPhone">WhatsApp number</label>
+            <input type="text" class="form-control" id="sPhone" maxlength="30" inputmode="tel" placeholder="e.g. 252615902020" autocomplete="off">
+            <div class="invalid-feedback">Enter a valid phone number.</div>
+            <div class="helper-line">A number without a country code gets the default one added.</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-primary btn-sm" id="btnSendEmail"><i class="fas fa-envelope mr-1" aria-hidden="true"></i> Email</button>
+          <button type="button" class="btn btn-success btn-sm" id="btnSendWa"><i class="fab fa-whatsapp mr-1" aria-hidden="true"></i> WhatsApp</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnSendPrint"><i class="fas fa-print mr-1" aria-hidden="true"></i> Print</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
 /* ================================================================
  * 8. REQUEST FLOW
  * ============================================================== */
@@ -2361,10 +2594,12 @@ dt_view_list();
 dt_render_close();
 dt_modal_payment($choices['accounts'], $today);
 dt_modal_delete();
+dt_modal_send();
 
 $cfg = [
     'csrf' => $csrf, 'self' => 'payments.php', 'today' => $today,
     'hasAccounts' => count($choices['accounts']) > 0,
+    'cc' => '252', // default country code added to WhatsApp numbers that have none (252 = Somalia)
     'parties' => $parties, 'debits' => $choices['debits'], 'defaults' => $choices['defaults'],
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
@@ -2594,7 +2829,8 @@ $n         = dt_n();
         {
           data: null, orderable: false, searchable: false, className: 'text-center',
           render: function () {
-            return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit payment"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+            return '<button type="button" class="btn btn-success act-btn btn-send" title="Send voucher" aria-label="Send payment voucher"><i class="fas fa-paper-plane" aria-hidden="true"></i></button> ' +
+                   '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit payment"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
                    '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete payment"><i class="fas fa-trash" aria-hidden="true"></i></button>';
           }
         }
@@ -2627,6 +2863,12 @@ $n         = dt_n();
     });
 
     function rowData(el) { return table.row($(el).closest('tr')).data(); }
+
+    // Send an existing payment voucher (email, WhatsApp, print) without editing it
+    $('#paymentsTable tbody').on('click', '.btn-send', function () {
+      var d = rowData(this);
+      if (d) { openSend(d.paymentid); }
+    });
 
     /* ---------- Select2 ---------- */
     $('#pParty, #pPurchase, #pAccount, #pDebit').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#paymentModal') });
@@ -2894,6 +3136,8 @@ $n         = dt_n();
       }).done(function (res) {
         if (res.success) {
           toastr.success(res.message);
+          var newId = res.paymentid || 0;
+          if (newId) { $('#paymentModal').one('hidden.bs.modal', function () { openSend(newId); }); }
           $('#paymentModal').modal('hide');
           table.ajax.reload(null, false);
           return;
@@ -2903,6 +3147,125 @@ $n         = dt_n();
         }
         toastr.error(res.message);
       }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ---------- Send payment voucher (email, WhatsApp, print) after saving ---------- */
+    var sendData = null;
+
+    // Digits only, with country code: 0xxxxxxxx and local 9-digit numbers get the default code, 00xx loses the 00.
+    function waNumber(raw) {
+      var d = String(raw || '').replace(/\D/g, '');
+      if (d.indexOf('00') === 0) { d = d.substring(2); }
+      else if (d.indexOf('0') === 0) { d = CFG.cc + d.substring(1); }
+      else if (d.length > 0 && d.length <= 9) { d = CFG.cc + d; }
+      return d;
+    }
+
+    // Voucher PDF: same header as the invoices (logo, name, phone, email, address), logo watermark, payee-facing data only.
+    function voucherDoc(r) {
+      var RED = '#9d1d22', GREEN = '#0f7a37', GREY = '#6b727b', LINE = '#e9ecef';
+      var brand = [{ text: r.company, bold: true, fontSize: 13, color: RED }];
+      if (r.cophone)   { brand.push({ text: 'Phone: ' + r.cophone, fontSize: 9, color: GREY }); }
+      if (r.coemail)   { brand.push({ text: 'Email: ' + r.coemail, fontSize: 9, color: GREY }); }
+      if (r.coaddress) { brand.push({ text: r.coaddress, fontSize: 9, color: GREY }); }
+
+      var head = [];
+      if (r.cologo) { head.push({ image: r.cologo, fit: [90, 56], width: 90 }); }
+      head.push({ width: '*', stack: brand, margin: [r.cologo ? 8 : 0, 2, 0, 0] });
+      head.push({
+        width: 'auto', alignment: 'right',
+        stack: [
+          { text: 'PAYMENT VOUCHER #' + r.no, bold: true, fontSize: 18, color: RED },
+          { text: [{ text: 'Date: ', color: GREY }, { text: r.date, bold: true }], fontSize: 10 }
+        ]
+      });
+
+      var grid = { hLineColor: function () { return LINE; }, vLineColor: function () { return LINE; },
+                   hLineWidth: function () { return 1; }, vLineWidth: function () { return 1; },
+                   paddingTop: function () { return 6; }, paddingBottom: function () { return 6; } };
+      var row = function (label, value) { return [{ text: label, color: GREY }, { text: value || '-', bold: true }]; };
+
+      var body = [row(r.to + ' Name', r.party), row('Phone', r.phone), row('Payment Method', r.method)];
+      if (r.purchase) { body.push(row('Purchase', r.purchase)); }
+      body.push([{ text: 'Amount Paid', bold: true, color: RED, fontSize: 12 }, { text: '$' + fmt(r.amount), bold: true, color: RED, fontSize: 12 }]);
+      body.push([{ text: r.balancelabel, bold: true, fontSize: 12 }, { text: '$' + fmt(r.balance), bold: true, fontSize: 12 }]);
+
+      return {
+        pageSize: 'A4',
+        pageMargins: [36, 36, 36, 36],
+        background: function () {
+          if (!r.cologo) { return null; }
+          return { image: r.cologo, fit: [340, 200], opacity: 0.1, alignment: 'center', margin: [0, 300, 0, 0] };
+        },
+        defaultStyle: { fontSize: 10, color: '#4a4f57' },
+        content: [
+          { columns: head, columnGap: 8 },
+          { canvas: [{ type: 'line', x1: 0, y1: 6, x2: 523, y2: 6, lineWidth: 2, lineColor: RED }], margin: [0, 0, 0, 12] },
+          { table: { widths: [160, '*'], body: body }, layout: grid },
+          { text: 'Thank you.', alignment: 'center', color: GREEN, bold: true, margin: [0, 28, 0, 0] }
+        ]
+      };
+    }
+
+    function openSend(id) {
+      api({ action: 'voucher', paymentid: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        sendData = res.voucher;
+        $('#sEmail').val('').removeClass('is-invalid');
+        $('#sPhone').val(sendData.phone || '').removeClass('is-invalid');
+        $('#sendSummary').empty().append(
+          document.createTextNode('Payment '),
+          $('<b>').text('#' + sendData.no),
+          document.createTextNode(' saved: $' + fmt(sendData.amount) + ' to ' + sendData.party + '. How do you want to send the voucher?')
+        );
+        $('#sendModal').modal('show');
+      });
+    }
+
+    $('#sEmail, #sPhone').on('input', function () { $(this).removeClass('is-invalid'); });
+
+    $('#btnSendEmail').on('click', function () {
+      if (!sendData) { return; }
+      var email = $.trim($('#sEmail').val());
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { $('#sEmail').addClass('is-invalid').trigger('focus'); return; }
+      var $btn = $('#btnSendEmail').prop('disabled', true);
+      pdfMake.createPdf(voucherDoc(sendData)).getBase64(function (b64) {
+        api({ action: 'email', paymentid: sendData.no, email: email, pdf: b64 }).done(function (res) {
+          if (res.success) { toastr.success(res.message); } else { toastr.error(res.message); }
+        }).always(function () { $btn.prop('disabled', false); });
+      });
+    });
+
+    $('#btnSendWa').on('click', function () {
+      if (!sendData) { return; }
+      var num = waNumber($('#sPhone').val());
+      if (num.length < 8 || num.length > 15) { $('#sPhone').addClass('is-invalid').trigger('focus'); return; }
+      var r = sendData, caption = 'Payment voucher #' + r.no + ' from ' + r.company + '. Amount paid: $' + fmt(r.amount) +
+        '. ' + r.balancelabel + ': $' + fmt(r.balance) + '. Thank you.';
+      pdfMake.createPdf(voucherDoc(r)).getBlob(function (blob) {
+        var file = new File([blob], 'Voucher-' + r.no + '.pdf', { type: 'application/pdf' });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          navigator.share({ files: [file], title: caption, text: caption }).catch(function () {});
+          return;
+        }
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
+        window.open('https://wa.me/' + num + '?text=' + encodeURIComponent(caption), '_blank', 'noopener');
+        toastr.info('The PDF was downloaded. Attach it in the WhatsApp chat.');
+      });
+    });
+
+    $('#btnSendPrint').on('click', function () {
+      if (!sendData) { return; }
+      pdfMake.createPdf(voucherDoc(sendData)).getBlob(function (blob) {
+        var w = window.open(URL.createObjectURL(blob), '_blank');
+        if (!w) { toastr.warning('Allow pop-ups to open the voucher PDF, then print it from there.'); }
+      });
     });
 
     /* ---------- Delete ---------- */

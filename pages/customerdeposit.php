@@ -1325,11 +1325,11 @@ function dt_act_save(PDO $pdo): array
         if ($d['id'] > 0) {
             dt_log_deposit($pdo, 'Update', dt_text($cfg, 'updated', $rowId, $customerName, $d['minor']));
 
-            return ['success' => true, 'message' => $cfg['noun'] . ' updated successfully.'];
+            return ['success' => true, 'message' => $cfg['noun'] . ' updated successfully.', 'id' => $rowId, 'kind' => $cfg['kind']];
         }
         dt_log_deposit($pdo, 'Add', dt_text($cfg, 'added', $rowId, $customerName, $d['minor']));
 
-        return ['success' => true, 'message' => $cfg['noun'] . ' added successfully.'];
+        return ['success' => true, 'message' => $cfg['noun'] . ' added successfully.', 'id' => $rowId, 'kind' => $cfg['kind']];
     });
 }
 
@@ -1382,6 +1382,187 @@ function dt_act_delete(PDO $pdo): array
 }
 
 /**
+ * Company profile (name, phone, email, address) and logo as a PNG/JPEG data URI for the PDF.
+ * Same source as the invoices: companyprofile. A missing table or column falls back to the defaults.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{name:string,phone:string,email:string,address:string,logo:string} Profile.
+ */
+function dt_company_profile(PDO $pdo): array
+{
+    $co   = ['name' => 'Bushra Farming and Livestock', 'phone' => '', 'email' => '', 'address' => '', 'logo' => ''];
+    $file = '';
+    $r    = false;
+    try {
+        $r = dt_q($pdo, 'SELECT companyname, phone, email, address, logofile FROM companyprofile ORDER BY companyprofileid ASC LIMIT 1')->fetch();
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[customerdeposit company] ' . dt_describe_throwable($e));
+    }
+    if (is_array($r)) {
+        $name       = trim((string)($r['companyname'] ?? ''));
+        $co['name'] = $name !== '' ? $name : $co['name'];
+        foreach (['phone', 'email', 'address'] as $k) {
+            $co[$k] = trim((string)($r[$k] ?? ''));
+        }
+        $file = trim((string)($r['logofile'] ?? ''));
+    }
+
+    $path = '';
+    $root = realpath(__DIR__ . '/..');
+    if ($file !== '' && $root !== false) {
+        $p = realpath($root . '/' . ltrim($file, '/\\'));
+        if ($p !== false && str_starts_with($p, $root . DIRECTORY_SEPARATOR) && is_file($p)) {
+            $path = $p;
+        }
+    }
+    if ($path === '') {
+        $url = dt_find_logo(DT_LOGO_FILE);
+        if ($url !== '') {
+            $p = realpath(__DIR__ . '/' . rawurldecode($url));
+            if ($p !== false && is_file($p)) {
+                $path = $p;
+            }
+        }
+    }
+    if ($path !== '' && filesize($path) <= 1048576) {
+        $mime = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg'][strtolower(pathinfo($path, PATHINFO_EXTENSION))] ?? '';
+        $bin  = $mime !== '' ? file_get_contents($path) : false;
+        if ($bin !== false) {
+            $co['logo'] = 'data:' . $mime . ';base64,' . base64_encode($bin);
+        }
+    }
+
+    return $co;
+}
+
+/**
+ * Customer-facing data of one saved deposit or refund (no accounts of the double entry).
+ *
+ * @param PDO                  $pdo Connection.
+ * @param array<string,string> $cfg Configuration of dt_cfg().
+ * @param int                  $id  Row id.
+ *
+ * @return array<string,string|int>|null Data, or null when the row does not exist.
+ */
+function dt_voucher_data(PDO $pdo, array $cfg, int $id): ?array
+{
+    $row = dt_q(
+        $pdo,
+        "SELECT m.`{$cfg['id']}` AS id, m.customerid, m.amount, m.`{$cfg['date']}` AS movedate, a.accountname
+           FROM `{$cfg['table']}` m LEFT JOIN accounts a ON a.accountid = m.accountid
+          WHERE m.`{$cfg['id']}` = :id",
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        return null;
+    }
+    $cust = dt_q(
+        $pdo,
+        "SELECT name, COALESCE(NULLIF(companycontact, ''), NULLIF(representativecontact, ''), '') AS phone FROM customers WHERE customerid = :id",
+        ['id' => (int)$row['customerid']]
+    )->fetch();
+    $isDeposit = $cfg['kind'] === 'deposit';
+
+    return [
+        'kind'        => $cfg['kind'],
+        'no'          => (int)$row['id'],
+        'title'       => $isDeposit ? 'DEPOSIT RECEIPT' : 'REFUND VOUCHER',
+        'file'        => $isDeposit ? 'Deposit' : 'Refund',
+        'party'       => is_array($cust) ? (string)$cust['name'] : '',
+        'phone'       => is_array($cust) ? (string)$cust['phone'] : '',
+        'amount'      => dt_minor_to_decimal(dt_sum_to_minor((string)$row['amount'])),
+        'amountlabel' => $isDeposit ? 'Amount Deposited' : 'Amount Refunded',
+        'date'        => substr((string)$row['movedate'], 0, 10),
+        'method'      => trim((string)($row['accountname'] ?? '')),
+        'balance'     => dt_minor_to_decimal(max(0, dt_balance_minor($pdo, (int)$row['customerid']))),
+    ];
+}
+
+/**
+ * AJAX: data of one saved deposit / refund for the send box (email, WhatsApp, print).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ */
+function dt_act_voucher(PDO $pdo): array
+{
+    $cfg  = dt_cfg();
+    $data = dt_voucher_data($pdo, $cfg, max(0, (int)($_POST['id'] ?? 0)));
+    if ($data === null) {
+        return dt_fail($cfg['noun'] . ' not found.');
+    }
+    $co = dt_company_profile($pdo);
+
+    return ['success' => true, 'voucher' => $data + [
+        'company' => $co['name'], 'cophone' => $co['phone'], 'coemail' => $co['email'],
+        'coaddress' => $co['address'], 'cologo' => $co['logo'],
+    ]];
+}
+
+/**
+ * AJAX: email the PDF (built in the browser) as an attachment.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,mixed> Payload.
+ */
+function dt_act_email(PDO $pdo): array
+{
+    $cfg = dt_cfg();
+    $id  = max(0, (int)($_POST['id'] ?? 0));
+    $to  = trim((string)($_POST['email'] ?? ''));
+    $b64 = (string)($_POST['pdf'] ?? '');
+
+    if (filter_var($to, FILTER_VALIDATE_EMAIL) === false || strlen($to) > 150) {
+        return dt_fail('Enter a valid email address.');
+    }
+    if ($b64 === '' || strlen($b64) > 3000000) {
+        return dt_fail('The PDF is missing or too large.');
+    }
+    $pdf = base64_decode($b64, true);
+    if ($pdf === false || !str_starts_with($pdf, '%PDF-')) {
+        return dt_fail('The PDF is not valid. Try again.');
+    }
+    $v = dt_voucher_data($pdo, $cfg, $id);
+    if ($v === null) {
+        return dt_fail($cfg['noun'] . ' not found.');
+    }
+
+    $co    = dt_company_profile($pdo);
+    $name  = trim((string)preg_replace('/[\r\n"]+/', ' ', $co['name']));
+    $from  = filter_var($co['email'], FILTER_VALIDATE_EMAIL) !== false ? $co['email'] : '';
+    $bnd   = 'dpst_' . bin2hex(random_bytes(8));
+    $title = ucwords(strtolower((string)$v['title']));
+    $fname = $v['file'] . '-' . $id . '.pdf';
+
+    $headers = ['MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary="' . $bnd . '"'];
+    if ($from !== '') {
+        $headers[] = 'From: =?UTF-8?B?' . base64_encode($name) . '?= <' . $from . '>';
+        $headers[] = 'Reply-To: ' . $from;
+    }
+    $subject = '=?UTF-8?B?' . base64_encode($title . ' #' . $id . ' - ' . $name) . '?=';
+    $text    = "Hello,\r\n\r\nThank you.\r\n" . $v['amountlabel'] . ': $' . dt_money_minor(dt_sum_to_minor((string)$v['amount']))
+             . "\r\nDeposit balance: $" . dt_money_minor(dt_sum_to_minor((string)$v['balance']))
+             . "\r\nYour " . strtolower($title) . " #{$id} is attached as a PDF.\r\n\r\n" . $name . "\r\n";
+    $msg     = "--{$bnd}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" . chunk_split(base64_encode($text))
+             . "--{$bnd}\r\nContent-Type: application/pdf; name=\"{$fname}\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{$fname}\"\r\n\r\n"
+             . chunk_split(base64_encode($pdf)) . "--{$bnd}--\r\n";
+
+    if (!mail($to, $subject, $msg, implode("\r\n", $headers))) {
+        dt_log_error('[customerdeposit email] mail() failed for ' . $cfg['kind'] . ' #' . $id);
+
+        return dt_fail('The email could not be sent. Check the mail settings of the server.');
+    }
+
+    return ['success' => true, 'message' => $title . ' emailed to ' . $to . '.'];
+}
+
+/**
  * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping.
  *
  * @return never
@@ -1395,6 +1576,7 @@ function dt_handle_post(): never
     $handlers = [
         'list' => 'dt_act_list', 'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
         'balance' => 'dt_act_balance', 'addcustomer' => 'dt_act_addcustomer',
+        'voucher' => 'dt_act_voucher', 'email' => 'dt_act_email',
     ];
     $action = (string)($_POST['action'] ?? '');
     if (!isset($handlers[$action])) {
@@ -1773,7 +1955,7 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .toast-close-button { color: #ffffff; text-shadow: none; }
 
 /* ===== Widths ===== */
-.px60 { width: 60px; } .px120 { width: 120px; }
+.px60 { width: 60px; } .px120 { width: 150px; }
 
 /* ===== Footer and scroll-to-top ===== */
 .footer { border-top: 1px solid rgba(112, 112, 112, 0.2); text-align: center; padding: 19px 30px 20px; color: var(--muted); }
@@ -2307,6 +2489,47 @@ function dt_modal_delete(): void
 <?php
 }
 
+/**
+ * Send modal (email, WhatsApp, print), shown after a deposit or refund is saved.
+ *
+ * @return void
+ */
+function dt_modal_send(): void
+{
+    ?>
+  <div class="modal fade" id="sendModal" tabindex="-1" role="dialog" aria-labelledby="sendModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="sendModalTitle">Send Deposit Receipt</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <p class="mb-3" id="sendSummary"></p>
+          <div class="form-group">
+            <label for="sEmail">Email address</label>
+            <input type="email" class="form-control" id="sEmail" maxlength="150" placeholder="name@example.com" autocomplete="off">
+            <div class="invalid-feedback">Enter a valid email address.</div>
+          </div>
+          <div class="form-group mb-0">
+            <label for="sPhone">WhatsApp number</label>
+            <input type="text" class="form-control" id="sPhone" maxlength="30" inputmode="tel" placeholder="e.g. 252615902020" autocomplete="off">
+            <div class="invalid-feedback">Enter a valid phone number.</div>
+            <div class="help-line">A number without a country code gets the default one added.</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-primary btn-sm" id="btnSendEmail"><i class="fas fa-envelope mr-1" aria-hidden="true"></i> Email</button>
+          <button type="button" class="btn btn-success btn-sm" id="btnSendWa"><i class="fab fa-whatsapp mr-1" aria-hidden="true"></i> WhatsApp</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnSendPrint"><i class="fas fa-print mr-1" aria-hidden="true"></i> Print</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+<?php
+}
+
 /* ================================================================
  * 8. REQUEST FLOW
  * ============================================================== */
@@ -2459,6 +2682,7 @@ if ($canAddCustomer) {
     dt_modal_customer();
 }
 dt_modal_delete();
+dt_modal_send();
 
 $cfg = [
     'csrf' => $csrf, 'self' => 'customerdeposit.php', 'today' => $today,
@@ -2466,6 +2690,7 @@ $cfg = [
     'hasCredits' => count($liabilities['accounts']) > 0,
     'defaultCredit' => $liabilities['default'],
     'canAddCustomer' => $canAddCustomer,
+    'cc' => '252', // default country code added to WhatsApp numbers that have none (252 = Somalia)
 ];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
@@ -2662,7 +2887,8 @@ $n         = dt_n();
     function actionCol(word) {
       return {
         data: null, orderable: false, searchable: false, className: 'text-center',
-        defaultContent: '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit ' + word + '"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+        defaultContent: '<button type="button" class="btn btn-success act-btn btn-send" title="Send" aria-label="Send ' + word + '"><i class="fas fa-paper-plane" aria-hidden="true"></i></button> ' +
+                        '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit ' + word + '"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
                         '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete ' + word + '"><i class="fas fa-trash" aria-hidden="true"></i></button>'
       };
     }
@@ -2899,6 +3125,16 @@ $n         = dt_n();
       if (d) { openModal('refund', d); }
     });
 
+    // Send an existing deposit receipt / refund voucher (email, WhatsApp, print) without editing it
+    $('#dTable tbody').on('click', '.btn-send', function () {
+      var d = rowData('paneDep', this);
+      if (d) { openSend('deposit', d.id); }
+    });
+    $('#rTable tbody').on('click', '.btn-send', function () {
+      var d = rowData('paneRef', this);
+      if (d) { openSend('refund', d.id); }
+    });
+
     /* ---------- Save (add / edit) ---------- */
     $.each(K, function (kind, k) {
       $(k.form).on('submit', function (e) {
@@ -2934,6 +3170,8 @@ $n         = dt_n();
         api(data).done(function (res) {
           if (res.success) {
             toastr.success(res.message);
+            var newId = res.id || 0;
+            if (newId) { $(k.modal).one('hidden.bs.modal', function () { openSend(res.kind, newId); }); }
             $(k.modal).modal('hide');
             reloadAll();
             return;
@@ -3045,6 +3283,128 @@ $n         = dt_n();
         }
         toastr.error(res.message);
       }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ---------- Send deposit receipt / refund voucher (email, WhatsApp, print) after saving ---------- */
+    var sendData = null;
+
+    // Digits only, with country code: 0xxxxxxxx and local 9-digit numbers get the default code, 00xx loses the 00.
+    function waNumber(raw) {
+      var d = String(raw || '').replace(/\D/g, '');
+      if (d.indexOf('00') === 0) { d = d.substring(2); }
+      else if (d.indexOf('0') === 0) { d = CFG.cc + d.substring(1); }
+      else if (d.length > 0 && d.length <= 9) { d = CFG.cc + d; }
+      return d;
+    }
+
+    // PDF: same header as the invoices (logo, name, phone, email, address), logo watermark, customer-facing data only.
+    function voucherDoc(r) {
+      var RED = '#9d1d22', GREEN = '#0f7a37', GREY = '#6b727b', LINE = '#e9ecef';
+      var brand = [{ text: r.company, bold: true, fontSize: 13, color: RED }];
+      if (r.cophone)   { brand.push({ text: 'Phone: ' + r.cophone, fontSize: 9, color: GREY }); }
+      if (r.coemail)   { brand.push({ text: 'Email: ' + r.coemail, fontSize: 9, color: GREY }); }
+      if (r.coaddress) { brand.push({ text: r.coaddress, fontSize: 9, color: GREY }); }
+
+      var head = [];
+      if (r.cologo) { head.push({ image: r.cologo, fit: [90, 56], width: 90 }); }
+      head.push({ width: '*', stack: brand, margin: [r.cologo ? 8 : 0, 2, 0, 0] });
+      head.push({
+        width: 'auto', alignment: 'right',
+        stack: [
+          { text: r.title + ' #' + r.no, bold: true, fontSize: 18, color: RED },
+          { text: [{ text: 'Date: ', color: GREY }, { text: r.date, bold: true }], fontSize: 10 }
+        ]
+      });
+
+      var grid = { hLineColor: function () { return LINE; }, vLineColor: function () { return LINE; },
+                   hLineWidth: function () { return 1; }, vLineWidth: function () { return 1; },
+                   paddingTop: function () { return 6; }, paddingBottom: function () { return 6; } };
+      var row = function (label, value) { return [{ text: label, color: GREY }, { text: value || '-', bold: true }]; };
+
+      var body = [
+        row('Customer Name', r.party), row('Phone', r.phone), row('Payment Method', r.method),
+        [{ text: r.amountlabel, bold: true, color: RED, fontSize: 12 }, { text: '$' + fmt(r.amount), bold: true, color: RED, fontSize: 12 }],
+        [{ text: 'Deposit Balance', bold: true, fontSize: 12 }, { text: '$' + fmt(r.balance), bold: true, fontSize: 12 }]
+      ];
+
+      return {
+        pageSize: 'A4',
+        pageMargins: [36, 36, 36, 36],
+        background: function () {
+          if (!r.cologo) { return null; }
+          return { image: r.cologo, fit: [340, 200], opacity: 0.1, alignment: 'center', margin: [0, 300, 0, 0] };
+        },
+        defaultStyle: { fontSize: 10, color: '#4a4f57' },
+        content: [
+          { columns: head, columnGap: 8 },
+          { canvas: [{ type: 'line', x1: 0, y1: 6, x2: 523, y2: 6, lineWidth: 2, lineColor: RED }], margin: [0, 0, 0, 12] },
+          { table: { widths: [160, '*'], body: body }, layout: grid },
+          { text: 'Thank you.', alignment: 'center', color: GREEN, bold: true, margin: [0, 28, 0, 0] }
+        ]
+      };
+    }
+
+    function openSend(kind, id) {
+      api({ action: 'voucher', kind: kind, id: id }).done(function (res) {
+        if (!res.success) { toastr.error(res.message); return; }
+        sendData = res.voucher;
+        var name = sendData.kind === 'deposit' ? 'Deposit Receipt' : 'Refund Voucher';
+        $('#sendModalTitle').text('Send ' + name);
+        $('#sEmail').val('').removeClass('is-invalid');
+        $('#sPhone').val(sendData.phone || '').removeClass('is-invalid');
+        $('#sendSummary').empty().append(
+          document.createTextNode(name + ' '),
+          $('<b>').text('#' + sendData.no),
+          document.createTextNode(' saved: $' + fmt(sendData.amount) + ' for ' + sendData.party + '. How do you want to send it?')
+        );
+        $('#sendModal').modal('show');
+      });
+    }
+
+    $('#sEmail, #sPhone').on('input', function () { $(this).removeClass('is-invalid'); });
+
+    $('#btnSendEmail').on('click', function () {
+      if (!sendData) { return; }
+      var email = $.trim($('#sEmail').val());
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { $('#sEmail').addClass('is-invalid').trigger('focus'); return; }
+      var $btn = $('#btnSendEmail').prop('disabled', true);
+      pdfMake.createPdf(voucherDoc(sendData)).getBase64(function (b64) {
+        api({ action: 'email', kind: sendData.kind, id: sendData.no, email: email, pdf: b64 }).done(function (res) {
+          if (res.success) { toastr.success(res.message); } else { toastr.error(res.message); }
+        }).always(function () { $btn.prop('disabled', false); });
+      });
+    });
+
+    $('#btnSendWa').on('click', function () {
+      if (!sendData) { return; }
+      var num = waNumber($('#sPhone').val());
+      if (num.length < 8 || num.length > 15) { $('#sPhone').addClass('is-invalid').trigger('focus'); return; }
+      var r = sendData, caption = r.title.charAt(0) + r.title.slice(1).toLowerCase() + ' #' + r.no + ' from ' + r.company + '. ' +
+        r.amountlabel + ': $' + fmt(r.amount) + '. Deposit balance: $' + fmt(r.balance) + '. Thank you.';
+      pdfMake.createPdf(voucherDoc(r)).getBlob(function (blob) {
+        var file = new File([blob], r.file + '-' + r.no + '.pdf', { type: 'application/pdf' });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          navigator.share({ files: [file], title: caption, text: caption }).catch(function () {});
+          return;
+        }
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
+        window.open('https://wa.me/' + num + '?text=' + encodeURIComponent(caption), '_blank', 'noopener');
+        toastr.info('The PDF was downloaded. Attach it in the WhatsApp chat.');
+      });
+    });
+
+    $('#btnSendPrint').on('click', function () {
+      if (!sendData) { return; }
+      pdfMake.createPdf(voucherDoc(sendData)).getBlob(function (blob) {
+        var w = window.open(URL.createObjectURL(blob), '_blank');
+        if (!w) { toastr.warning('Allow pop-ups to open the PDF, then print it from there.'); }
+      });
     });
 
     /* ---------- Delete ---------- */
