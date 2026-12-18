@@ -579,6 +579,11 @@ table.dataTable thead .sorting:before, table.dataTable thead .sorting:after { op
 .rmp-journal .rmp-credit-name { padding-left: 32px; }
 .input-group-append .btn { height: 38px; }
 .input-group:has(> .is-invalid) ~ .invalid-feedback { display: block; }
+.select2-container--bootstrap4 .select2-selection { border-radius: 0; min-height: 38px; border-color: var(--line); }
+.select2-container--bootstrap4.select2-container--focus .select2-selection, .select2-container--bootstrap4.select2-container--open .select2-selection { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22,160,74,.35); }
+.select2-container--bootstrap4 .select2-dropdown { border-radius: 0; border-color: var(--line); }
+.select2-container--bootstrap4 .select2-results__option--highlighted { background: var(--brand-primary); }
+.is-invalid + .select2-container--bootstrap4 .select2-selection { border-color: var(--danger); }
 .rmp-panel { background: var(--surface); border-left: 3px solid var(--brand-accent); padding: 12px 14px; margin-bottom: 1rem; }
 .rmp-panel .form-group { margin-bottom: 8px; }
 .rmp-panel-title { font-size: 14px; font-weight: 600; color: var(--brand-primary); margin-bottom: 8px; }
@@ -4181,6 +4186,8 @@ $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
   <link rel="stylesheet" href="https://cdn.datatables.net/1.13.6/css/dataTables.bootstrap4.min.css">
   <link rel="stylesheet" href="https://cdn.datatables.net/buttons/2.4.2/css/buttons.bootstrap4.min.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/css/select2.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@ttskch/select2-bootstrap4-theme@1.5.2/dist/select2-bootstrap4.min.css">
 
   <style nonce="<?= $n ?>">
 <?= dt_app_css() ?>
@@ -5784,6 +5791,7 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.html5.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.print.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.js"></script>
+<script nonce="<?= $n ?>" src="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/js/select2.min.js"></script>
 
 <!-- ===================== Shell JavaScript (same as livestock.php) ===================== -->
 <script nonce="<?= $n ?>">
@@ -8721,6 +8729,8 @@ function fgDelete($btn) {
         $s.val(o.length === 1 ? o.val() : '');
     }
 
+    $('#mv-item, #mv-product').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#modal-mv'), language: { noResults: function () { return 'No results found'; } } });
+
     function fillLists() {
         var keepItem = $('#mv-item').val(), keepProd = $('#mv-product').val();
         $('#mv-item-label').text(isFg() ? 'Finished Good' : 'Raw Material');
@@ -8733,6 +8743,7 @@ function fgDelete($btn) {
         $('#mv-prodacc').html(opts(MV.acc.product, 'Select account')).val(keepP);
         if ($('#mv-farmacc').val() === null || $('#mv-farmacc').val() === '') { setOnly($('#mv-farmacc')); }
         if ($('#mv-prodacc').val() === null || $('#mv-prodacc').val() === '') { setOnly($('#mv-prodacc')); }
+        $('#mv-item, #mv-product').trigger('change.select2');
     }
 
     function update() {
