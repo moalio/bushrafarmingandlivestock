@@ -784,7 +784,7 @@ function farm_accounts(PDO $pdo): array
     $rows = $pdo->query("SELECT a.accountid, a.accountname, a.accounttype, a.accountrole, a.dropdownroles FROM accounts a
         WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Expense', 'Revenue')
           AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
-    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => [], 'loss' => [], 'gain' => [], 'wip' => [], 'fg' => []];
+    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => [], 'loss' => [], 'gain' => [], 'wip' => [], 'fg' => [], 'product' => []];
     foreach ($rows as $r) {
         $id    = (int)$r['accountid'];
         $name  = (string)$r['accountname'];
@@ -797,6 +797,9 @@ function farm_accounts(PDO $pdo): array
             if (in_array('wip', $roles, true)) {
                 $out['wip'][$id] = $name;
                 continue;   // Work in Process account: only used by the Work in Process forms
+            }
+            if (in_array('productinventory', $roles, true)) {
+                $out['product'][$id] = $name;   // Products inventory account (also stays in the inventory list)
             }
             if (in_array('inventory', $roles, true) || preg_match('/inventory/i', $name)) {
                 $out['inventory'][$id] = $name;
@@ -3739,7 +3742,11 @@ function farm_move_lookups(PDO $pdo): array
         'rm' => $stock('SELECT rawmaterialid AS id, rawmaterialname AS name, unit, availablequantity AS qty, purchasecost AS cost FROM rawmaterialstock ORDER BY rawmaterialname'),
         'fg' => $stock('SELECT finishedgoodid AS id, finishedgoodname AS name, unit, availablequantity AS qty, stockcost AS cost FROM finishedgoodstock ORDER BY finishedgoodname'),
         'products' => $products,
-        'acc' => ['rm' => $pair($acc['inventory']), 'fg' => $pair($acc['fg']), 'product' => $pair($acc['inventory'])],
+        'acc' => [
+            'rm'      => $pair(array_diff_key($acc['inventory'], $acc['product']) ?: $acc['inventory']),
+            'fg'      => $pair($acc['fg']),
+            'product' => $pair($acc['product'] ?: $acc['inventory']),
+        ],
     ]];
 }
 
