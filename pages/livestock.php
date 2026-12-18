@@ -21676,12 +21676,13 @@ list = uniq;
     $('#ssTreat').on('change', function () { fillDebit(0); });
 
     /* ---------- Issue: Livestock Type and Stage search (same as New Livestock Expense); #ssLive stays as the hidden holder of the id ---------- */
-    var IBOX = '#ssSType, #ssSStage';
-    $('#ssLive').closest('.form-group').children('label').first().html('Livestock Type and Stage <span class="req">*</span>').attr('for', 'ssSType');
+    var IBOX = '#ssSName, #ssSType, #ssSStage';
+    $('#ssLive').closest('.form-group').children('label').first().html('Livestock Name, Type and Stage <span class="req">*</span>').attr('for', 'ssSName');
     $('#ssLive').prop('hidden', true).after(
       '<div class="form-row" id="ssSearch">' +
-        '<div class="col-6"><input type="text" class="form-control le-search" id="ssSType" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-label="Search livestock type"></div>' +
-        '<div class="col-6"><input type="text" class="form-control le-search" id="ssSStage" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-label="Search livestock stage"></div>' +
+        '<div class="col-4"><input type="text" class="form-control le-search" id="ssSName" placeholder="Name..." maxlength="150" autocomplete="new-password" aria-label="Search livestock name"></div>' +
+        '<div class="col-4"><input type="text" class="form-control le-search" id="ssSType" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-label="Search livestock type"></div>' +
+        '<div class="col-4"><input type="text" class="form-control le-search" id="ssSStage" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-label="Search livestock stage"></div>' +
       '</div>' +
       '<div class="helper-line" id="ssSPicked" aria-live="polite"></div>' +
       '<div class="sl-res" id="ssSRes" style="margin-top:4px" hidden><div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div>');
@@ -21691,10 +21692,33 @@ list = uniq;
     function isClose() { $('#ssSRes').prop('hidden', true); }
     function isSync() {
       var a = isById($('#ssLive').val());
+      $('#ssSName').val(a ? a.name : ''); $('#ssSType').val(a ? a.type : ''); $('#ssSStage').val(a ? a.stage : '');
+      var lr = null;
+      if (a) { table.rows().every(function () { if (Number(this.data().livestockid) === Number(a.livestockid)) { lr = this.data(); } }); }
+      $('#ssSPicked').text(a ? 'Selected: ' + a.name + ' / ' + a.type + ' / ' + a.stage + ' (' + fmtInt(a.currentstock) + ' in stock, Cost Each ' + moneyS(lr ? baseCostEach(lr) : a.costeach) + ', Added Cost ' + moneyS(lr ? (lr.addedtotal || '0') : '0') + ')' : '');
+    }
+    function isSyncOld() {
+      var a = isById($('#ssLive').val());
       $('#ssSType').val(a ? a.type : ''); $('#ssSStage').val(a ? a.stage : '');
       $('#ssSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' (' + fmtInt($.grep(isRows(), function (x) { return String(x.type).toLowerCase() === String(a.type).toLowerCase() && String(x.stage).toLowerCase() === String(a.stage).toLowerCase(); }).reduce(function (s, x) { return s + Number(x.currentstock); }, 0)) + ' in stock)' : '');
     }
     function isFind() {
+      var n = $.trim($('#ssSName').val()).toLowerCase(), t = $.trim($('#ssSType').val()).toLowerCase(), s = $.trim($('#ssSStage').val()).toLowerCase();
+      var list = $.grep(isRows(), function (a) {
+        return String(a.name).toLowerCase().indexOf(n) !== -1 && String(a.type).toLowerCase().indexOf(t) !== -1 && String(a.stage).toLowerCase().indexOf(s) !== -1;
+      });
+      list.sort(function (x, y) { var a = String(x.name).toLowerCase(), b = String(y.name).toLowerCase(); return a < b ? -1 : (a > b ? 1 : 0); });
+      var h = '';
+      $.each(list.slice(0, 100), function (i, a) {
+        h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
+             '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+             '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
+      });
+      $('#ssSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
+      $('#ssSRes .sl-res-item').first().addClass('is-active');
+      $('#ssSRes').prop('hidden', false);
+    }
+    function isFindOld() {
       var t = $.trim($('#ssSType').val()).toLowerCase(), s = $.trim($('#ssSStage').val()).toLowerCase();
       var list = $.grep(isRows(), function (a) { return String(a.type).toLowerCase().indexOf(t) !== -1 && String(a.stage).toLowerCase().indexOf(s) !== -1; });
       list.sort(function (x, y) { var a = String(x.type).toLowerCase(), b = String(y.type).toLowerCase(); if (a !== b) { return a < b ? -1 : 1; } a = String(x.stage).toLowerCase(); b = String(y.stage).toLowerCase(); return a < b ? -1 : (a > b ? 1 : 0); });
@@ -23486,6 +23510,105 @@ list = uniq;
         if (!$(e.target).closest('.ql-res-row, .ql-search').length) { qlCloseAll(); }
     });
     $('#quotationModal').on('hidden.bs.modal', qlCloseAll);
+})();
+</script>
+<!-- ===================== Auto-fill Paid Amount with the total (editable) ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var touched = { pu: false, sa: false, le: false, ss: false }, auto = false;
+
+    function mark(k, sel) {
+        $(sel).on('input', function () { if (!auto) { touched[k] = true; } });
+    }
+    mark('pu', '#puPaid'); mark('sa', '#saPaid'); mark('le', '#lePaid'); mark('ss', '#ssPaid');
+    $('#purchaseModal').on('hidden.bs.modal', function () { touched.pu = false; });
+    $('#saleModal').on('hidden.bs.modal', function () { touched.sa = false; });
+    $('#lexpModal').on('hidden.bs.modal', function () { touched.le = false; });
+    $('#ssModal').on('hidden.bs.modal', function () { touched.ss = false; });
+
+    function plain(m) { return minorPlain(m); }
+
+    /* ---------- Purchase Livestock ---------- */
+    var prevPuRecalc = puRecalc;
+    puRecalc = function () {
+        if (!touched.pu && !puEditId && !$('#puPaid').prop('disabled')) {
+            var total = 0n;
+            $('#puLinesBody tr.line-row').each(function () {
+                var v = puLineValues($(this));
+                if (puQtyOk(v) && RE_PRICE.test(v.cost)) { total += BigInt(v.qty) * toMinor(v.cost, 2); }
+            });
+            $('#puPaid').val(plain(total));
+        }
+        return prevPuRecalc.apply(this, arguments);
+    };
+
+    /* ---------- Add New Sale (total minus deposit used) ---------- */
+    var prevSaRecalc = saRecalc, saBusy = false;
+    saRecalc = function () {
+        var r = prevSaRecalc.apply(this, arguments);
+        if (saBusy || touched.sa || saEditId > 0 || $('#saPaid').prop('disabled') || !r || r.total === undefined) { return r; }
+        var dRaw = $.trim($('#saDeposit').val()) || '0';
+        var dep = RE_PAID.test(dRaw) ? toMinor(dRaw, 2) : 0n;
+        var want = r.total - dep; if (want < 0n) { want = 0n; }
+        var cur = $.trim($('#saPaid').val()) || '0';
+        if (!RE_PAID.test(cur) || toMinor(cur, 2) !== want) {
+            $('#saPaid').val(plain(want));
+            saBusy = true;
+            r = prevSaRecalc.apply(this, arguments);
+            saBusy = false;
+        }
+        return r;
+    };
+
+    /* ---------- Livestock Expense ---------- */
+    $('#leAmount').on('input', function () {
+        if (touched.le || /^Edit/.test($('#leTitle').text())) { return; }
+        var v = $.trim($(this).val());
+        auto = true;
+        $('#lePaid').val(RE_PAID.test(v) ? v : '0').trigger('input');
+        auto = false;
+    });
+
+    /* ---------- Livestock Store > Purchase ---------- */
+    function ssFill() {
+        if (touched.ss || /^Edit/.test($('#ssTitle').text())) { return; }
+        var RQ2 = /^\d{1,8}(\.\d{1,2})?$/, RC2 = /^\d{1,7}(\.\d{1,2})?$/, total = 0n;
+        $('#ssLines tr').each(function () {
+            var q = $.trim($(this).find('.ssl-qty').val()), c = $.trim($(this).find('.ssl-cost').val());
+            if (RQ2.test(q) && RC2.test(c)) { total += (toMinor(q, 2) * toMinor(c, 2) + 50n) / 100n; }
+        });
+        auto = true;
+        $('#ssPaid').val(plain(total)).trigger('input');
+        auto = false;
+    }
+    $('#ssLines').on('input', '.ssl-qty, .ssl-cost', ssFill);
+    $('#ssLines').on('click', '.ssl-rm', function () { setTimeout(ssFill, 0); });
+    $('#ssAddLine').on('click', function () { setTimeout(ssFill, 0); });
+})();
+</script>
+<!-- ===================== Livestock Expense: keep Expense Type when Treatment changes ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var last = '';
+
+    // Remember what is in the box when the form is shown and every time the user types
+    $('#lexpModal').on('shown.bs.modal', function () { last = $('#leType').val() || ''; });
+    $('#leType').on('input', function () { last = $(this).val() || ''; });
+
+    // Treatment changed: if Expense Type became empty by itself, put the remembered value back
+    $('#leTreatment').on('change', function () {
+        var keep = last;
+        if (keep === '') { return; }
+        [0, 50, 200].forEach(function (ms) {
+            setTimeout(function () {
+                if ($.trim($('#leType').val() || '') === '') {
+                    $('#leType').val(keep).removeClass('is-invalid');
+                }
+            }, ms);
+        });
+    });
 })();
 </script>
 </body>

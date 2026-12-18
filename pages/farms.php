@@ -164,6 +164,7 @@ $farmTabs = [
         'buttons' => [
             ['rmPurchase',    'btn-success',   'fa-shopping-cart', 'Purchase Raw Materials'],
             ['rmPurchases',   'btn-success',   'fa-list',          'Purchases'],
+            ['rmMove',        'btn-info',      'fa-exchange-alt',  'Move Items'],
             ['rmAdjustments', 'btn-secondary', 'fa-sliders-h',     'Adjustments'],
         ],
         'fields' => [
@@ -206,6 +207,7 @@ $farmTabs = [
             ['fgSales',       'btn-info',      'fa-file-invoice-dollar', 'Sales'],
             ['fgQuotation',   'btn-secondary', 'fa-file-alt',            'Make Quotation'],
             ['fgQuotations',  'btn-secondary', 'fa-list-alt',            'Quotations'],
+            ['fgMove',        'btn-info',      'fa-exchange-alt',        'Move Items'],
             ['fgAdjustments', 'btn-secondary', 'fa-sliders-h',           'Adjustments'],
         ],
         'fields' => [
@@ -1742,6 +1744,7 @@ function farm_adjustment_save(PDO $pdo): array
                 throw new FarmFail('Adjustment not found. Refresh the page.', '');
             }
             $oldMat = (int)$oldMat;
+            farm_move_guard($pdo, 'RawMaterial', $id);
         }
 
         $qtyF  = (float)$qty;
@@ -1822,6 +1825,7 @@ function farm_adjustment_delete(PDO $pdo): array
             throw new FarmFail('Adjustment not found. Refresh the page.', '');
         }
         farm_journal_delete($pdo, $id, 'rawmaterialadjust');
+        farm_move_guard($pdo, 'RawMaterial', $id);
         $pdo->prepare('DELETE FROM rawmaterialadjustments WHERE rawmaterialadjustmentid = :i')->execute(['i' => $id]);
         farm_check_stock($pdo, [(int)$a['rawmaterialid']]);
         farm_log($pdo, 'Delete', "Raw material adjustment deleted: #$id {$a['name']} {$a['adjustmenttype']} " . dt_qty($a['quantity']));
@@ -2406,7 +2410,8 @@ function farm_fg_delete(PDO $pdo): array
             }
             foreach ([
                 ['wiptransfers', 'transfer(s) from Work in Process'], ['fgpurchaseitems', 'purchase line(s)'],
-                ['fgadjustments', 'stock adjustment(s)'], ['fgsaleitems', 'sale line(s)'], ['fgquotationitems', 'quotation line(s)'],
+                ['fgMove',        'btn-info',      'fa-exchange-alt',        'Move Items'],
+            ['fgAdjustments', 'stock adjustment(s)'], ['fgsaleitems', 'sale line(s)'], ['fgquotationitems', 'quotation line(s)'],
             ] as [$table, $noun]) {
                 $st = $pdo->prepare("SELECT COUNT(*) FROM $table WHERE finishedgoodid = :i");
                 $st->execute(['i' => $id]);
@@ -3517,6 +3522,7 @@ function farm_fga_save(PDO $pdo): array
                 throw new FarmFail('Adjustment not found. Refresh the page.', '');
             }
             $oldGood = (int)$oldGood;
+            farm_move_guard($pdo, 'FinishedGood', $id);
         }
 
         $qtyF  = (float)$qty;
@@ -3582,6 +3588,7 @@ function farm_fga_delete(PDO $pdo): array
             throw new FarmFail('Adjustment not found. Refresh the page.', '');
         }
         farm_journal_delete($pdo, $id, 'fgadjust');
+        farm_move_guard($pdo, 'FinishedGood', $id);
         $pdo->prepare('DELETE FROM fgadjustments WHERE fgadjustmentid = :i')->execute(['i' => $id]);
         farm_fg_check_stock($pdo, [(int)$a['finishedgoodid']]);
         farm_log($pdo, 'Delete', "Finished goods adjustment deleted: #$id {$a['name']} {$a['adjustmenttype']} " . dt_qty($a['quantity']));
@@ -3678,6 +3685,196 @@ function farm_paylist_reset(PDO $pdo): array
     return ['success' => true, 'message' => 'Your list was reset. The default list is used.'];
 }
 
+/* ================================================================
+ * Move Items: farm item (raw material / finished good) <-> Product
+ * Farm side = an adjustment row (Decrease or Increase), so the stock views stay correct.
+ * Product side = products.quantity and products.unitcost.
+ * Journal (sourcetype itemmove): Dr destination inventory, Cr source inventory.
+ * ============================================================== */
+
+/** An adjustment made by Move Items cannot be edited or deleted on the Adjustments screen. */
+function farm_move_guard(PDO $pdo, string $kind, int $adjId): void
+{
+    $st = $pdo->prepare('SELECT COUNT(*) FROM itemmoves WHERE itemtype = :t AND faradjustmentid = :a');
+    $st->execute(['t' => $kind, 'a' => $adjId]);
+    if ((int)$st->fetchColumn() > 0) {
+        throw new FarmFail('This adjustment was made by Move Items and cannot be changed here. Make a Move in the opposite direction instead.', '');
+    }
+}
+
+/** Items with stock, products with stock and the inventory accounts for the Move Items form. */
+function farm_move_lookups(PDO $pdo): array
+{
+    $acc  = farm_accounts($pdo);
+    $pair = static fn (array $l): array => array_map(
+        static fn (int|string $id, string $name): array => ['id' => (int)$id, 'name' => $name],
+        array_keys($l),
+        array_values($l)
+    );
+    $stock = static function (string $sql) use ($pdo): array {
+        $out = [];
+        foreach ($pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC) as $r) {
+            $out[] = [
+                'id' => (int)$r['id'], 'name' => (string)$r['name'], 'unit' => (string)$r['unit'],
+                'qty' => number_format((float)$r['qty'], 4, '.', ''), 'cost' => farm_dec($r['cost']),
+            ];
+        }
+
+        return $out;
+    };
+    $products = [];
+    foreach ($pdo->query('SELECT productid, productname, salesunit, quantity, unitcost FROM products ORDER BY productname')->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $products[] = [
+            'id' => (int)$r['productid'], 'name' => (string)$r['productname'], 'unit' => (string)$r['salesunit'],
+            'qty' => (string)(int)$r['quantity'], 'cost' => farm_dec($r['unitcost']),
+        ];
+    }
+
+    return ['success' => true, 'data' => [
+        'rm' => $stock('SELECT rawmaterialid AS id, rawmaterialname AS name, unit, availablequantity AS qty, purchasecost AS cost FROM rawmaterialstock ORDER BY rawmaterialname'),
+        'fg' => $stock('SELECT finishedgoodid AS id, finishedgoodname AS name, unit, availablequantity AS qty, stockcost AS cost FROM finishedgoodstock ORDER BY finishedgoodname'),
+        'products' => $products,
+        'acc' => ['rm' => $pair($acc['inventory']), 'fg' => $pair($acc['fg']), 'product' => $pair($acc['inventory'])],
+    ]];
+}
+
+/** Save one move (one transaction): stock on both sides, unit cost, adjustment row, itemmoves row, journal entry. */
+function farm_move_save(PDO $pdo): array
+{
+    $dir     = trim((string)($_POST['direction'] ?? ''));
+    $kind    = trim((string)($_POST['kind'] ?? ''));
+    $item    = max(0, (int)($_POST['itemid'] ?? 0));
+    $prod    = max(0, (int)($_POST['productid'] ?? 0));
+    $qty     = trim((string)($_POST['quantity'] ?? ''));
+    $date    = trim((string)($_POST['moveddate'] ?? ''));
+    $farmAcc = (int)($_POST['farmaccountid'] ?? 0);
+    $prodAcc = (int)($_POST['productaccountid'] ?? 0);
+    $note    = trim((string)($_POST['note'] ?? ''));
+
+    if (!in_array($dir, ['ToProduct', 'FromProduct'], true)) {
+        throw new FarmFail('Select the direction of the move.', 'mv-direction');
+    }
+    if (!in_array($kind, ['RawMaterial', 'FinishedGood'], true)) {
+        throw new FarmFail('Select the farm item type.', 'mv-kind');
+    }
+    if ($item === 0) {
+        throw new FarmFail('Farm item is required.', 'mv-item');
+    }
+    if ($prod === 0) {
+        throw new FarmFail('Product is required.', 'mv-product');
+    }
+    if (!preg_match('/^\d{1,7}$/D', $qty) || (int)$qty <= 0 || (int)$qty > 9999999) {
+        throw new FarmFail('Quantity must be a whole number from 1 to 9,999,999 (products are kept in whole units).', 'mv-quantity');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid date is required.', 'mv-date');
+    }
+    if (mb_strlen($note) > 200) {
+        throw new FarmFail('Note is too long (maximum 200 characters).', 'mv-note');
+    }
+    $accounts = farm_accounts($pdo);
+    if (!isset(($kind === 'RawMaterial' ? $accounts['inventory'] : $accounts['fg'])[$farmAcc])) {
+        throw new FarmFail('Select the farm inventory account.', 'mv-farmacc');
+    }
+    if (!isset($accounts['inventory'][$prodAcc])) {
+        throw new FarmFail('Select the product inventory account.', 'mv-prodacc');
+    }
+
+    $moveId = (int)farm_run($pdo, static function () use ($pdo, $dir, $kind, $item, $prod, $qty, $date, $farmAcc, $prodAcc, $note): int {
+        $raw  = $kind === 'RawMaterial';
+        $qtyI = (int)$qty;
+
+        // Lock the product, then the farm item (stock is read after the lock)
+        $st = $pdo->prepare('SELECT productname, quantity, unitcost FROM products WHERE productid = :i FOR UPDATE');
+        $st->execute(['i' => $prod]);
+        $p = $st->fetch(PDO::FETCH_ASSOC);
+        if ($p === false) {
+            throw new FarmFail('The selected product does not exist.', 'mv-product');
+        }
+        $pName = (string)$p['productname'];
+        $pQty  = (int)$p['quantity'];
+        $pCost = farm_cents($p['unitcost']);
+
+        $st = $pdo->prepare($raw ? 'SELECT rawmaterialname FROM rawmaterials WHERE rawmaterialid = :i' : 'SELECT finishedgoodname FROM finishedgoods WHERE finishedgoodid = :i');
+        $st->execute(['i' => $item]);
+        $name = $st->fetchColumn();
+        if ($name === false) {
+            throw new FarmFail('The selected farm item does not exist.', 'mv-item');
+        }
+        $name = (string)$name;
+        $s    = $raw ? farm_stock($pdo, $item, 0, true) : farm_fga_stock($pdo, $item, 0, true);
+
+        if ($dir === 'ToProduct') {
+            if ($qtyI - $s['qty'] > 0.00005) {
+                throw new FarmFail('Not enough stock: only ' . dt_qty($s['qty']) . ' ' . $s['unit'] . ' of ' . $name . ' available.', 'mv-quantity');
+            }
+            $stockCents = max(0, farm_cents($s['cost']));
+            $totalCents = abs($qtyI - $s['qty']) < 0.00005
+                ? $stockCents
+                : ($s['qty'] > 0 ? (int)round($qtyI * $stockCents / $s['qty']) : 0);
+            if ($pQty + $qtyI > 9999999) {
+                throw new FarmFail('Cannot move: ' . $pName . ' stock would exceed 9,999,999.', 'mv-quantity');
+            }
+            $newCost = (int)round(($pQty * $pCost + $totalCents) / ($pQty + $qtyI));   // weighted average, same rule as a purchase
+            if ($newCost > 999999999) {
+                throw new FarmFail('The unit cost of ' . $pName . ' would be too large.', 'mv-quantity');
+            }
+            $pdo->prepare('UPDATE products SET quantity = :q, unitcost = :c WHERE productid = :i')
+                ->execute(['q' => $pQty + $qtyI, 'c' => farm_money($newCost), 'i' => $prod]);
+            $eachCents = (int)round($totalCents / $qtyI);
+            $type      = 'Decrease';
+        } else {
+            if ($qtyI > $pQty) {
+                throw new FarmFail('Not enough stock: only ' . number_format($pQty) . ' ' . $pName . ' available in Products.', 'mv-quantity');
+            }
+            $eachCents  = $pCost;
+            $totalCents = $qtyI * $pCost;
+            if ($totalCents > 99999999999) {
+                throw new FarmFail('The move total is too large.', 'mv-quantity');
+            }
+            $pdo->prepare('UPDATE products SET quantity = :q WHERE productid = :i')->execute(['q' => $pQty - $qtyI, 'i' => $prod]);
+            $type = 'Increase';
+        }
+
+        // Farm side: an adjustment row (this is what changes the farm stock and its cost in the views)
+        $reason  = $dir === 'ToProduct' ? 'Moved to Products' : 'Moved from Products';
+        $adjNote = mb_substr('Move ' . ($dir === 'ToProduct' ? 'to' : 'from') . ' Products: ' . $pName . ($note !== '' ? ' - ' . $note : ''), 0, 255);
+        $pdo->prepare($raw
+            ? 'INSERT INTO rawmaterialadjustments (rawmaterialid, adjustmenttype, quantity, costeach, totalcost, adjustmentdate, reason, inventoryaccountid, counteraccountid, note)
+               VALUES (:m, :t, :q, :c, :tc, :d, :r, :i, :k, :n)'
+            : 'INSERT INTO fgadjustments (finishedgoodid, adjustmenttype, quantity, costeach, totalcost, adjustmentdate, reason, inventoryaccountid, counteraccountid, note)
+               VALUES (:m, :t, :q, :c, :tc, :d, :r, :i, :k, :n)')->execute([
+            'm' => $item, 't' => $type, 'q' => $qty, 'c' => farm_money($eachCents), 'tc' => farm_money($totalCents),
+            'd' => $date, 'r' => $reason, 'i' => $farmAcc, 'k' => $prodAcc, 'n' => $adjNote,
+        ]);
+        $adjId = (int)$pdo->lastInsertId();
+
+        $pdo->prepare('INSERT INTO itemmoves (direction, itemtype, itemid, productid, quantity, costeach, totalcost, moveddate, faradjustmentid, farminventoryaccountid, productinventoryaccountid, note)
+            VALUES (:dir, :k, :it, :p, :q, :c, :t, :d, :a, :fa, :pa, :n)')->execute([
+            'dir' => $dir, 'k' => $kind, 'it' => $item, 'p' => $prod, 'q' => $qtyI, 'c' => farm_money($eachCents), 't' => farm_money($totalCents),
+            'd' => $date, 'a' => $adjId, 'fa' => $farmAcc, 'pa' => $prodAcc, 'n' => $note === '' ? null : $note,
+        ]);
+        $id = (int)$pdo->lastInsertId();
+
+        // Journal: Dr destination inventory, Cr source inventory (nothing is posted when the cost is 0)
+        $lines = $dir === 'ToProduct'
+            ? [[$prodAcc, $totalCents, 0], [$farmAcc, 0, $totalCents]]
+            : [[$farmAcc, $totalCents, 0], [$prodAcc, 0, $totalCents]];
+        farm_wip_journal($pdo, 'itemmove', $id, $date, 'Move #' . $id . ' ' . $name . ($dir === 'ToProduct' ? ' to ' : ' from ') . 'Product ' . $pName, $totalCents, $lines);
+
+        if ($raw) {
+            farm_check_stock($pdo, [$item]);
+        } else {
+            farm_fg_check_stock($pdo, [$item]);
+        }
+        farm_log($pdo, 'Add', 'Item move #' . $id . ': ' . $name . ($dir === 'ToProduct' ? ' -> ' : ' <- ') . 'Product ' . $pName . ' ' . $qtyI . ' ' . $s['unit']);
+
+        return $id;
+    });
+
+    return ['success' => true, 'message' => 'Move #' . $moveId . ' saved successfully.', 'id' => $moveId];
+}
+
 function farm_handle_post(): never
 {
     if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
@@ -3741,6 +3938,8 @@ function farm_handle_post(): never
             'fgadjget'         => farm_fga_get($pdo),
             'fgadjsave'        => farm_fga_save($pdo),
             'fgadjdelete'      => farm_fga_delete($pdo),
+            'itemmovelookups'  => farm_move_lookups($pdo),
+            'itemmovesave'     => farm_move_save($pdo),
             default            => ['success' => false, 'message' => 'Unknown action.'],
         });
     } catch (FarmFail $e) {
@@ -5477,6 +5676,96 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
         <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- ===================== Move Items modal: farm item <-> Product ===================== -->
+<div class="modal fade" id="modal-mv" tabindex="-1" role="dialog" aria-labelledby="modalTitle-mv" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-mv" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-mv">Move Items</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="mv-direction">Direction <span class="req">*</span></label>
+            <select class="form-control" id="mv-direction" required>
+              <option value="ToProduct">Farm item &rarr; Products</option>
+              <option value="FromProduct">Products &rarr; Farm item</option>
+            </select>
+            <div class="invalid-feedback">Direction is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="mv-kind">Farm Item Type <span class="req">*</span></label>
+            <select class="form-control" id="mv-kind" required>
+              <option value="RawMaterial">Raw Material</option>
+              <option value="FinishedGood">Finished Good</option>
+            </select>
+            <div class="invalid-feedback">Item type is required.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="mv-date">Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="mv-date" required>
+            <div class="invalid-feedback">A valid date is required.</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="mv-item"><span id="mv-item-label">Farm Item</span> <span class="req">*</span></label>
+            <select class="form-control" id="mv-item" required></select>
+            <div class="invalid-feedback">Farm item is required.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="mv-product">Product <span class="req">*</span></label>
+            <select class="form-control" id="mv-product" required></select>
+            <div class="invalid-feedback">Product is required.</div>
+          </div>
+        </div>
+        <div class="rmp-balbox mb-3" id="mvInfo" aria-live="polite" hidden></div>
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="mv-quantity">Quantity <span class="req">*</span></label>
+            <div class="input-group">
+              <input type="number" class="form-control" id="mv-quantity" min="1" max="9999999" step="1" inputmode="numeric">
+              <div class="input-group-append"><span class="input-group-text rmp-unit" id="mv-unit">unit</span></div>
+            </div>
+            <div class="invalid-feedback">Quantity must be a whole number above 0.</div>
+          </div>
+          <div class="form-group col-md-4">
+            <label for="mv-cost">Unit Cost</label>
+            <input type="text" class="form-control" id="mv-cost" value="0.00" readonly tabindex="-1">
+          </div>
+          <div class="form-group col-md-4">
+            <label for="mv-total">Total Cost</label>
+            <input type="text" class="form-control" id="mv-total" value="0.00" readonly tabindex="-1">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="mv-farmacc">Farm Inventory Account <span class="req">*</span> <span class="badge" id="mv-farm-badge"></span></label>
+            <select class="form-control" id="mv-farmacc" required></select>
+            <div class="invalid-feedback">Farm inventory account is required.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="mv-prodacc">Product Inventory Account <span class="req">*</span> <span class="badge" id="mv-prod-badge"></span></label>
+            <select class="form-control" id="mv-prodacc" required></select>
+            <div class="invalid-feedback">Product inventory account is required.</div>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="mv-note">Note</label>
+          <input type="text" class="form-control" id="mv-note" maxlength="200">
+          <div class="invalid-feedback">Note is too long.</div>
+        </div>
+        <p class="helper-line" id="mvHelp"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="mvSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
   </div>
 </div>
 
@@ -8404,6 +8693,145 @@ function fgDelete($btn) {
     };
 
     update();
+})();
+</script>
+<script nonce="<?= $n ?>">
+/* ===================== Move Items: farm item <-> Product ===================== */
+(function () {
+    'use strict';
+    var MV = null, opening = false, busy = false;
+
+    function num(v) { return parseFloat(v) || 0; }
+    function r2(v) { return Math.round((v + 1e-9) * 100) / 100; }
+    function isFg() { return $('#mv-kind').val() === 'FinishedGood'; }
+    function toProduct() { return $('#mv-direction').val() === 'ToProduct'; }
+    function list() { return MV ? MV[isFg() ? 'fg' : 'rm'] : []; }
+    function find(arr, id) {
+        var r = null;
+        $.each(arr, function (i, a) { if (String(a.id) === String(id)) { r = a; } });
+        return r;
+    }
+    function opts(arr, ph) {
+        var h = '<option value="">' + esc(ph) + '</option>';
+        $.each(arr, function (i, a) { h += '<option value="' + Number(a.id) + '">' + esc(a.name) + '</option>'; });
+        return h;
+    }
+    function setOnly($s) {
+        var o = $s.find('option').filter(function () { return this.value; });
+        $s.val(o.length === 1 ? o.val() : '');
+    }
+
+    function fillLists() {
+        var keepItem = $('#mv-item').val(), keepProd = $('#mv-product').val();
+        $('#mv-item-label').text(isFg() ? 'Finished Good' : 'Raw Material');
+        $('#mv-item').html(opts(list(), isFg() ? 'Select finished good' : 'Select raw material')).val(keepItem);
+        if ($('#mv-item').val() === null) { $('#mv-item').val(''); }
+        $('#mv-product').html(opts(MV.products, 'Select product')).val(keepProd);
+        if ($('#mv-product').val() === null) { $('#mv-product').val(''); }
+        var keepF = $('#mv-farmacc').val(), keepP = $('#mv-prodacc').val();
+        $('#mv-farmacc').html(opts(MV.acc[isFg() ? 'fg' : 'rm'], 'Select account')).val(keepF);
+        $('#mv-prodacc').html(opts(MV.acc.product, 'Select account')).val(keepP);
+        if ($('#mv-farmacc').val() === null || $('#mv-farmacc').val() === '') { setOnly($('#mv-farmacc')); }
+        if ($('#mv-prodacc').val() === null || $('#mv-prodacc').val() === '') { setOnly($('#mv-prodacc')); }
+    }
+
+    function update() {
+        if (!MV) { return; }
+        var it = find(list(), $('#mv-item').val()), p = find(MV.products, $('#mv-product').val()), to = toProduct();
+        var q = $.trim($('#mv-quantity').val()), qn = /^\d{1,7}$/.test(q) ? parseInt(q, 10) : 0;
+        var $box = $('#mvInfo').empty(), cost = 0, total = 0, over = '';
+
+        $('#mv-farm-badge').text(to ? 'Credit' : 'Debit').removeClass('rmp-dr rmp-cr').addClass(to ? 'rmp-cr' : 'rmp-dr');
+        $('#mv-prod-badge').text(to ? 'Debit' : 'Credit').removeClass('rmp-dr rmp-cr').addClass(to ? 'rmp-dr' : 'rmp-cr');
+        $('#mv-unit').text((to ? (it && it.unit) : (p && p.unit)) || 'unit');
+
+        if (it) {
+            var iq = num(it.qty), ic = num(it.cost), avg = iq > 0 ? ic / iq : 0;
+            $box.append($('<span class="rmp-balline">').text((isFg() ? 'Finished good' : 'Raw material') + ' on hand: ').append($('<strong>').text(it.qty.replace(/\.?0+$/, '') + ' ' + it.unit + ' (average cost ' + fmMoney(avg) + ')')));
+        }
+        if (p) {
+            $box.append($('<span class="rmp-balline">').text('Product on hand: ').append($('<strong>').text(p.qty + ' ' + p.unit + ' (unit cost ' + fmMoney(p.cost) + ')')));
+        }
+        $box.prop('hidden', !(it || p));
+
+        if (qn > 0) {
+            if (to && it) {
+                var iq2 = num(it.qty), ic2 = num(it.cost);
+                total = iq2 > 0 ? (Math.abs(qn - iq2) < 0.00005 ? ic2 : qn * ic2 / iq2) : 0;
+                total = r2(Math.max(0, total)); cost = r2(total / qn);
+                if (qn - iq2 > 0.00005) { over = 'Not enough stock: only ' + it.qty.replace(/\.?0+$/, '') + ' ' + it.unit + ' available.'; }
+            } else if (!to && p) {
+                cost = num(p.cost); total = r2(qn * cost);
+                if (qn > parseInt(p.qty, 10)) { over = 'Not enough stock: only ' + p.qty + ' ' + p.unit + ' available in Products.'; }
+            }
+        }
+        $('#mv-cost').val(cost.toFixed(2));
+        $('#mv-total').val(total.toFixed(2));
+        $('#mv-quantity').toggleClass('is-invalid', over !== '').siblings('.invalid-feedback, .input-group-append').end().closest('.form-group').find('.invalid-feedback').first().text(over || 'Quantity must be a whole number above 0.');
+        $('#mvSubmit').prop('disabled', busy || over !== '');
+        $('#mvHelp').text(it && p ? '1 ' + it.unit + ' of the farm item = 1 ' + p.unit + ' of the product. ' + (to ? 'Journal: Debit product inventory, Credit farm inventory' : 'Journal: Debit farm inventory, Credit product inventory') + ' ' + fmMoney(total) + '.' : '');
+    }
+
+    function open() {
+        if (opening) { return; }
+        opening = true;
+        farmPost({ action: 'itemmovelookups' }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            MV = res.data;
+            $('#form-mv')[0].reset();
+            $('#form-mv .is-invalid').removeClass('is-invalid');
+            $('#mv-kind').val($('#tab-fg').hasClass('active') ? 'FinishedGood' : 'RawMaterial');
+            $('#mv-item, #mv-product, #mv-farmacc, #mv-prodacc').empty();
+            fillLists();
+            $('#mv-date').val(rmpToday());
+            update();
+            gotoModal('#modal-mv');
+        }).always(function () { opening = false; });
+    }
+    $('#rmMove, #fgMove').on('click', open);
+
+    $('#mv-kind').on('change', function () { $('#mv-item, #mv-farmacc').val(''); fillLists(); update(); });
+    $('#mv-direction, #mv-item, #mv-product, #mv-farmacc, #mv-prodacc').on('change', update);
+    $('#mv-quantity').on('input change', update);
+    $('#form-mv').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+    $('#modal-mv').on('shown.bs.modal', function () { $('#mv-item').trigger('focus'); });
+
+    $('#form-mv').on('submit', function (e) {
+        e.preventDefault();
+        if (busy) { return; }
+        var ok = true, first = null, q = $.trim($('#mv-quantity').val());
+        function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+        $(this).find('.is-invalid').removeClass('is-invalid');
+        if (!$('#mv-item').val())     { bad($('#mv-item')); }
+        if (!$('#mv-product').val())  { bad($('#mv-product')); }
+        if (!/^\d{1,7}$/.test(q) || parseInt(q, 10) <= 0) { bad($('#mv-quantity')); }
+        if (!$('#mv-date').val())     { bad($('#mv-date')); }
+        if (!$('#mv-farmacc').val())  { bad($('#mv-farmacc')); }
+        if (!$('#mv-prodacc').val())  { bad($('#mv-prodacc')); }
+        if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+        update();
+        if ($('#mv-quantity').hasClass('is-invalid')) { $('#mv-quantity').trigger('focus'); return; }
+
+        busy = true;
+        var $btn = $('#mvSubmit').prop('disabled', true);
+        farmPost({
+            action: 'itemmovesave', direction: $('#mv-direction').val(), kind: $('#mv-kind').val(), itemid: $('#mv-item').val(),
+            productid: $('#mv-product').val(), quantity: q, moveddate: $('#mv-date').val(),
+            farmaccountid: $('#mv-farmacc').val(), productaccountid: $('#mv-prodacc').val(), note: $.trim($('#mv-note').val())
+        }).done(function (res) {
+            if (!res.success) {
+                if (res.field && /^mv-/.test(res.field) && $('#' + res.field).length) {
+                    var $f = $('#' + res.field).addClass('is-invalid').trigger('focus');
+                    $f.closest('.form-group').find('.invalid-feedback').first().text(res.message);
+                }
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            $('#modal-mv').modal('hide');
+            farmReload();
+        }).always(function () { busy = false; $btn.prop('disabled', false); });
+    });
 })();
 </script>
 </body>
