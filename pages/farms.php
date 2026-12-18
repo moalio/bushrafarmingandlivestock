@@ -18,11 +18,11 @@ declare(strict_types=1);
  *   Work in Process (prefix wp) SAVES to the database (table `workinprocessbatches`):
  *                               add, edit, delete of the batch header (Batch Name, Start Date, Expected Output, Note).
  *                               Status is always Open for now. Batch No is shown as WIP-<id>, never stored.
- *                               The table also shows Materials Cost, Other Costs and Total Cost of each batch,
+ *                               The table also shows Materials Cost, Running Costs and Total Cost of each batch,
  *                               read from the view `workinprocesssummary` (tables `workinprocessmaterials` and
  *                               `workinprocesscosts`). They show 0.00 until the next sections write to those tables.
  *                               A batch that already has materials or costs cannot be deleted.
- *                               NEXT SECTIONS (not here yet): materials used, other costs, transfer, close batch.
+ *                               NEXT SECTIONS (not here yet): materials used, running costs, transfer, close batch.
  *   Finished Goods (prefix fg)    tab only, its Add button does not open yet
  *
  * Raw material purchase journal (sourcetype 'rawmaterialpurchase'):
@@ -194,7 +194,7 @@ $farmTabs = [
         // and Status (badge) before Action. The note is only in the form.
         'hideCols'  => ['unit', 'note'],
         'prefixCol' => 'Batch No',
-        'extraCols' => ['Materials Cost', 'Other Costs', 'Total Cost', 'Transferred', 'Cost Left', 'Quantity Left', 'Status'],
+        'extraCols' => ['Materials Cost', 'Running Costs', 'Total Cost', 'Transferred', 'Cost Left', 'Quantity Left', 'Status'],
         'leftCols'  => ['Status'],
         'extras'    => [],
     ],
@@ -208,6 +208,7 @@ $farmTabs = [
             ['fgQuotation',   'btn-secondary', 'fa-file-alt',            'Make Quotation'],
             ['fgQuotations',  'btn-secondary', 'fa-list-alt',            'Quotations'],
             ['fgMove',        'btn-info',      'fa-exchange-alt',        'Move Items'],
+            ['fgExpenses',    'btn-secondary', 'fa-receipt',             'Expenses'],
             ['fgAdjustments', 'btn-secondary', 'fa-sliders-h',           'Adjustments'],
         ],
         'fields' => [
@@ -1153,7 +1154,7 @@ function farm_wip_save_old(PDO $pdo): array
 
 /**
  * Delete one Work in Process batch. A closed batch cannot be deleted, and neither can a batch that already has
- * raw materials used (workinprocessmaterials) or other costs (workinprocesscosts): they carry journal entries.
+ * raw materials used (workinprocessmaterials) or running costs (workinprocesscosts): they carry journal entries.
  */
 function farm_wip_delete(PDO $pdo): array
 {
@@ -1179,7 +1180,7 @@ function farm_wip_delete(PDO $pdo): array
             $st->execute(['i' => $id]);
             $costs = (int)$st->fetchColumn();
             if ($costs > 0) {
-                throw new FarmFail('Cannot delete WIP-' . $id . ': it has ' . $costs . ' cost line(s). Remove them first.', '');
+                throw new FarmFail('Cannot delete WIP-' . $id . ': it has ' . $costs . ' running cost line(s). Remove them first.', '');
             }
             $pdo->prepare('DELETE FROM workinprocessbatches WHERE workinprocessbatchid = :i')->execute(['i' => $id]);
             farm_log($pdo, 'Delete', 'Work in Process batch deleted: WIP-' . $id . ' ' . $b['batchname']);
@@ -1843,7 +1844,7 @@ function farm_adjustment_delete(PDO $pdo): array
 }
 
 /* ================================================================
- * Work in Process Part 2: materials used, other costs, transfers to Finished Goods, close batch
+ * Work in Process Part 2: materials used, running costs, transfers to Finished Goods, close batch
  * Journals: wipmaterial (Dr WIP, Cr inventory), wipcost (Dr WIP, Cr paid-from / payable),
  *           wiptransfer (Dr Finished Goods Inventory, Cr WIP). All lines skipbalance = 0.
  * ============================================================== */
@@ -2073,7 +2074,7 @@ function farm_wip_material_delete(PDO $pdo): array
     return ['success' => true, 'message' => 'Material line removed.'];
 }
 
-/** Other cost on a batch (labour, transport...): paid now and/or left as payable. Dr WIP, Cr paid-from, Cr payable. */
+/** Running cost on a batch (labour, transport...): paid now and/or left as payable. Dr WIP, Cr paid-from, Cr payable. */
 function farm_wip_cost_save(PDO $pdo): array
 {
     $batchId  = max(0, (int)($_POST['batchid'] ?? 0));
@@ -2123,7 +2124,7 @@ function farm_wip_cost_save(PDO $pdo): array
     $id = (int)farm_run($pdo, static function () use ($pdo, $batchId, $payee, $desc, $amount, $paidRaw, $date, $paidFrom, $payable, $note, $totalCents, $paidCents, $unpaidCents, $wip): int {
         $b = farm_wip_lock($pdo, $batchId);
         if ($date < (string)$b['startdate']) {
-            throw new FarmFail('The cost date cannot be before the batch start date (' . $b['startdate'] . ').', 'wc-date');
+            throw new FarmFail('The running cost date cannot be before the batch start date (' . $b['startdate'] . ').', 'wc-date');
         }
         $pdo->prepare('INSERT INTO workinprocesscosts (workinprocessbatchid, payee, description, amount, paidamount, costdate, wipaccountid, paidfromaccountid, payableaccountid, note)
             VALUES (:b, :p, :d, :a, :pa, :cd, :w, :f, :y, :n)')->execute([
@@ -2139,7 +2140,7 @@ function farm_wip_cost_save(PDO $pdo): array
         if ($unpaidCents > 0) {
             $lines[] = [$payable, 0, $unpaidCents];
         }
-        farm_wip_journal($pdo, 'wipcost', $costId, $date, "WIP-$batchId cost #$costId $payee - $desc", $totalCents, $lines);
+        farm_wip_journal($pdo, 'wipcost', $costId, $date, "WIP-$batchId running cost #$costId $payee - $desc", $totalCents, $lines);
 
         if ($paidCents > 0) {
             $pdo->prepare('SELECT accountid FROM accounts WHERE accountid = :a FOR UPDATE')->execute(['a' => $paidFrom]);
@@ -2147,12 +2148,12 @@ function farm_wip_cost_save(PDO $pdo): array
                 throw new FarmFail('Not enough money in the paid-from account.', 'wc-paidfrom');
             }
         }
-        farm_log($pdo, 'Add', "Work in Process cost added: WIP-$batchId $payee " . farm_money($totalCents));
+        farm_log($pdo, 'Add', "Work in Process running cost added: WIP-$batchId $payee " . farm_money($totalCents));
 
         return $costId;
     });
 
-    return ['success' => true, 'message' => 'Cost added to WIP-' . $batchId . ' successfully.', 'id' => $id];
+    return ['success' => true, 'message' => 'Running cost added to WIP-' . $batchId . ' successfully.', 'id' => $id];
 }
 
 /** Remove a cost line from an open batch together with its journal entry. */
@@ -2164,22 +2165,22 @@ function farm_wip_cost_delete(PDO $pdo): array
         $st->execute(['i' => $id]);
         $batchId = $st->fetchColumn();
         if ($batchId === false) {
-            throw new FarmFail('Cost line not found. Refresh the page.', '');
+            throw new FarmFail('Running cost line not found. Refresh the page.', '');
         }
         farm_wip_lock($pdo, (int)$batchId);
         $st = $pdo->prepare('SELECT payee, amount FROM workinprocesscosts WHERE workinprocesscostid = :i FOR UPDATE');
         $st->execute(['i' => $id]);
         $row = $st->fetch(PDO::FETCH_ASSOC);
         if ($row === false) {
-            throw new FarmFail('Cost line not found. Refresh the page.', '');
+            throw new FarmFail('Running cost line not found. Refresh the page.', '');
         }
         farm_journal_delete($pdo, $id, 'wipcost');
         $pdo->prepare('DELETE FROM workinprocesscosts WHERE workinprocesscostid = :i')->execute(['i' => $id]);
         farm_wip_check_remaining($pdo, (int)$batchId);
-        farm_log($pdo, 'Delete', "Work in Process cost removed: WIP-$batchId {$row['payee']} " . farm_dec($row['amount']));
+        farm_log($pdo, 'Delete', "Work in Process running cost removed: WIP-$batchId {$row['payee']} " . farm_dec($row['amount']));
     });
 
-    return ['success' => true, 'message' => 'Cost line removed.'];
+    return ['success' => true, 'message' => 'Running cost line removed.'];
 }
 
 /** Quick add of a finished good (name + unit) for the transfer form. */
@@ -3605,6 +3606,174 @@ function farm_fga_delete(PDO $pdo): array
     return ['success' => true, 'message' => 'Finished goods adjustment #' . $id . ' deleted.'];
 }
 
+/* ---------- Finished goods expenses (table fgexpenses, journal sourcetype 'fgexpense') ---------- */
+
+/** Read and validate the posted expense. Totals are computed here, never trusted from the browser. */
+function farm_fge_input(PDO $pdo): array
+{
+    $date     = trim((string)($_POST['expensedate'] ?? ''));
+    $payee    = trim((string)($_POST['payee'] ?? ''));
+    $desc     = trim((string)($_POST['description'] ?? ''));
+    $amount   = trim((string)($_POST['amount'] ?? ''));
+    $paidRaw  = trim((string)($_POST['paidamount'] ?? ''));
+    $paidRaw  = $paidRaw === '' ? '0' : $paidRaw;
+    $expAcc   = (int)($_POST['expenseaccountid'] ?? 0);
+    $paidFrom = (int)($_POST['paidfromaccountid'] ?? 0);
+    $payable  = (int)($_POST['payableaccountid'] ?? 0);
+    $note     = trim((string)($_POST['note'] ?? ''));
+
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid expense date is required.', 'fge-date');
+    }
+    if ($payee === '' || mb_strlen($payee) > 150) {
+        throw new FarmFail('Payee is required (maximum 150 characters).', 'fge-payee');
+    }
+    if ($desc === '' || mb_strlen($desc) > 255) {
+        throw new FarmFail('Description is required (maximum 255 characters).', 'fge-description');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $amount) || (float)$amount <= 0) {
+        throw new FarmFail('Amount must be above 0 (up to 2 decimals).', 'fge-amount');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $paidRaw)) {
+        throw new FarmFail('Paid Amount must be 0 or more with up to 2 decimals.', 'fge-paid');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'fge-note');
+    }
+    $accounts = farm_accounts($pdo);
+    if (!isset($accounts['loss'][$expAcc])) {
+        throw new FarmFail('Select the expense account.', 'fge-expense');
+    }
+    $totalCents = farm_cents($amount);
+    $paidCents  = farm_cents($paidRaw);
+    if ($paidCents > $totalCents) {
+        throw new FarmFail('Paid Amount cannot be above the Amount.', 'fge-paid');
+    }
+    $unpaidCents = $totalCents - $paidCents;
+    if ($paidCents > 0 && !isset($accounts['paidfrom'][$paidFrom])) {
+        throw new FarmFail('Select the account the payment came from.', 'fge-paidfrom');
+    }
+    if ($unpaidCents > 0 && !isset($accounts['payable'][$payable])) {
+        throw new FarmFail('Select the payable account for the unpaid part.', 'fge-payable');
+    }
+
+    return [
+        'date' => $date, 'payee' => $payee, 'desc' => $desc, 'note' => $note, 'expAcc' => $expAcc,
+        'totalCents' => $totalCents, 'paidCents' => $paidCents, 'unpaidCents' => $unpaidCents,
+        'paidFromId' => $paidCents > 0 ? $paidFrom : null,
+        'payableId'  => $unpaidCents > 0 ? $payable : null,
+    ];
+}
+
+/** Write one expense and its journal entry in one transaction. $editId = 0 creates, $editId > 0 replaces. */
+function farm_fge_write(PDO $pdo, array $d, int $editId): int
+{
+    return (int)farm_run($pdo, static function () use ($pdo, $d, $editId): int {
+        $row = [
+            'd' => $d['date'], 'p' => $d['payee'], 'x' => $d['desc'], 'a' => farm_money($d['totalCents']), 'pa' => farm_money($d['paidCents']),
+            'e' => $d['expAcc'], 'f' => $d['paidFromId'], 'y' => $d['payableId'], 'n' => $d['note'] === '' ? null : $d['note'],
+        ];
+        if ($editId > 0) {
+            $st = $pdo->prepare('SELECT fgexpenseid FROM fgexpenses WHERE fgexpenseid = :i FOR UPDATE');
+            $st->execute(['i' => $editId]);
+            if ($st->fetchColumn() === false) {
+                throw new FarmFail('Expense not found. Refresh the page.', '');
+            }
+            $pdo->prepare('UPDATE fgexpenses SET expensedate = :d, payee = :p, description = :x, amount = :a, paidamount = :pa,
+                expenseaccountid = :e, paidfromaccountid = :f, payableaccountid = :y, note = :n WHERE fgexpenseid = :i')->execute($row + ['i' => $editId]);
+            farm_journal_delete($pdo, $editId, 'fgexpense');
+            $id = $editId;
+        } else {
+            $pdo->prepare('INSERT INTO fgexpenses (expensedate, payee, description, amount, paidamount, expenseaccountid, paidfromaccountid, payableaccountid, note)
+                VALUES (:d, :p, :x, :a, :pa, :e, :f, :y, :n)')->execute($row);
+            $id = (int)$pdo->lastInsertId();
+        }
+
+        // Journal: Dr Expense, Cr paid-from (paid part), Cr payable (unpaid part)
+        $lines = [[$d['expAcc'], $d['totalCents'], 0]];
+        if ($d['paidCents'] > 0) {
+            $lines[] = [(int)$d['paidFromId'], 0, $d['paidCents']];
+        }
+        if ($d['unpaidCents'] > 0) {
+            $lines[] = [(int)$d['payableId'], 0, $d['unpaidCents']];
+        }
+        farm_wip_journal($pdo, 'fgexpense', $id, $d['date'], "Finished goods expense #$id {$d['payee']} - {$d['desc']}", $d['totalCents'], $lines);
+
+        if ($d['paidCents'] > 0) {
+            $pdo->prepare('SELECT accountid FROM accounts WHERE accountid = :a FOR UPDATE')->execute(['a' => $d['paidFromId']]);
+            if (farm_balance($pdo, (int)$d['paidFromId']) < 0) {
+                throw new FarmFail('Not enough money in the paid-from account.', 'fge-paidfrom');
+            }
+        }
+        farm_log($pdo, $editId > 0 ? 'Update' : 'Add', ($editId > 0 ? 'Finished goods expense updated' : 'Finished goods expense added') . ": #$id {$d['payee']} " . farm_money($d['totalCents']));
+
+        return $id;
+    });
+}
+
+function farm_fge_save(PDO $pdo): array
+{
+    $id    = max(0, (int)($_POST['id'] ?? 0));
+    $newId = farm_fge_write($pdo, farm_fge_input($pdo), $id);
+
+    return ['success' => true, 'message' => 'Finished goods expense #' . $newId . ($id > 0 ? ' updated' : ' saved') . ' successfully.', 'id' => $newId];
+}
+
+function farm_fge_list(PDO $pdo): array
+{
+    $rows = $pdo->query('SELECT e.fgexpenseid AS id, e.expensedate, e.payee, e.description, COALESCE(a.accountname, \'\') AS accountname, e.amount, e.paidamount
+        FROM fgexpenses e LEFT JOIN accounts a ON a.accountid = e.expenseaccountid
+        ORDER BY e.expensedate DESC, e.fgexpenseid DESC')->fetchAll(PDO::FETCH_ASSOC);
+    $out = [];
+    foreach ($rows as $r) {
+        $total = farm_cents($r['amount']);
+        $paid  = farm_cents($r['paidamount']);
+        $out[] = [
+            'id' => (int)$r['id'], 'expensedate' => (string)$r['expensedate'], 'payee' => (string)$r['payee'], 'description' => (string)$r['description'],
+            'account' => (string)$r['accountname'], 'total' => farm_money($total), 'paid' => farm_money($paid),
+            'balance' => farm_money(max(0, $total - $paid)), 'status' => farm_status($total, $paid),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function farm_fge_get(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    $st = $pdo->prepare('SELECT fgexpenseid, expensedate, payee, description, amount, paidamount, expenseaccountid, paidfromaccountid, payableaccountid, note
+        FROM fgexpenses WHERE fgexpenseid = :i');
+    $st->execute(['i' => $id]);
+    $e = $st->fetch(PDO::FETCH_ASSOC);
+    if ($e === false) {
+        throw new FarmFail('Expense not found. Refresh the page.', '');
+    }
+
+    return ['success' => true, 'data' => [
+        'id' => (int)$e['fgexpenseid'], 'expensedate' => (string)$e['expensedate'], 'payee' => (string)$e['payee'], 'description' => (string)$e['description'],
+        'amount' => farm_dec($e['amount']), 'paidamount' => farm_dec($e['paidamount']), 'expenseaccountid' => (int)$e['expenseaccountid'],
+        'paidfromaccountid' => (int)($e['paidfromaccountid'] ?? 0), 'payableaccountid' => (int)($e['payableaccountid'] ?? 0), 'note' => (string)($e['note'] ?? ''),
+    ]];
+}
+
+function farm_fge_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    farm_run($pdo, static function () use ($pdo, $id): void {
+        $st = $pdo->prepare('SELECT payee, amount FROM fgexpenses WHERE fgexpenseid = :i FOR UPDATE');
+        $st->execute(['i' => $id]);
+        $e = $st->fetch(PDO::FETCH_ASSOC);
+        if ($e === false) {
+            throw new FarmFail('Expense not found. Refresh the page.', '');
+        }
+        farm_journal_delete($pdo, $id, 'fgexpense');
+        $pdo->prepare('DELETE FROM fgexpenses WHERE fgexpenseid = :i')->execute(['i' => $id]);
+        farm_log($pdo, 'Delete', "Finished goods expense deleted: #$id {$e['payee']} " . farm_dec($e['amount']));
+    });
+
+    return ['success' => true, 'message' => 'Finished goods expense #' . $id . ' deleted.'];
+}
+
 /* ---------- Payment list (Paid From / Receive In): administrator default + user stars, saved in the database ---------- */
 
 function farm_paylist_user(): int
@@ -3950,6 +4119,10 @@ function farm_handle_post(): never
             'fgadjget'         => farm_fga_get($pdo),
             'fgadjsave'        => farm_fga_save($pdo),
             'fgadjdelete'      => farm_fga_delete($pdo),
+            'fgexpensesave'    => farm_fge_save($pdo),
+            'fgexpenseslist'   => farm_fge_list($pdo),
+            'fgexpenseget'     => farm_fge_get($pdo),
+            'fgexpensedelete'  => farm_fge_delete($pdo),
             'itemmovelookups'  => farm_move_lookups($pdo),
             'itemmovesave'     => farm_move_save($pdo),
             default            => ['success' => false, 'message' => 'Unknown action.'],
@@ -4048,7 +4221,7 @@ $farmTabs['rm']['extras'] = array_map(static fn (array $r): array => [
 // Work in Process table rows (one value per field, same order as the fields), the id of each row, the costs of each batch
 // (view workinprocesssummary: materials, other costs, total) and its Status badge
 $wipRows = $pdo->query('SELECT b.workinprocessbatchid, b.batchname, b.startdate, b.enddate, b.expectedoutput, b.unit, b.status, b.note,
-        COALESCE(s.materialscost, 0) AS materialscost, COALESCE(s.othercosts, 0) AS othercosts, COALESCE(s.totalcost, 0) AS totalcost, COALESCE(w.tcost, 0) AS transferredcost, COALESCE(w.tqty, 0) AS transferredqty
+        COALESCE(s.materialscost, 0) AS materialscost, COALESCE(s.runningcosts, 0) AS runningcosts, COALESCE(s.totalcost, 0) AS totalcost, COALESCE(w.tcost, 0) AS transferredcost, COALESCE(w.tqty, 0) AS transferredqty
     FROM workinprocessbatches b
     LEFT JOIN workinprocesssummary s ON s.workinprocessbatchid = b.workinprocessbatchid
     LEFT JOIN (SELECT workinprocessbatchid, SUM(totalcost) AS tcost, SUM(quantity) AS tqty
@@ -4060,7 +4233,7 @@ $farmTabs['wp']['rows']   = array_map(static fn (array $r): array => [
 $farmTabs['wp']['ids']    = array_map('intval', array_column($wipRows, 'workinprocessbatchid'));
 $farmTabs['wp']['extras'] = array_map(static fn (array $r): array => [
     [(float)$r['materialscost'], '$' . number_format((float)$r['materialscost'], 2)],
-    [(float)$r['othercosts'],    '$' . number_format((float)$r['othercosts'], 2)],
+    [(float)$r['runningcosts'],    '$' . number_format((float)$r['runningcosts'], 2)],
     [(float)$r['totalcost'],     '$' . number_format((float)$r['totalcost'], 2)],
     [(float)$r['transferredcost'], '$' . number_format((float)$r['transferredcost'], 2)],
     [(farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, '$' . number_format((farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, 2)],
@@ -4878,7 +5051,7 @@ foreach ($wbGoods as $g) {
     $wbGoodOpts .= '<option value="' . (int)$g['finishedgoodid'] . '" data-unit="' . dt_e($g['unit']) . '">' . dt_e($g['finishedgoodname']) . '</option>';
 }
 ?>
-<!-- ===================== Work in Process batch modal: materials, other costs, transfers, close ===================== -->
+<!-- ===================== Work in Process batch modal: materials, running costs, transfers, close ===================== -->
 <div class="modal fade" id="modal-wb" tabindex="-1" role="dialog" aria-labelledby="wbTitle" aria-hidden="true">
   <div class="modal-dialog modal-xl modal-dialog-centered modal-dialog-scrollable" role="document">
     <div class="modal-content">
@@ -4890,7 +5063,7 @@ foreach ($wbGoods as $g) {
         <p class="design-note mb-2" id="wbInfo"></p>
         <div class="wb-sum">
           <div class="wb-box"><div class="lbl">Materials Cost</div><div class="val" id="wbSumMat">$0.00</div></div>
-          <div class="wb-box"><div class="lbl">Other Costs</div><div class="val" id="wbSumCost">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Running Costs</div><div class="val" id="wbSumCost">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Total Cost</div><div class="val" id="wbSumTotal">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Transferred</div><div class="val" id="wbSumTrf">$0.00</div></div>
           <div class="wb-box warn"><div class="lbl">Cost Left in WIP</div><div class="val" id="wbSumRem">$0.00</div></div>
@@ -4899,7 +5072,7 @@ foreach ($wbGoods as $g) {
 
         <ul class="nav nav-tabs" id="wbTabs" role="tablist">
           <li class="nav-item"><a class="nav-link active" data-toggle="tab" href="#wbPaneMat" role="tab" aria-selected="true"><i class="fas fa-seedling mr-1" aria-hidden="true"></i>Materials Used</a></li>
-          <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneCost" role="tab" aria-selected="false"><i class="fas fa-coins mr-1" aria-hidden="true"></i>Other Costs</a></li>
+          <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneCost" role="tab" aria-selected="false"><i class="fas fa-coins mr-1" aria-hidden="true"></i>Running Costs</a></li>
           <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneTrf" role="tab" aria-selected="false"><i class="fas fa-box-open mr-1" aria-hidden="true"></i>Transfers to Finished Goods</a></li>
         </ul>
 
@@ -4952,11 +5125,11 @@ foreach ($wbGoods as $g) {
             </div>
           </div>
 
-          <!-- ===== Other costs ===== -->
+          <!-- ===== Running costs ===== -->
           <div class="tab-pane fade" id="wbPaneCost" role="tabpanel">
-            <div class="mb-2 wb-open-only"><button type="button" class="btn btn-success btn-sm" id="wbCostAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Cost</button></div>
+            <div class="mb-2 wb-open-only"><button type="button" class="btn btn-success btn-sm" id="wbCostAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Running Cost</button></div>
             <div class="rmp-panel wb-panel" id="wbCostPanel" hidden>
-              <div class="rmp-panel-title">Add a cost to this batch (labour, transport, other)</div>
+              <div class="rmp-panel-title">Add a running cost to this batch (labour, transport, other)</div>
               <div class="form-row">
                 <div class="form-group col-md-4">
                   <label for="wc-payee">Payee <span class="req">*</span></label>
@@ -5780,6 +5953,158 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
         <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
       </div>
     </form>
+  </div>
+</div>
+
+<style nonce="<?= $n ?>">
+#fgeTable { width: 100% !important; font-size: 14px; }
+#fgeTable thead th { background: var(--surface); color: var(--heading); border-bottom: 1px solid var(--line); white-space: normal; font-weight: 600; }
+#fgeTable td { vertical-align: middle; padding: .5rem .4rem; }
+#fgeTable td:last-child { white-space: nowrap; font-size: 0; text-align: center; }
+#fgeTable td:last-child .act-btn { font-size: 13px; width: 28px; height: 28px; padding: 0; margin: 0 1px; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; }
+#fgeTable th.px-fge-act { width: 80px !important; }
+#fge-balance { background: var(--surface); font-weight: 600; text-align: right; }
+#fge-amount, #fge-paid { text-align: right; }
+</style>
+
+<!-- ===================== Finished Goods: Expenses list modal ===================== -->
+<div class="modal fade" id="fgeListModal" tabindex="-1" role="dialog" aria-labelledby="fgeListTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-xl modal-dialog-scrollable" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgeListTitle">Finished Goods Expenses</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-3">
+          <button type="button" class="btn btn-primary btn-sm" id="fgeNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Expense</button>
+          <span class="design-note ml-2">Journal: Debit the expense account, Credit cash or bank (paid part) and/or the payable account (unpaid part).</span>
+        </div>
+        <table id="fgeTable" class="table table-hover table-bordered">
+          <thead>
+            <tr>
+              <th class="px60">#</th>
+              <th class="px120">Date</th>
+              <th>Payee</th>
+              <th>Description</th>
+              <th>Expense Account</th>
+              <th class="px120">Amount</th>
+              <th class="px120">Paid</th>
+              <th class="px120">Balance due</th>
+              <th class="px120">Stage</th>
+              <th class="px-fge-act text-center">Action</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: Expense modal (new and edit) ===================== -->
+<div class="modal fade" id="modal-fge" tabindex="-1" role="dialog" aria-labelledby="modalTitle-fge" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable" role="document">
+    <form class="modal-content" id="form-fge" novalidate autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalTitle-fge">New Finished Goods Expense</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="form-group col-md-4">
+            <label for="fge-date">Date <span class="req">*</span></label>
+            <input type="date" class="form-control" id="fge-date" required>
+            <div class="invalid-feedback">A valid date is required.</div>
+          </div>
+          <div class="form-group col-md-8">
+            <label for="fge-payee">Payee <span class="req">*</span></label>
+            <input type="text" class="form-control" id="fge-payee" maxlength="150" required>
+            <div class="invalid-feedback">Payee is required.</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="fge-description">Description <span class="req">*</span></label>
+            <input type="text" class="form-control" id="fge-description" maxlength="255" placeholder="e.g. Transport, Packaging, Labour" required>
+            <div class="invalid-feedback">Description is required.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="fge-expense">Expense Account <span class="req">*</span> <span class="badge rmp-dr">Debit</span></label>
+            <select class="form-control" id="fge-expense" required><?= dt_rmp_opts($farmAccounts['loss'], 'Select expense account') ?></select>
+            <div class="invalid-feedback">Expense Account is required.</div>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-3">
+            <label for="fge-amount">Amount <span class="req">*</span></label>
+            <input type="number" class="form-control" id="fge-amount" min="0" max="999999999.99" step="0.01" inputmode="decimal">
+            <div class="invalid-feedback">Amount must be above 0.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fge-paid">Paid Amount</label>
+            <input type="number" class="form-control" id="fge-paid" min="0" max="999999999.99" step="0.01" inputmode="decimal" value="0.00">
+            <div class="invalid-feedback">Paid Amount cannot be below 0 or above the Amount.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fge-paidfrom">Paid From Account <span class="badge rmp-cr">Credit</span></label>
+            <select class="form-control" id="fge-paidfrom"><?= dt_rmp_opts($rmpPaidFrom, 'Select account') ?></select>
+            <div class="invalid-feedback">Paid From Account is required when the paid amount is above 0.</div>
+          </div>
+          <div class="form-group col-md-3">
+            <label for="fge-balance">Balance (Unpaid)</label>
+            <input type="text" class="form-control" id="fge-balance" value="0.00" readonly tabindex="-1">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group col-md-6">
+            <label for="fge-payable">Payable Account (for the unpaid part) <span class="badge rmp-cr">Credit</span></label>
+            <select class="form-control" id="fge-payable"><?= dt_rmp_opts($rmpPayable, 'Select account') ?></select>
+            <div class="invalid-feedback">Payable Account is required when a balance remains.</div>
+          </div>
+          <div class="form-group col-md-6">
+            <label for="fge-note">Note</label>
+            <input type="text" class="form-control" id="fge-note" maxlength="255">
+          </div>
+        </div>
+
+        <h3 class="rmp-section">Journal Entry Preview</h3>
+        <div class="table-scroll">
+          <table class="table table-bordered table-sm rmp-journal">
+            <thead><tr><th>Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+            <tbody id="fgeJournal"></tbody>
+            <tfoot><tr><th>Total</th><th class="text-right" id="fge-dr-total">0.00</th><th class="text-right" id="fge-cr-total">0.00</th></tr></tfoot>
+          </table>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-success btn-sm" id="fgeSubmit"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+        <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ===================== Finished Goods: delete expense modal ===================== -->
+<div class="modal fade" id="fgeDeleteModal" tabindex="-1" role="dialog" aria-labelledby="fgeDeleteTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered" role="document">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="fgeDeleteTitle">Delete Expense</h5>
+        <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+      </div>
+      <div class="modal-body">
+        <p>Delete expense <b id="feNo"></b> (<b id="fePayee"></b>)? This cannot be undone.</p>
+        <p class="helper-line mt-2">Its journal entry is removed.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmFgeDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Cancel</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -7048,7 +7373,7 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
     adjRender();
 })();
 </script>
-<!-- ===================== Work in Process batch screen: materials, other costs, transfers, close ===================== -->
+<!-- ===================== Work in Process batch screen: materials, running costs, transfers, close ===================== -->
 <script nonce="<?= $n ?>">
 (function () {
     'use strict';
@@ -7090,7 +7415,7 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
         });
 
         var $c = $('#wbCostBody').empty();
-        if (!d.costs.length) { emptyRow($c, 8, 'No other costs yet'); }
+        if (!d.costs.length) { emptyRow($c, 8, 'No running costs yet'); }
         $.each(d.costs, function (i, r) {
             $c.append($('<tr>').append(cell(i + 1), cell(r.date, 'text-nowrap'), cell(r.payee), cell(r.description), cell(fmMoney(r.amount), 'text-right'),
                 cell(fmMoney(r.paid), 'text-right'), cell(fmMoney(r.balance), 'text-right'),
@@ -7222,7 +7547,7 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
         }, '#wbMatPanel');
     });
 
-    /* ---------- Other costs ---------- */
+    /* ---------- Running costs ---------- */
     function wcRecalc() {
         var a = num($('#wc-amount').val()), p = num($('#wc-paid').val());
         $('#wc-balance').val(r2(a - p).toFixed(2));
@@ -7364,7 +7689,7 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
         });
     }
     $('#wbMatBody').on('click', '.wb-del-mat', function () { removeLine('wipmatdelete', $(this).attr('data-id'), 'Remove this raw material line? The stock goes back and its journal entry is removed.'); });
-    $('#wbCostBody').on('click', '.wb-del-cost', function () { removeLine('wipcostdelete', $(this).attr('data-id'), 'Remove this cost line? Its journal entry is removed.'); });
+    $('#wbCostBody').on('click', '.wb-del-cost', function () { removeLine('wipcostdelete', $(this).attr('data-id'), 'Remove this running cost line? Its journal entry is removed.'); });
     $('#wbTrfBody').on('click', '.wb-del-trf', function () { removeLine('wiptransferdelete', $(this).attr('data-id'), 'Delete this transfer? The finished goods stock goes back and its journal entry is removed.'); });
 
     $('#wbClose').on('click', function () {
@@ -8890,6 +9215,217 @@ function fgDelete($btn) {
 
     // Work in Process cost panel opens without a modal event
     $('#wbCostAdd').on('click', function () { CFG2[3].touched = false; });
+})();
+</script>
+<script nonce="<?= $n ?>">
+/* ===================== Finished Goods: expenses (list, new, edit, delete) ===================== */
+(function () {
+    'use strict';
+    var editId = 0, back = '', opening = false, listDT = null, touched = false, auto = false;
+    var del = { id: 0, back: '', busy: false };
+
+    function cents(v) { return Math.round((parseFloat(v) || 0) * 100); }
+    function m2(c) { return (c / 100).toFixed(2); }
+    function nm(sel, ph) { return sel.value ? sel.options[sel.selectedIndex].text : ph; }
+
+    /* ---------- Journal preview and totals ---------- */
+    function render() {
+        var $b = $('#fgeJournal').empty(), dr = 0, cr = 0;
+        var total = cents($('#fge-amount').val()), paid = cents($('#fge-paid').val()), unpaid = total - paid;
+        function row(n, d, c) {
+            $b.append($('<tr>').append(
+                $('<td>').toggleClass('rmp-credit-name', c > 0).text(n),
+                $('<td class="text-right">').text(d > 0 ? m2(d) : ''),
+                $('<td class="text-right">').text(c > 0 ? m2(c) : '')
+            ));
+            dr += d; cr += c;
+        }
+        if (total <= 0) {
+            $b.append($('<tr>').append($('<td colspan="3">').text('Enter the amount to see the entry.')));
+        } else if (paid < 0 || unpaid < 0) {
+            $b.append($('<tr>').append($('<td colspan="3" class="text-danger">').text('Paid Amount cannot be below 0 or above the Amount.')));
+        } else {
+            row(nm($('#fge-expense')[0], 'Expense account not selected'), total, 0);
+            if (paid > 0)   { row(nm($('#fge-paidfrom')[0], 'Account not selected'), 0, paid); }
+            if (unpaid > 0) { row(nm($('#fge-payable')[0], 'Account not selected'), 0, unpaid); }
+        }
+        $('#fge-dr-total').text(m2(dr));
+        $('#fge-cr-total').text(m2(cr));
+    }
+    function recalc() {
+        var a = parseFloat($('#fge-amount').val()) || 0;
+        if (!touched) { auto = true; $('#fge-paid').val(a.toFixed(2)); auto = false; }   // paid = amount until the user types in Paid
+        var p = parseFloat($('#fge-paid').val()) || 0;
+        $('#fge-balance').val((Math.round((a - p) * 100) / 100).toFixed(2));
+        render();
+    }
+
+    $('#fge-amount').on('input change', recalc);
+    $('#fge-paid').on('input change', function () { if (!auto) { touched = true; } recalc(); });
+    $('#fge-expense, #fge-paidfrom, #fge-payable').on('change', render);
+    $('#form-fge').on('input change', '.form-control', function () { $(this).removeClass('is-invalid'); });
+
+    function resetForm() {
+        touched = false;
+        $('#form-fge')[0].reset();
+        $('#form-fge .is-invalid').removeClass('is-invalid');
+        $('#fge-paid').val('0.00');
+        recalc();
+    }
+
+    /* ---------- Open: new and edit ---------- */
+    function openNew(b) {
+        editId = 0; back = b || '';
+        resetForm();
+        $('#modalTitle-fge').text('New Finished Goods Expense');
+        $('#fge-date').val(rmpToday());
+        gotoModal('#modal-fge');
+    }
+    function openEdit(id, b) {
+        if (opening) { return; }
+        opening = true;
+        farmPost({ action: 'fgexpenseget', id: id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            var e = res.data;
+            editId = id; back = b || '';
+            resetForm();
+            touched = true;                                   // keep the saved paid amount
+            $('#modalTitle-fge').text('Edit Finished Goods Expense #' + id);
+            $('#fge-date').val(e.expensedate);
+            $('#fge-payee').val(e.payee);
+            $('#fge-description').val(e.description);
+            rmpSet($('#fge-expense'), e.expenseaccountid);
+            $('#fge-amount').val(e.amount);
+            $('#fge-paid').val(e.paidamount);
+            rmpSet($('#fge-paidfrom'), e.paidfromaccountid);
+            rmpSet($('#fge-payable'), e.payableaccountid);
+            $('#fge-note').val(e.note);
+            recalc();
+            gotoModal('#modal-fge');
+        }).always(function () { opening = false; });
+    }
+
+    // Closed or cancelled: back to the list (moving to another modal is handled by gotoModal)
+    $('#modal-fge').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var b = back;
+        back = '';
+        if (b) { $(b).modal('show'); }
+    });
+
+    /* ---------- Save ---------- */
+    $('#form-fge').on('submit', function (e) {
+        e.preventDefault();
+        var ok = true, first = null;
+        function bad($el) { $el.addClass('is-invalid'); if (!first) { first = $el; } ok = false; }
+        $(this).find('.is-invalid').removeClass('is-invalid');
+
+        if ($('#fge-date').val() === '')                  { bad($('#fge-date')); }
+        if ($.trim($('#fge-payee').val()) === '')         { bad($('#fge-payee')); }
+        if ($.trim($('#fge-description').val()) === '')   { bad($('#fge-description')); }
+        if ($('#fge-expense').val() === '')               { bad($('#fge-expense')); }
+        var a = parseFloat($('#fge-amount').val()), p = parseFloat($('#fge-paid').val());
+        if (!(a > 0)) { bad($('#fge-amount')); }
+        else if (isNaN(p) || p < 0 || p > a) { bad($('#fge-paid')); }
+        else {
+            if (p > 0 && $('#fge-paidfrom').val() === '')       { bad($('#fge-paidfrom')); }
+            if (a - p > 0 && $('#fge-payable').val() === '')    { bad($('#fge-payable')); }
+        }
+        if (!ok) { first.trigger('focus'); toastr.warning('Please correct the highlighted fields.'); return; }
+
+        var $btn = $('#fgeSubmit').prop('disabled', true);
+        farmPost({
+            action: 'fgexpensesave', id: editId, expensedate: $('#fge-date').val(), payee: $.trim($('#fge-payee').val()),
+            description: $.trim($('#fge-description').val()), expenseaccountid: $('#fge-expense').val(),
+            amount: $('#fge-amount').val(), paidamount: $('#fge-paid').val(),
+            paidfromaccountid: $('#fge-paidfrom').val(), payableaccountid: $('#fge-payable').val(), note: $.trim($('#fge-note').val())
+        }).done(function (res) {
+            if (!res.success) {
+                if (res.field && $('#' + res.field).length) { $('#' + res.field).addClass('is-invalid').trigger('focus'); }
+                toastr.error(res.message);
+                return;
+            }
+            toastr.success(res.message);
+            $('#modal-fge').modal('hide');                    // the hidden handler returns to the list
+        }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ---------- List ---------- */
+    function actions(row) {
+        var n = Number(row.id);
+        return '<button type="button" class="btn btn-secondary act-btn btn-fge-edit" data-id="' + n + '" title="Edit expense" aria-label="Edit expense #' + n + '"><i class="fas fa-edit" aria-hidden="true"></i></button>' +
+               '<button type="button" class="btn btn-danger act-btn btn-fge-del" data-id="' + n + '" title="Delete expense" aria-label="Delete expense #' + n + '"><i class="fas fa-trash" aria-hidden="true"></i></button>';
+    }
+    function initList() {
+        var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7, 8], orthogonal: 'export' };
+        listDT = $('#fgeTable').DataTable({
+            ajax: {
+                url: 'farms.php', type: 'POST',
+                data: function (d) { d.action = 'fgexpenseslist'; d.csrf_token = CSRF; },
+                cache: false, dataSrc: 'data',
+                error: function (xhr) { toastr.error('The expenses list could not be loaded (HTTP ' + (xhr && xhr.status) + ').'); }
+            },
+            columns: [
+                { data: 'id' },
+                { data: 'expensedate', className: 'text-nowrap' },
+                { data: 'payee', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: 'description', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                { data: 'account', render: function (d, type) { return type === 'display' ? esc(d) : d; } },
+                moneyCol('total'), moneyCol('paid'), moneyCol('balance'),
+                { data: 'status', render: function (d, type) { return type === 'display' ? '<span class="badge ' + statusCls(d) + '">' + esc(d) + '</span>' : d; } },
+                { data: null, orderable: false, searchable: false, className: 'text-center text-nowrap', render: function (d, type, row) { return actions(row); } }
+            ],
+            order: [[0, 'desc']],
+            pageLength: 10,
+            lengthMenu: [[10, 25, 50, 100, -1], [10, 25, 50, 100, 'All']],
+            dom: "<'dt-top'<'dt-len'l><'dt-btns'B><'dt-find'f>>" + "<'table-scroll'tr>" + "<'row mt-2'<'col-md-5'i><'col-md-7'p>>",
+            buttons: [
+                { extend: 'copyHtml5',  className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-copy"></i> Copy',        title: 'Finished Goods Expenses', exportOptions: exp },
+                { extend: 'csvHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-csv"></i> CSV',     filename: 'Finished-Goods-Expenses', exportOptions: exp },
+                { extend: 'excelHtml5', className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-excel"></i> Excel', title: 'Finished Goods Expenses', filename: 'Finished-Goods-Expenses', exportOptions: exp },
+                { extend: 'pdfHtml5',   className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-file-pdf"></i> PDF',     title: 'Finished Goods Expenses', filename: 'Finished-Goods-Expenses', orientation: 'landscape', exportOptions: exp },
+                { extend: 'print',      className: 'btn btn-secondary btn-sm', text: '<i class="fas fa-print"></i> Print',      title: 'Finished Goods Expenses', exportOptions: exp }
+            ],
+            language: { search: 'Search:', searchPlaceholder: 'Search expenses...', emptyTable: 'No expenses found' }
+        });
+    }
+
+    $('#fgExpenses').on('click', function () { $('#fgeListModal').modal('show'); });
+    $('#fgeListModal').on('shown.bs.modal', function () {
+        if (!listDT) { initList(); return; }
+        listDT.ajax.reload(null, false);
+        listDT.columns.adjust();
+    });
+    $('#fgeNew').on('click', function () { openNew('#fgeListModal'); });
+    $('#fgeTable tbody').on('click', '.btn-fge-edit', function () { openEdit(Number($(this).attr('data-id')), '#fgeListModal'); });
+    $('#fgeTable tbody').on('click', '.btn-fge-del', function () {
+        var d = listDT.row($(this).closest('tr')).data();
+        del = { id: Number(d.id), back: '#fgeListModal', busy: false };
+        $('#feNo').text('#' + d.id);
+        $('#fePayee').text(d.payee + ' - ' + d.description);
+        gotoModal('#fgeDeleteModal');
+    });
+
+    /* ---------- Delete ---------- */
+    $('#fgeDeleteModal').on('hidden.bs.modal', function () {
+        if (navigating) { return; }
+        var t = del.back;
+        del.id = 0;
+        if (t) { $(t).modal('show'); }
+    });
+    $('#btnConfirmFgeDelete').on('click', function () {
+        if (del.busy || !del.id) { return; }
+        del.busy = true;
+        var $btn = $(this).prop('disabled', true);
+        farmPost({ action: 'fgexpensedelete', id: del.id }).done(function (res) {
+            if (res.success) { toastr.success(res.message); } else { toastr.error(res.message); }
+            $('#fgeDeleteModal').modal('hide');               // the hidden handler returns to the list, which reloads
+        }).fail(function () {
+            $('#fgeDeleteModal').modal('hide');
+        }).always(function () { del.busy = false; $btn.prop('disabled', false); });
+    });
+
+    render();
 })();
 </script>
 </body>
