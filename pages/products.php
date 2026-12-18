@@ -10825,5 +10825,61 @@ $n         = dt_n();
     });
 })();
 </script>
+<!-- ===================== Auto-fill Paid Amount with the total (editable) ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var touched = { pu: false, sa: false };
+
+    function plain(m) { return (m / 100n).toString() + '.' + (m % 100n).toString().padStart(2, '0'); }
+
+    /* The user typed in a Paid field: keep his value from now on.
+       Capture phase on document, so this runs BEFORE the old input handlers call the recalculation. */
+    document.addEventListener('input', function (e) {
+        if (!e.target) { return; }
+        if (e.target.id === 'puPaid') { touched.pu = true; }
+        if (e.target.id === 'saPaid') { touched.sa = true; }
+    }, true);
+
+    /* ---------- Purchase Product: Paid = sum of the line totals (Quantity x Unit Cost, half up, same rule as the server) ---------- */
+    function puAutoPaid() {
+        if (touched.pu || puEditId > 0 || $('#puPaid').prop('disabled')) { return; }
+        var total = 0n;
+        $('#puLinesBody tr.line-row').each(function () {
+            var v = puVals($(this));
+            if (RE_QTY4.test(v.qty) && /[1-9]/.test(v.qty) && RE_PRICE.test(v.cost)) {
+                total += (toMinor(v.qty, 4) * toMinor(v.cost, 2) + 5000n) / 10000n;
+            }
+        });
+        var s = plain(total);
+        if ($('#puPaid').val() !== s) { $('#puPaid').val(s); }
+    }
+    var prevPuRecalc = puRecalc;
+    puRecalc = function () { puAutoPaid(); return prevPuRecalc.apply(this, arguments); };
+
+    /* ---------- Add New Sale: Paid = grand total (after discount and VAT) minus the deposit used ---------- */
+    var prevSaRecalc = saRecalc;
+    saRecalc = function () {
+        var t = prevSaRecalc.apply(this, arguments);
+        if (touched.sa || saEditId > 0 || $('#saPaid').prop('disabled') || !t || t.total === undefined) { return t; }
+        var depRaw = $.trim($('#saDeposit').val()) || '0';
+        var dep = RE_PAID.test(depRaw) ? toMinor(depRaw, 2) : 0n;
+        var want = t.total - dep;
+        if (want < 0n) { want = 0n; }
+        var s = plain(want);
+        if ($('#saPaid').val() !== s) {
+            $('#saPaid').val(s);
+            t = prevSaRecalc.apply(this, arguments);   // refresh balance, footer and journal preview with the new Paid value
+        }
+        return t;
+    };
+
+    /* ---------- Every time a modal opens: start auto-filling again ---------- */
+    $('#purchaseModal').on('show.bs.modal', function () { touched.pu = false; });
+    $('#saleModal').on('show.bs.modal', function () { touched.sa = false; });
+    $('#purchaseModal').on('shown.bs.modal', function () { touched.pu = false; if (puEditId === 0) { puRecalc(); } });
+    $('#saleModal').on('shown.bs.modal', function () { touched.sa = false; if (saEditId === 0) { saRecalc(); } });
+})();
+</script>
 </body>
 </html>

@@ -8647,7 +8647,7 @@ function fgDelete($btn) {
     var PAIRS = [
         { sel: '#rmp-paidfrom', paid: '#rmp-paid' },
         { sel: '#fgp-paidfrom', paid: '#fgp-paid' },
-        { sel: '#wc-paidfrom',  paid: '#wc-paid' }da
+        { sel: '#wc-paidfrom',  paid: '#wc-paid' }
     ];
     var BAL = {};
     $.each(PAYCFG.accounts || [], function (i, a) { BAL[String(a.id)] = { c: Math.round((parseFloat(a.balance) || 0) * 100), n: a.name }; });
@@ -8832,6 +8832,46 @@ function fgDelete($btn) {
             farmReload();
         }).always(function () { busy = false; $btn.prop('disabled', false); });
     });
+})();
+</script>
+<!-- ===================== Auto-fill Paid Amount with the total (editable) ===================== -->
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var auto = false;
+    var CFG2 = [
+        { form: '#form-rmp', paid: '#rmp-paid',     total: '#rmp-total',  title: '#modalTitle-rmp', modal: '#modal-rmp', touched: false },
+        { form: '#form-fgp', paid: '#fgp-paid',     total: '#fgp-total',  title: '#modalTitle-fgp', modal: '#modal-fgp', touched: false },
+        { form: '#form-fgs', paid: '#fgs-received', total: '#fgs-total',  title: '#modalTitle-fgs', modal: '#modal-fgs', touched: false },
+        { form: '#wbCostPanel', paid: '#wc-paid',   total: '#wc-amount',  title: null,              modal: null,         touched: false }
+    ];
+
+    function fill(c) {
+        if (c.touched || $(c.paid).prop('disabled')) { return; }
+        if (c.title && /^Edit/.test($(c.title).text())) { return; }
+        var t = parseFloat($(c.total).val());
+        var v = (isNaN(t) || t < 0 ? 0 : Math.round(t * 100) / 100).toFixed(2);
+        if ($(c.paid).val() === v) { return; }
+        auto = true;
+        $(c.paid).val(v).trigger('input');      // balance, journal preview and available balance refresh
+        auto = false;
+    }
+
+    $.each(CFG2, function (i, c) {
+        // The user typed in the paid field: keep it from now on
+        $(c.paid).on('input', function () { if (!auto) { c.touched = true; } });
+
+        // Any change in the form: run after the existing handlers have recalculated the total
+        $(c.form).on('input change click', function (e) {
+            if (e.target && '#' + e.target.id === c.paid) { return; }
+            setTimeout(function () { fill(c); }, 0);
+        });
+
+        if (c.modal) { $(c.modal).on('show.bs.modal', function () { c.touched = false; }); }
+    });
+
+    // Work in Process cost panel opens without a modal event
+    $('#wbCostAdd').on('click', function () { CFG2[3].touched = false; });
 })();
 </script>
 </body>
