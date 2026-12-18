@@ -20738,7 +20738,7 @@ var lvRevOpt = $('#lEquityAccount option').filter(function () { return /^4100\b/
       var c = $.trim($('#laCost').val());
       if (qOk && RE_PRICE.test(c)) { total = BigInt(q) * toMinor(c, 2); }
       $('#laTotal').val(minorMoney(total));
-      $('#laInfo').prop('hidden', !r).text(r ? 'On hand: ' + fmtInt(r.currentstock) + ' animals | Cost each: ' + moneyS(r.costeach) + (editId ? ' (stock includes this adjustment)' : '') : '');
+      $('#laInfo').prop('hidden', !r).text(r ? 'On hand: ' + fmtInt(r.currentstock) + ' animals | Cost each: ' + moneyS(r.costeach) + ' | Added Costs: ' + moneyS(r.addedtotal || '0') + (editId ? ' (stock includes this adjustment)' : '') : '');
 
       var inv = $('#laInv')[0], ctr = $('#laCtr')[0], $b = $('#laJournal').empty(), dr = 0n, cr = 0n;
       function nm(sel, ph) { return sel.value ? sel.options[sel.selectedIndex].text : ph; }
