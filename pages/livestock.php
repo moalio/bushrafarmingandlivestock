@@ -6142,6 +6142,22 @@ function dt_act_purchasesave(PDO $pdo): array
             dt_sync_payment($pdo, $purchaseId, $d['supplierid'], $d['accountid'], $d['paid'], $d['date']);
         }
 
+        /* g00. Re-divide Added Costs over the new stock: the total added cost stays the same, each animal gets total / new stock. */
+        ksort($added);
+        foreach ($added as $lid => $qty) {
+            $oldStock = (int)$animals[$lid]['stock'];
+            $oldEach  = dt_q($pdo, "SELECT addedeach FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $lid])->fetchColumn();
+            if ($oldStock <= 0 || $oldEach === false || $oldEach === null) {
+                continue;
+            }
+            $addedTotal = $oldStock * dt_sum_to_minor((string)$oldEach);
+            $newStock   = $oldStock + (int)$qty;
+            $newEach    = intdiv(2 * $addedTotal + $newStock, 2 * $newStock);
+            $dropEach  = dt_sum_to_minor((string)$oldEach) - $newEach;
+            $newStored = max(0, dt_decimal_to_minor((string)$animals[$lid]['costeach'], 2) - $dropEach);
+            dt_q($pdo, "UPDATE `{$s['table']}` SET addedeach = :e, `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['e' => dt_minor_to_decimal($newEach, 2), 'c' => dt_minor_to_decimal($newStored, 2), 'id' => $lid]);
+        }
+
         /* g0. Weighted average cost (server only): (stock before x cost before + purchase cost) / (stock before + quantity). */
         $wq = [];
         $wc = [];
