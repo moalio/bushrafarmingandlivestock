@@ -3606,6 +3606,52 @@ function dt_wavg_lines(array &$lines, array $animals, array $back): array
     return $lines;
 }
 
+/**
+ * Cost Each after animals go out and/or come in (weighted average, integer minor units, half up).
+ * Stock value = stock x cost; outValue leaves with outQty, inValue arrives with inQty.
+ */
+function dt_cost_after(int $stock, int $cost, int $outQty, int $outValue, int $inQty, int $inValue): int
+{
+    $rem   = max(0, $stock - $outQty);
+    $value = max(0, $stock * $cost - $outValue) + $inValue;
+    $den   = $rem + $inQty;
+    if ($den <= 0) {
+        return $cost;
+    }
+
+    return min(DT_MAX_PRICE_MINOR, intdiv(2 * $value + $den, 2 * $den));
+}
+
+/** Purchase edit: take the old lines out of Cost Each, put the new lines in. $animals = locked rows BEFORE the edit. */
+function dt_purchase_recost(PDO $pdo, array $lines, array $animals, array $back, array $oldCost): array
+{
+    $s  = BF_LIVESTOCK;
+    $in = [];
+    foreach ($lines as $l) {
+        $lid          = (int)$l['livestockid'];
+        $in[$lid]['q'] = ($in[$lid]['q'] ?? 0) + (int)$l['qty'];
+        $in[$lid]['v'] = ($in[$lid]['v'] ?? 0) + (int)$l['linetotal'];
+    }
+    $ids = array_unique(array_merge(array_keys($in), array_keys($back)));
+    sort($ids);
+    foreach ($ids as $lid) {
+        if (!isset($animals[$lid])) {
+            continue;
+        }
+        $c = dt_cost_after(
+            (int)$animals[$lid]['stock'],
+            dt_decimal_to_minor((string)$animals[$lid]['costeach'], 2),
+            (int)($back[$lid] ?? 0),
+            (int)($oldCost[$lid] ?? 0),
+            (int)($in[$lid]['q'] ?? 0),
+            (int)($in[$lid]['v'] ?? 0)
+        );
+        dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($c, 2), 'id' => (int)$lid]);
+    }
+
+    return $lines;
+}
+
 /** Saved account id, or the account with the role when none was saved (old rows). */
 function dt_role_account_or(PDO $pdo, int $saved, string $role): int
 {
@@ -6155,7 +6201,7 @@ function dt_act_purchasesave(PDO $pdo): array
             $newEach    = intdiv(2 * $addedTotal + $newStock, 2 * $newStock);
             $dropEach  = dt_sum_to_minor((string)$oldEach) - $newEach;
             $newStored = max(0, dt_decimal_to_minor((string)$animals[$lid]['costeach'], 2) - $dropEach);
-            dt_q($pdo, "UPDATE `{$s['table']}` SET addedeach = :e, `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['e' => dt_minor_to_decimal($newEach, 2), 'c' => dt_minor_to_decimal($newStored, 2), 'id' => $lid]);
+            dt_q($pdo, "UPDATE `{$s['table']}` SET addedeach = :e WHERE `{$s['id']}` = :id", ['e' => dt_minor_to_decimal($newEach, 2), 'id' => $lid]);
         }
 
         /* g0. Weighted average cost (server only): (stock before x cost before + purchase cost) / (stock before + quantity). */
@@ -6167,7 +6213,8 @@ function dt_act_purchasesave(PDO $pdo): array
         }
         ksort($wq);
         foreach ($wq as $lid => $qty) {
-            // Cost Each is never changed by a purchase.
+            $newCost = dt_cost_after((int)$animals[$lid]['stock'], dt_decimal_to_minor((string)$animals[$lid]['costeach'], 2), 0, 0, (int)$qty, (int)$wc[$lid]);
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($newCost, 2), 'id' => $lid]);
         }
 
         /* g. Double entry: Dr the chosen inventory accounts, Cr paying account, Cr the chosen payable account. */
@@ -7174,7 +7221,7 @@ function dt_act_saleupdate(PDO $pdo): array
         /* NEW: double entry accounts, validated on the server. An item already on the invoice keeps its old cost each. */
         $costOf = [];
         foreach ($old as $o) {
-            $costOf[$o['livestockid']] ??= $o['cost'];
+            if ($locked) { $costOf[$o['livestockid']] ??= $o['cost']; } // invoice with returns/refunds keeps its saved cost; otherwise the current Cost Each is used
         }
         $lineCosts = [];
         foreach ($lines as $k => $l) {
@@ -7447,7 +7494,7 @@ function dt_act_saleupdate_old2(PDO $pdo): array
         if (!$locked) {
             $costOf = [];
             foreach ($old as $o) {
-                $costOf[$o['livestockid']] ??= $o['cost'];
+                if ($locked) { $costOf[$o['livestockid']] ??= $o['cost']; } // invoice with returns/refunds keeps its saved cost; otherwise the current Cost Each is used
             }
             dt_q($pdo, "DELETE FROM `{$it['table']}` WHERE `{$it['invoiceid']}` = :id", ['id' => $id]);
             $ins = $pdo->prepare(
@@ -8807,7 +8854,7 @@ function dt_act_lexpsave(PDO $pdo): array
             $cost[$k] = dt_decimal_to_minor((string)$a['costeach'], 2);
         }
         $before = $cost;
-        if ($oldCap > 0 && $oldLid > 0) {
+        if (false) { // Capitalized amounts never change Cost Each (stored only in Added Costs)
             $cost = dt_lexp_spread($animals, $cost, $grpOld, $oldCap, -1);
         }
         $lid    = $d['livestockid'];
@@ -8821,7 +8868,7 @@ function dt_act_lexpsave(PDO $pdo): array
             if ($stock <= 0) {
                 throw new DtFail('Cannot capitalize: ' . $name . ' has no animals in stock. Choose Expense instead.', false, 'treatment');
             }
-            $cost = dt_lexp_spread($animals, $cost, $grpNew, $d['amount'], 1);
+            /* Capitalize: only capitalizedamount (Added Costs) changes. Cost Each is NOT changed. */
             if ($cost[$lid] > DT_MAX_PRICE_MINOR) {
                 throw new DtFail('Cannot capitalize: cost each would exceed ' . DT_MAX_MONEY . '.', false, 'amount');
             }
@@ -8916,7 +8963,7 @@ function dt_act_lexpdelete(PDO $pdo): array
             foreach ($rows as $gid => $r) {
                 $cst[$gid] = dt_decimal_to_minor((string)$r['costeach'], 2);
             }
-            $newCost = dt_lexp_spread($rows, $cst, $grp, $cap, -1);
+            $newCost = $cst; // Cost Each is never changed by capitalized expenses
             foreach ($newCost as $gid => $c) {
                 if ($c !== $cst[$gid]) {
                     dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($c, 2), 'id' => (int)$gid]);
@@ -8946,6 +8993,8 @@ function dt_act_storelist(PDO $pdo): array
     foreach (dt_q($pdo, 'SELECT s.*, i.purchaseunit, i.usageunit, i.unitratio FROM livestockstorestock s JOIN livestockstoreitems i ON i.itemid = s.itemid ORDER BY s.itemname')->fetchAll() as $r) {
         $qty  = dt_sum_to_minor((string)$r['availablequantity']);
         $cost = dt_sum_to_minor((string)$r['stockcost']);
+        $ratio = dt_sum_to_minor((string)$r['unitratio']);
+        $qty   = $ratio > 0 ? intdiv(2 * $qty * $ratio + ($qty < 0 ? -100 : 100), 200) : $qty;
         $each = $qty > 0 ? intdiv(200 * $cost + $qty, 2 * $qty) : 0;
         $out[] = ['itemid' => (int)$r['itemid'], 'name' => $r['itemname'], 'category' => $r['category'], 'unit' => $r['unit'], 'purchaseunit' => $r['purchaseunit'], 'usageunit' => $r['usageunit'], 'unitratio' => dt_trim_qty((string)$r['unitratio']),
             'qty' => dt_signed_decimal($qty), 'each' => dt_signed_decimal($each), 'total' => dt_signed_decimal($cost)];
@@ -9159,7 +9208,7 @@ function dt_ss_reverse_old(PDO $pdo, string $kind, int $id): array
     if ($cap > 0) {
         $a    = dt_lock_livestock($pdo, (int)$old['livestockid']);
         $cost = dt_lexp_uncapitalize((int)$a['stock'], dt_sum_to_minor((string)$a['costeach']), $cap);
-        dt_q($pdo, 'UPDATE livestock SET costeach = :c WHERE livestockid = :i', ['c' => dt_ss_dec($cost), 'i' => $old['livestockid']]);
+        /* Cost Each is not changed: the capitalized amount was never stored in it. */
     }
     dt_journal_delete($pdo, $kind, $id);
     dt_q($pdo, "DELETE FROM `{$table}` WHERE `{$key}` = :i", ['i' => $id]);
@@ -9340,7 +9389,7 @@ function dt_act_ssissuesave(PDO $pdo): array
         $new = $id ?: $new;
         if ($cap) {
             $cost = dt_weighted_cost((int)$a['stock'], (string)$a['costeach'], 0, $total);
-            dt_q($pdo, 'UPDATE livestock SET costeach = :c WHERE livestockid = :i', ['c' => dt_ss_dec($cost), 'i' => $lid]);
+            /* Capitalize: only capitalizedamount (Added Costs) is stored. Cost Each is NOT changed. */
         }
         dt_ss_post($pdo, 'storeissue', $new, $date, [[$debit, $total]], [[$inv, $total]]);
 
@@ -10783,6 +10832,11 @@ function dt_act_purchaseupdate(PDO $pdo): array
             }
         }
 
+        /* g0. Old cost of each animal in this purchase (read BEFORE the lines are replaced). */
+        $oldCost = [];
+        foreach (dt_q($pdo, 'SELECT livestockid, SUM(totalcost) AS t FROM purchaseitems WHERE purchaseid = :id GROUP BY livestockid', ['id' => $id])->fetchAll() as $oc) {
+            $oldCost[(int)$oc['livestockid']] = dt_sum_to_minor((string)$oc['t']);
+        }
         /* g. Header (with the payable account), then the lines are replaced (each with its debit account). */
         $accountValue = $pay['manual'] ? ($oldAccount > 0 ? $oldAccount : null) : ($d['paid'] > 0 ? $d['accountid'] : null);
         dt_q(
@@ -10835,7 +10889,7 @@ function dt_act_purchaseupdate(PDO $pdo): array
             $id,
             $d['date'],
             'Purchase #' . $id . ' ' . $supplier,
-            dt_journal_purchase_lines(dt_wavg_lines($d['lines'], $animals, $back), $d['paid'], (int)$newAccount, $payableId)
+            dt_journal_purchase_lines(dt_purchase_recost($pdo, $d['lines'], $animals, $back, $oldCost), $d['paid'], (int)$newAccount, $payableId)
         );
 
         /* h2. The latest line of each animal decides its Cost Each and Price Each. */
@@ -11266,6 +11320,13 @@ function dt_act_purchasedelete(PDO $pdo): array
             dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['stock']}` = :q WHERE `{$s['id']}` = :id", ['q' => $qty, 'id' => (int)$lid]);
         }
 
+        /* Cost Each: take this purchase's animals and cost back out (lines still exist here). */
+        foreach ($back as $lid => $qty) {
+            $cur = dt_q($pdo, "SELECT `{$s['cost']}` FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => (int)$lid])->fetchColumn();
+            $val = dt_sum_to_minor((string)dt_q($pdo, 'SELECT COALESCE(SUM(totalcost), 0) FROM purchaseitems WHERE purchaseid = :p AND livestockid = :l', ['p' => $id, 'l' => (int)$lid])->fetchColumn());
+            $c   = dt_cost_after((int)$new[$lid] + (int)$qty, dt_decimal_to_minor((string)$cur, 2), (int)$qty, $val, 0, 0);
+            dt_q($pdo, "UPDATE `{$s['table']}` SET `{$s['cost']}` = :c WHERE `{$s['id']}` = :id", ['c' => dt_minor_to_decimal($c, 2), 'id' => (int)$lid]);
+        }
         dt_sync_payment($pdo, $id, 0, 0, 0, '');
         dt_journal_delete($pdo, 'purchase', $id);
         dt_q($pdo, "DELETE FROM `{$i['table']}` WHERE `{$i['purchaseid']}` = :id", ['id' => $id]);
@@ -14951,7 +15012,7 @@ $n         = dt_n();
     function baseCostEach(row) {
       var stock = BigInt(Number(row.currentstock));
       var add = toMinorSigned(row.addedcosts || '0');
-      if (stock <= 0n || add <= 0n) { return row.costeach; }
+      return row.costeach; // Cost Each never contains Added Costs
       var base = toMinorSigned(row.costeach) - (2n * add + stock) / (2n * stock);
       if (base < 0n) { base = 0n; }
       return (base / 100n).toString() + '.' + (base % 100n).toString().padStart(2, '0');
@@ -14989,7 +15050,7 @@ $n         = dt_n();
         {
           data: null, className: 'text-right',
           render: function (d, type, row) {
-            var t = BigInt(Number(row.currentstock)) * toMinorSigned(row.costeach); // stock x cost each
+            var t = BigInt(Number(row.currentstock)) * toMinorSigned(row.costeach) + toMinorSigned(row.addedcosts || '0'); // stock x cost each + Added Costs
             return (type === 'display' || type === 'filter') ? minorMoney(t).replace('$', '') : Number(t);
           }
         },
@@ -21463,7 +21524,7 @@ list = uniq;
       var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7] };
       dt = $('#stTable').DataTable({
         ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'storelist'; d.csrf_token = CSRF; } },
-        columns: [text('name'), text('category'), text('purchaseunit'), text('usageunit'), text('unitratio'), text('qty'), cash('each'), cash('total'),
+        columns: [text('name'), text('category'), text('purchaseunit'), text('usageunit'), text('unitratio'), { data: 'qty', render: function (d, t, row) { return t === 'display' ? esc(d) + ' ' + esc(row.usageunit) : d; } }, cash('each'), cash('total'),
           { data: null, orderable: false, render: function () { return '<button type="button" class="btn btn-primary act-btn st-edit">Edit</button> <button type="button" class="btn btn-danger act-btn st-del">Delete</button>'; } }],
         dom: "<'dt-top'lBf><'table-scroll'tr>ip",
         buttons: $.map(['copyHtml5', 'csvHtml5', 'excelHtml5', 'pdfHtml5', 'print'], function (b) { return { extend: b, className: 'btn btn-secondary btn-sm', title: 'Livestock Store', exportOptions: exp }; })
@@ -22070,7 +22131,7 @@ list = uniq;
         var lr = null, lid = String($tr.find('.sl-livestock').val() || '');
         table.rows().every(function () { if (String(this.data().livestockid) === lid) { lr = this.data(); } });
         var add = lr ? toMinorSigned(lr.addedtotal || '0') : 0n;
-        var base = c === '' ? null : toMinorSigned(c) - add;
+        var base = c === '' ? null : toMinorSigned(c);
         if (base !== null && base < 0n) { base = 0n; }
         $tr.find('.sl-costeach').val(base === null ? '' : minorMoney(base));
         $tr.find('.sl-addedcost').val(c === '' ? '' : minorMoney(add));
