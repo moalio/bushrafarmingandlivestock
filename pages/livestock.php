@@ -8943,11 +8943,11 @@ function dt_act_lexpdelete(PDO $pdo): array
 function dt_act_storelist(PDO $pdo): array
 {
     $out = [];
-    foreach (dt_q($pdo, 'SELECT * FROM livestockstorestock ORDER BY itemname')->fetchAll() as $r) {
+    foreach (dt_q($pdo, 'SELECT s.*, i.purchaseunit, i.usageunit, i.unitratio FROM livestockstorestock s JOIN livestockstoreitems i ON i.itemid = s.itemid ORDER BY s.itemname')->fetchAll() as $r) {
         $qty  = dt_sum_to_minor((string)$r['availablequantity']);
         $cost = dt_sum_to_minor((string)$r['stockcost']);
         $each = $qty > 0 ? intdiv(200 * $cost + $qty, 2 * $qty) : 0;
-        $out[] = ['itemid' => (int)$r['itemid'], 'name' => $r['itemname'], 'category' => $r['category'], 'unit' => $r['unit'],
+        $out[] = ['itemid' => (int)$r['itemid'], 'name' => $r['itemname'], 'category' => $r['category'], 'unit' => $r['unit'], 'purchaseunit' => $r['purchaseunit'], 'usageunit' => $r['usageunit'], 'unitratio' => dt_trim_qty((string)$r['unitratio']),
             'qty' => dt_signed_decimal($qty), 'each' => dt_signed_decimal($each), 'total' => dt_signed_decimal($cost)];
     }
 
@@ -8959,23 +8959,28 @@ function dt_act_storesave(PDO $pdo): array
     $id   = max(0, (int)($_POST['itemid'] ?? 0));
     $name = trim((string)($_POST['itemname'] ?? ''));
     $cat  = trim((string)($_POST['category'] ?? ''));
-    $unit = trim((string)($_POST['unit'] ?? ''));
+    $pu    = trim((string)($_POST['purchaseunit'] ?? ''));
+$unit  = trim((string)($_POST['usageunit'] ?? ''));
+$ratio = dt_parse_decimal(trim((string)($_POST['unitratio'] ?? '')), 6, 2, true, 'Unit Ratio must be greater than 0, with up to 2 decimals.', 'unitratio');
+if ($pu === '' || mb_strlen($pu) > 30) {
+    throw new DtFail('Enter the Purchase Unit (maximum 30 characters).', false, 'purchaseunit');
+}
     if ($name === '' || mb_strlen($name) > 150 || $unit === '' || mb_strlen($unit) > 30 || $cat === '' || mb_strlen($cat) > 50) {
         throw new DtFail('Enter a name, a category and a unit.');
     }
 
-    return dt_transaction(static function (PDO $pdo) use ($id, $name, $cat, $unit): array {
+    return dt_transaction(static function (PDO $pdo) use ($id, $name, $cat, $unit, $pu, $ratio): array {
         if ($id > 0 && dt_q($pdo, 'SELECT itemid FROM livestockstoreitems WHERE itemid = :i FOR UPDATE', ['i' => $id])->fetchColumn() === false) {
             throw new DtFail('Item not found.');
         }
         if (dt_q($pdo, 'SELECT itemid FROM livestockstoreitems WHERE itemname = :n AND itemid <> :i', ['n' => $name, 'i' => $id])->fetchColumn() !== false) {
             throw new DtFail('An item with this name already exists.');
         }
-        $p = ['n' => $name, 'c' => $cat, 'u' => $unit];
+        $p = ['n' => $name, 'c' => $cat, 'u' => $unit, 'pu' => $pu, 'r' => dt_minor_to_decimal($ratio, 2)];
         if ($id > 0) {
-            dt_q($pdo, 'UPDATE livestockstoreitems SET itemname = :n, category = :c, unit = :u WHERE itemid = :i', $p + ['i' => $id]);
+            dt_q($pdo, 'UPDATE livestockstoreitems SET itemname = :n, category = :c, unit = :u, purchaseunit = :pu, usageunit = :u2, unitratio = :r WHERE itemid = :i', $p + ['u2' => $unit, 'i' => $id]);
         } else {
-            dt_q($pdo, 'INSERT INTO livestockstoreitems (itemname, category, unit) VALUES (:n, :c, :u)', $p);
+            dt_q($pdo, 'INSERT INTO livestockstoreitems (itemname, category, unit, purchaseunit, usageunit, unitratio) VALUES (:n, :c, :u, :pu, :u2, :r)', $p + ['u2' => $unit]);
         }
         dt_log_livestock($pdo, $id > 0 ? 'Update' : 'Add', 'Store item saved: ' . $name);
 
@@ -9463,10 +9468,12 @@ function dt_modal_store(): void
           <input type="hidden" id="stId" value="0">
           <div class="col-md-4 mb-2"><input class="form-control" id="stName" maxlength="150" placeholder="Item name" required></div>
           <div class="col-md-3 mb-2"><input class="form-control" id="stCat" list="stCatList" maxlength="50" placeholder="Category (type or choose)" required><datalist id="stCatList"><option value="Feed"><option value="Medicine"><option value="Other"></datalist></div>
-          <div class="col-md-2 mb-2"><input class="form-control" id="stUnit" maxlength="30" placeholder="Unit (kg, bag)" required></div>
+          <div class="col-md-3 mb-2"><input class="form-control" id="stPUnit" maxlength="30" placeholder="Purchase Unit (Bag)" aria-label="Purchase Unit" required></div>
+          <div class="col-md-3 mb-2"><input class="form-control" id="stUUnit" maxlength="30" placeholder="Usage Unit (KG)" aria-label="Usage Unit" required></div>
+          <div class="col-md-3 mb-2"><input type="number" class="form-control" id="stRatio" min="0.01" max="999999.99" step="0.01" inputmode="decimal" value="1" placeholder="Unit Ratio (50)" aria-label="Unit Ratio" required><div class="helper-line" id="stRatioHelp">1 Unit = 1 Unit</div></div>
           <div class="col-md-3 mb-2"><button class="btn btn-success btn-sm" type="submit">Save</button> <button class="btn btn-secondary btn-sm" type="reset" id="stClear">Clear</button></div>
         </form>
-        <table id="stTable" class="table table-hover table-bordered w-100"><thead><tr><th>Name</th><th>Category</th><th>Unit</th><th>Available Quantity</th><th>Unit Cost</th><th>Total Cost</th><th>Action</th></tr></thead></table>
+        <table id="stTable" class="table table-hover table-bordered w-100"><thead><tr><th>Name</th><th>Category</th><th>Purchase Unit</th><th>Usage Unit</th><th>Unit Ratio</th><th>Available Quantity</th><th>Unit Cost</th><th>Total Cost</th><th>Action</th></tr></thead></table>
 
         <hr>
         <div class="d-flex flex-wrap align-items-center mb-2">
@@ -9595,10 +9602,12 @@ function dt_modal_store_old(): void
           <input type="hidden" id="stId" value="0">
           <div class="col-md-4 mb-2"><input class="form-control" id="stName" maxlength="150" placeholder="Item name" required></div>
           <div class="col-md-3 mb-2"><input class="form-control" id="stCat" list="stCatList" maxlength="50" placeholder="Category (type or choose)" required><datalist id="stCatList"><option value="Feed"><option value="Medicine"><option value="Other"></datalist></div>
-          <div class="col-md-2 mb-2"><input class="form-control" id="stUnit" maxlength="30" placeholder="Unit (kg, bag)" required></div>
+          <div class="col-md-3 mb-2"><input class="form-control" id="stPUnit" maxlength="30" placeholder="Purchase Unit (Bag)" aria-label="Purchase Unit" required></div>
+          <div class="col-md-3 mb-2"><input class="form-control" id="stUUnit" maxlength="30" placeholder="Usage Unit (KG)" aria-label="Usage Unit" required></div>
+          <div class="col-md-3 mb-2"><input type="number" class="form-control" id="stRatio" min="0.01" max="999999.99" step="0.01" inputmode="decimal" value="1" placeholder="Unit Ratio (50)" aria-label="Unit Ratio" required><div class="helper-line" id="stRatioHelp">1 Unit = 1 Unit</div></div>
           <div class="col-md-3 mb-2"><button class="btn btn-success btn-sm" type="submit">Save</button> <button class="btn btn-secondary btn-sm" type="reset" id="stClear">Clear</button></div>
         </form>
-        <table id="stTable" class="table table-hover table-bordered w-100"><thead><tr><th>Name</th><th>Category</th><th>Unit</th><th>Available Quantity</th><th>Unit Cost</th><th>Total Cost</th><th>Action</th></tr></thead></table>
+        <table id="stTable" class="table table-hover table-bordered w-100"><thead><tr><th>Name</th><th>Category</th><th>Purchase Unit</th><th>Usage Unit</th><th>Unit Ratio</th><th>Available Quantity</th><th>Unit Cost</th><th>Total Cost</th><th>Action</th></tr></thead></table>
       </div>
     </div></div>
   </div>
@@ -21445,14 +21454,16 @@ list = uniq;
 <script nonce="<?= $n ?>">
 (function () {
     var dt = null;
-    function reset() { $('#stForm')[0].reset(); $('#stId').val(0); }
+    function stHelp() { var p = $.trim($('#stPUnit').val()) || 'Unit', u = $.trim($('#stUUnit').val()) || 'Unit', r = $.trim($('#stRatio').val()) || '1'; $('#stRatioHelp').text('1 ' + p + ' = ' + r + ' ' + u); }
+    function reset() { $('#stForm')[0].reset(); $('#stId').val(0); stHelp(); }
+    $('#stPUnit, #stUUnit, #stRatio').on('input', stHelp);
     function init() {
       var text = function (k) { return { data: k, render: function (d) { return esc(d); } }; };
       var cash = function (k) { return { data: k, className: 'text-right', render: function (d) { return moneyS(d); } }; };
-      var exp = { columns: [0, 1, 2, 3, 4, 5] };
+      var exp = { columns: [0, 1, 2, 3, 4, 5, 6, 7] };
       dt = $('#stTable').DataTable({
         ajax: { url: URL_SELF, type: 'POST', data: function (d) { d.action = 'storelist'; d.csrf_token = CSRF; } },
-        columns: [text('name'), text('category'), text('unit'), text('qty'), cash('each'), cash('total'),
+        columns: [text('name'), text('category'), text('purchaseunit'), text('usageunit'), text('unitratio'), text('qty'), cash('each'), cash('total'),
           { data: null, orderable: false, render: function () { return '<button type="button" class="btn btn-primary act-btn st-edit">Edit</button> <button type="button" class="btn btn-danger act-btn st-del">Delete</button>'; } }],
         dom: "<'dt-top'lBf><'table-scroll'tr>ip",
         buttons: $.map(['copyHtml5', 'csvHtml5', 'excelHtml5', 'pdfHtml5', 'print'], function (b) { return { extend: b, className: 'btn btn-secondary btn-sm', title: 'Livestock Store', exportOptions: exp }; })
@@ -21460,17 +21471,17 @@ list = uniq;
     }
     $('#btnStore').on('click', function () { reset(); $('#storeModal').modal('show'); });
     $('#storeModal').on('shown.bs.modal', function () { if (dt) { dt.ajax.reload(); } else { init(); } });
-    $('#stClear').on('click', function () { $('#stId').val(0); });
+    $('#stClear').on('click', function () { $('#stId').val(0); setTimeout(stHelp, 0); });
     $('#stForm').on('submit', function (e) {
       e.preventDefault();
-      api({ action: 'storesave', itemid: $('#stId').val(), itemname: $('#stName').val(), category: $('#stCat').val(), unit: $('#stUnit').val() }).done(function (r) {
+      api({ action: 'storesave', itemid: $('#stId').val(), itemname: $('#stName').val(), category: $('#stCat').val(), purchaseunit: $('#stPUnit').val(), usageunit: $('#stUUnit').val(), unitratio: $('#stRatio').val() }).done(function (r) {
         if (!r.success) { toastr.error(r.message); return; }
         toastr.success(r.message); reset(); dt.ajax.reload(null, false);
       });
     });
     $('#stTable').on('click', '.st-edit', function () {
       var r = dt.row($(this).closest('tr')).data();
-      $('#stId').val(r.itemid); $('#stName').val(r.name).trigger('focus'); $('#stCat').val(r.category); $('#stUnit').val(r.unit);
+      $('#stId').val(r.itemid); $('#stName').val(r.name).trigger('focus'); $('#stCat').val(r.category); $('#stPUnit').val(r.purchaseunit); $('#stUUnit').val(r.usageunit); $('#stRatio').val(r.unitratio); stHelp();
     });
     $('#stTable').on('click', '.st-del', function () {
       var r = dt.row($(this).closest('tr')).data();
