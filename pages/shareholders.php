@@ -61,7 +61,8 @@ const BF_SHAREHOLDERS = [
     'name'                    => 'name',
     'contact'                 => 'contact',
     'address'                 => 'address',
-    'agreementfile'           => 'agreementfile',
+    'agreementfile'           => 'identityfile',
+    'beneficiaryfile'         => 'beneficiaryidentityfile',
     'beneficiaryname'         => 'beneficiaryname',
     'beneficiarycontact'      => 'beneficiarycontact',
     'beneficiaryrelationship' => 'beneficiaryrelationship',
@@ -537,7 +538,55 @@ function dt_ensure_upload_dir(): string
  *
  * @throws DtFail On an invalid or unsaved file.
  */
-function dt_save_agreement_file(): ?string
+function dt_save_agreement_file(string $field = 'agreementfile'): ?string
+{
+    $file = $_FILES[$field] ?? null;
+    if (!is_array($file) || !isset($file['error']) || !is_int($file['error']) || $file['error'] === UPLOAD_ERR_NO_FILE) {
+        return null;
+    }
+
+    $fieldKey = $field === 'beneficiaryfile' ? 'beneficiaryfile' : 'agreementfile';
+    $tooBig   = 'The file is too large (maximum 5 MB).';
+    if ($file['error'] === UPLOAD_ERR_INI_SIZE || $file['error'] === UPLOAD_ERR_FORM_SIZE) {
+        throw new DtFail($tooBig, false, $fieldKey);
+    }
+    if ($file['error'] !== UPLOAD_ERR_OK) {
+        throw new DtFail('The file could not be uploaded. Please try again.', false, $fieldKey);
+    }
+
+    $tmp = (string)($file['tmp_name'] ?? '');
+    if ($tmp === '' || !is_uploaded_file($tmp)) {
+        throw new DtFail('The file could not be uploaded. Please try again.', false, $fieldKey);
+    }
+
+    $size = filesize($tmp);
+    if ($size === false || $size <= 0) {
+        throw new DtFail('The file is empty.', false, $fieldKey);
+    }
+    if ($size > DT_MAX_FILE_BYTES) {
+        throw new DtFail($tooBig, false, $fieldKey);
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime  = $finfo->file($tmp);
+    if (!is_string($mime) || !isset(DT_FILE_TYPES[$mime])) {
+        throw new DtFail('Only PDF, JPG, JPEG or PNG files are allowed.', false, $fieldKey);
+    }
+
+    $dir    = dt_ensure_upload_dir();
+    $name   = bin2hex(random_bytes(16)) . '.' . DT_FILE_TYPES[$mime];
+    $target = $dir . '/' . $name;
+
+    if (!move_uploaded_file($tmp, $target)) {
+        dt_log_error('[shareholders upload] move_uploaded_file failed for ' . $target);
+        throw new DtFail('The file could not be saved. Please try again.', false, $fieldKey);
+    }
+    @chmod($target, 0644);
+
+    return DT_UPLOAD_REL . '/' . $name;
+}
+
+function dt_save_agreement_file_old(): ?string
 {
     $file = $_FILES['agreementfile'] ?? null;
     if (!is_array($file) || !isset($file['error']) || !is_int($file['error']) || $file['error'] === UPLOAD_ERR_NO_FILE) {
@@ -623,6 +672,21 @@ function dt_lock_shareholder(PDO $pdo, int $id): array
     $s   = BF_SHAREHOLDERS;
     $row = dt_q(
         $pdo,
+        "SELECT `{$s['id']}` AS id, `{$s['name']}` AS name, `{$s['agreementfile']}` AS agreementfile, `{$s['beneficiaryfile']}` AS beneficiaryfile FROM `{$s['table']}` WHERE `{$s['id']}` = :id FOR UPDATE",
+        ['id' => $id]
+    )->fetch();
+    if (!is_array($row)) {
+        throw new DtFail('Shareholder not found.');
+    }
+
+    return $row;
+}
+
+function dt_lock_shareholder_old(PDO $pdo, int $id): array
+{
+    $s   = BF_SHAREHOLDERS;
+    $row = dt_q(
+        $pdo,
         "SELECT `{$s['id']}` AS id, `{$s['name']}` AS name, `{$s['agreementfile']}` AS agreementfile FROM `{$s['table']}` WHERE `{$s['id']}` = :id FOR UPDATE",
         ['id' => $id]
     )->fetch();
@@ -701,6 +765,35 @@ function dt_act_list(PDO $pdo): array
     $rows = dt_q(
         $pdo,
         "SELECT `{$s['id']}` AS shareholderid, `{$s['name']}` AS name, `{$s['contact']}` AS contact, `{$s['address']}` AS address,
+                `{$s['agreementfile']}` AS agreementfile, `{$s['beneficiaryfile']}` AS beneficiaryfile, `{$s['beneficiaryname']}` AS beneficiaryname,
+                `{$s['beneficiarycontact']}` AS beneficiarycontact, `{$s['beneficiaryrelationship']}` AS beneficiaryrelationship
+           FROM `{$s['table']}` ORDER BY `{$s['id']}` ASC"
+    )->fetchAll();
+
+    $out = [];
+    foreach ($rows as $r) {
+        $out[] = [
+            'shareholderid'           => (int)$r['shareholderid'],
+            'name'                    => (string)($r['name'] ?? ''),
+            'contact'                 => (string)($r['contact'] ?? ''),
+            'address'                 => (string)($r['address'] ?? ''),
+            'agreementfile'           => (string)($r['agreementfile'] ?? ''),
+            'beneficiaryfile'         => (string)($r['beneficiaryfile'] ?? ''),
+            'beneficiaryname'         => (string)($r['beneficiaryname'] ?? ''),
+            'beneficiarycontact'      => (string)($r['beneficiarycontact'] ?? ''),
+            'beneficiaryrelationship' => (string)($r['beneficiaryrelationship'] ?? ''),
+        ];
+    }
+
+    return ['success' => true, 'data' => $out];
+}
+
+function dt_act_list_old(PDO $pdo): array
+{
+    $s    = BF_SHAREHOLDERS;
+    $rows = dt_q(
+        $pdo,
+        "SELECT `{$s['id']}` AS shareholderid, `{$s['name']}` AS name, `{$s['contact']}` AS contact, `{$s['address']}` AS address,
                 `{$s['agreementfile']}` AS agreementfile, `{$s['beneficiaryname']}` AS beneficiaryname,
                 `{$s['beneficiarycontact']}` AS beneficiarycontact, `{$s['beneficiaryrelationship']}` AS beneficiaryrelationship
            FROM `{$s['table']}` ORDER BY `{$s['id']}` ASC"
@@ -734,6 +827,103 @@ function dt_act_list(PDO $pdo): array
  * @throws DtFail On invalid input, an invalid file or a missing row.
  */
 function dt_act_save(PDO $pdo): array
+{
+    $d         = dt_read_shareholder_input();
+    $s         = BF_SHAREHOLDERS;
+    $removeBen = ((string)($_POST['removebeneficiaryfile'] ?? '0')) === '1';
+    $newFile   = dt_save_agreement_file('agreementfile');
+    try {
+        $newBenFile = dt_save_agreement_file('beneficiaryfile');
+    } catch (Throwable $e) {
+        dt_delete_agreement_file($newFile); // no orphan file when the second file is invalid
+        throw $e;
+    }
+
+    try {
+        $result = dt_transaction(static function (PDO $pdo) use ($d, $s, $newFile, $newBenFile, $removeBen): array {
+            if ($d['id'] > 0) {
+                $row    = dt_lock_shareholder($pdo, $d['id']);
+                $old    = (is_string($row['agreementfile'] ?? null) && $row['agreementfile'] !== '') ? $row['agreementfile'] : null;
+                $oldBen = (is_string($row['beneficiaryfile'] ?? null) && $row['beneficiaryfile'] !== '') ? $row['beneficiaryfile'] : null;
+
+                $fileValue = $old;
+                $cleanup   = null;
+                if ($newFile !== null) {
+                    $fileValue = $newFile;
+                    $cleanup   = $old;
+                } elseif ($d['removefile']) {
+                    $fileValue = null;
+                    $cleanup   = $old;
+                }
+
+                $benValue   = $oldBen;
+                $cleanupBen = null;
+                if ($newBenFile !== null) {
+                    $benValue   = $newBenFile;
+                    $cleanupBen = $oldBen;
+                } elseif ($removeBen) {
+                    $benValue   = null;
+                    $cleanupBen = $oldBen;
+                }
+
+                dt_q(
+                    $pdo,
+                    "UPDATE `{$s['table']}`
+                        SET `{$s['name']}` = :n, `{$s['contact']}` = :c, `{$s['address']}` = :a, `{$s['agreementfile']}` = :f,
+                            `{$s['beneficiaryname']}` = :bn, `{$s['beneficiarycontact']}` = :bc, `{$s['beneficiaryrelationship']}` = :br,
+                            `{$s['beneficiaryfile']}` = :bf
+                      WHERE `{$s['id']}` = :id",
+                    [
+                        'n'  => $d['name'],
+                        'c'  => $d['contact'],
+                        'a'  => $d['address'],
+                        'f'  => $fileValue,
+                        'bn' => $d['benname'],
+                        'bc' => $d['bencontact'],
+                        'br' => $d['benrel'],
+                        'bf' => $benValue,
+                        'id' => $d['id'],
+                    ]
+                );
+                dt_log_shareholder($pdo, 'Update', 'Shareholder updated: ' . $d['name']);
+
+                return ['payload' => ['success' => true, 'message' => 'Shareholder updated successfully.'], 'cleanup' => $cleanup, 'cleanupben' => $cleanupBen];
+            }
+
+            dt_q(
+                $pdo,
+                "INSERT INTO `{$s['table']}`
+                    (`{$s['name']}`, `{$s['contact']}`, `{$s['address']}`, `{$s['agreementfile']}`,
+                     `{$s['beneficiaryname']}`, `{$s['beneficiarycontact']}`, `{$s['beneficiaryrelationship']}`, `{$s['beneficiaryfile']}`)
+                 VALUES (:n, :c, :a, :f, :bn, :bc, :br, :bf)",
+                [
+                    'n'  => $d['name'],
+                    'c'  => $d['contact'],
+                    'a'  => $d['address'],
+                    'f'  => $newFile,
+                    'bn' => $d['benname'],
+                    'bc' => $d['bencontact'],
+                    'br' => $d['benrel'],
+                    'bf' => $newBenFile,
+                ]
+            );
+            dt_log_shareholder($pdo, 'Add', 'Shareholder added: ' . $d['name']);
+
+            return ['payload' => ['success' => true, 'message' => 'Shareholder added successfully.'], 'cleanup' => null, 'cleanupben' => null];
+        });
+    } catch (Throwable $e) {
+        dt_delete_agreement_file($newFile);    // no orphan files after a failed save
+        dt_delete_agreement_file($newBenFile);
+        throw $e;
+    }
+
+    dt_delete_agreement_file($result['cleanup']);    // old files go only after the commit
+    dt_delete_agreement_file($result['cleanupben']);
+
+    return $result['payload'];
+}
+
+function dt_act_save_old(PDO $pdo): array
 {
     $d       = dt_read_shareholder_input();
     $s       = BF_SHAREHOLDERS;
@@ -817,6 +1007,34 @@ function dt_act_save(PDO $pdo): array
  * @throws DtFail When not found or still used (blocked).
  */
 function dt_act_delete(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['shareholderid'] ?? 0));
+    $s  = BF_SHAREHOLDERS;
+
+    $result = dt_transaction(static function (PDO $pdo) use ($id, $s): array {
+        $row = dt_lock_shareholder($pdo, $id);
+
+        $used = dt_count_references($pdo, $id);
+        if ($used) {
+            throw new DtFail('Cannot delete "' . $row['name'] . '": the shareholder has ' . implode(', ', $used) . '.', true);
+        }
+
+        dt_q($pdo, "DELETE FROM `{$s['table']}` WHERE `{$s['id']}` = :id", ['id' => $id]);
+        dt_log_shareholder($pdo, 'Delete', 'Shareholder deleted: ' . $row['name']);
+
+        $file    = (is_string($row['agreementfile'] ?? null) && $row['agreementfile'] !== '') ? $row['agreementfile'] : null;
+        $benFile = (is_string($row['beneficiaryfile'] ?? null) && $row['beneficiaryfile'] !== '') ? $row['beneficiaryfile'] : null;
+
+        return ['payload' => ['success' => true, 'message' => 'Shareholder deleted successfully.'], 'cleanup' => $file, 'cleanupben' => $benFile];
+    });
+
+    dt_delete_agreement_file($result['cleanup']);    // files go only after the commit
+    dt_delete_agreement_file($result['cleanupben']);
+
+    return $result['payload'];
+}
+
+function dt_act_delete_old(PDO $pdo): array
 {
     $id = max(0, (int)($_POST['shareholderid'] ?? 0));
     $s  = BF_SHAREHOLDERS;
@@ -1321,7 +1539,8 @@ function dt_view_list(): void
                       <th>Beneficiary</th>
                       <th>Relationship</th>
                       <th>Beneficiary Contact</th>
-                      <th>Agreement</th>
+                      <th>Identity</th>
+                      <th>Beneficiary Identity</th>
                       <th class="px120 text-center">Action</th>
                     </tr>
                   </thead>
@@ -1371,7 +1590,7 @@ function dt_modal_shareholder(): void
             <div class="invalid-feedback" id="sAddressFb">One of the fields is too long.</div>
           </div>
           <div class="form-group mb-0">
-            <label for="sFile">Notary agreement file</label>
+            <label for="sFile">Identity file</label>
             <div id="sCurrent" class="current-file mb-1" hidden>
               Current file: <span id="sCurrentName"></span>
               <div class="custom-control custom-checkbox mt-1">
@@ -1400,6 +1619,19 @@ function dt_modal_shareholder(): void
               <label for="sBenRelationship">Relationship</label>
               <input type="text" class="form-control" id="sBenRelationship" maxlength="<?= DT_MAX_BEN_REL ?>" placeholder="son, wife, brother..." aria-describedby="sBenRelationshipFb">
               <div class="invalid-feedback" id="sBenRelationshipFb">One of the fields is too long.</div>
+            </div>
+            <div class="form-group col-12 mt-3 mb-0">
+              <label for="sBenFile">Beneficiary identity file</label>
+              <div id="sBenCurrent" class="current-file mb-1" hidden>
+                Current file: <span id="sBenCurrentName"></span>
+                <div class="custom-control custom-checkbox mt-1">
+                  <input type="checkbox" class="custom-control-input" id="sRemoveBenFile">
+                  <label class="custom-control-label" for="sRemoveBenFile">Remove file</label>
+                </div>
+              </div>
+              <input type="file" class="form-control-file" id="sBenFile" accept=".pdf,.jpg,.jpeg,.png" aria-describedby="sBenFileNote sBenFileFb">
+              <div class="file-note" id="sBenFileNote">PDF, JPG, JPEG or PNG, maximum 5 MB.</div>
+              <div class="invalid-feedback" id="sBenFileFb">Only PDF, JPG, JPEG or PNG files are allowed.</div>
             </div>
           </div>
         </div>
@@ -1771,6 +2003,13 @@ $n         = dt_n();
           }
         },
         {
+          data: 'beneficiaryfile', orderable: false, searchable: false,
+          render: function (d) {
+            if (!d) { return '<span class="text-muted">No file</span>'; }
+            return '<a class="btn btn-secondary act-btn" href="' + encodeURI('../' + d) + '" target="_blank" rel="noopener"><i class="fas fa-file-alt" aria-hidden="true"></i> View</a>';
+          }
+        },
+        {
           data: null, orderable: false, searchable: false, className: 'text-center',
           render: function () {
             return '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit shareholder"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
@@ -1802,6 +2041,7 @@ $n         = dt_n();
       contact: '#sContact',
       address: '#sAddress',
       agreementfile: '#sFile',
+      beneficiaryfile: '#sBenFile',
       beneficiaryname: '#sBenName',
       beneficiarycontact: '#sBenContact',
       beneficiaryrelationship: '#sBenRelationship'
@@ -1847,6 +2087,14 @@ $n         = dt_n();
       $('#sBenContact').val(d ? d.beneficiarycontact : '');
       $('#sBenRelationship').val(d ? d.beneficiaryrelationship : '');
       $('#sRemoveFile').prop('checked', false);
+      $('#sRemoveBenFile').prop('checked', false);
+      if (d && d.beneficiaryfile) {
+        $('#sBenCurrentName').text(d.beneficiaryfile.split('/').pop());
+        $('#sBenCurrent').prop('hidden', false);
+      } else {
+        $('#sBenCurrentName').text('');
+        $('#sBenCurrent').prop('hidden', true);
+      }
       if (d && d.agreementfile) {
         $('#sCurrentName').text(d.agreementfile.split('/').pop());
         $('#sCurrent').prop('hidden', false);
@@ -1883,6 +2131,7 @@ $n         = dt_n();
       var benContact = $.trim($('#sBenContact').val());
       var benRel     = $.trim($('#sBenRelationship').val());
       var file       = $('#sFile')[0].files[0] || null;
+      var benFile    = $('#sBenFile')[0].files[0] || null;
 
       if (name === '') {
         $(markInvalid('name')).trigger('focus');
@@ -1891,6 +2140,11 @@ $n         = dt_n();
       var problem = fileProblem(file);
       if (problem) {
         $(markInvalid('agreementfile', problem)).trigger('focus');
+        return;
+      }
+      var benProblem = fileProblem(benFile);
+      if (benProblem) {
+        $(markInvalid('beneficiaryfile', benProblem)).trigger('focus');
         return;
       }
       if (benName === '' && (benContact !== '' || benRel !== '')) {
@@ -1909,6 +2163,8 @@ $n         = dt_n();
       fd.append('beneficiaryrelationship', benRel);
       fd.append('removefile', $('#sRemoveFile').is(':checked') ? '1' : '0');
       if (file) { fd.append('agreementfile', file); }
+      fd.append('removebeneficiaryfile', $('#sRemoveBenFile').is(':checked') ? '1' : '0');
+      if (benFile) { fd.append('beneficiaryfile', benFile); }
 
       var $btn = $('#btnSaveShareholder').prop('disabled', true);
       apiForm(fd).done(function (res) {
@@ -1950,6 +2206,16 @@ $n         = dt_n();
       }).fail(function () {
         $('#deleteModal').modal('hide');
       }).always(function () { $btn.prop('disabled', false); });
+    });
+</script>
+<script nonce="<?= $n ?>">
+    /* Beneficiary identity file: check type and size as soon as it is chosen */
+    $('#sBenFile').on('change', function () {
+      var problem = fileProblem(this.files[0]);
+      if (problem) {
+        markInvalid('beneficiaryfile', problem);
+        this.value = '';
+      }
     });
 </script>
 </body>
