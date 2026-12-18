@@ -8640,7 +8640,7 @@ function dt_lexp_read(): array
  */
 function dt_lexp_uncapitalize(int $stock, int $costMinor, int $capMinor): int
 {
-    if ($stock <= 0 || $capMinor <= 0) {
+    if (true || $stock <= 0 || $capMinor <= 0) { // capitalized amounts NEVER change Cost Each (Added Costs only)
         return $costMinor;
     }
     $value = max(0, $stock * $costMinor - $capMinor);
@@ -8678,7 +8678,7 @@ function dt_lexp_spread(array $animals, array $cost, array $group, int $amount, 
     foreach ($group as $gid) {
         $total += (int)$animals[$gid]['stock'];
     }
-    if ($total <= 0 || $amount <= 0) {
+    if (true || $total <= 0 || $amount <= 0) { // capitalized amounts NEVER change Cost Each (Added Costs only)
         return $cost;
     }
     $each = intdiv(2 * $amount + $total, 2 * $total);
@@ -9560,7 +9560,7 @@ function dt_modal_store(): void
             <div class="form-group col-md-4 ss-b" data-k="storetransfer storeissue storeadjust"><label for="ssQty">Quantity <span class="req">*</span></label><input type="number" class="form-control" id="ssQty" min="0.01" step="0.01" inputmode="decimal"><div class="helper-line" id="ssInfo" aria-live="polite"></div></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssDebA">Debit Account (Inventory) <span class="req">*</span></label><select class="form-control" id="ssDebA"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storetransfer"><label for="ssCreA">Credit Account <span class="req">*</span></label><select class="form-control" id="ssCreA"></select></div>
-            <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssTreat">Treatment <span class="req">*</span></label><select class="form-control" id="ssTreat"><option value="Expense">Expense</option><option value="Capitalize">Capitalize (adds to Cost Each)</option></select></div>
+            <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssTreat">Treatment <span class="req">*</span></label><select class="form-control" id="ssTreat"><option value="Expense">Expense</option><option value="Capitalize">Capitalize (adds to Added Costs)</option></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssDebit">Debit Account <span class="req">*</span></label><select class="form-control" id="ssDebit"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeissue"><label for="ssIssCr">Credit Account (Store Inventory) <span class="req">*</span></label><select class="form-control" id="ssIssCr"></select></div>
             <div class="form-group col-md-4 ss-b" data-k="storeadjust"><label for="ssCost">Cost Each ($) (Increase only)</label><input type="number" class="form-control" id="ssCost" min="0" step="0.01" inputmode="decimal" value="0"></div>
@@ -9719,7 +9719,7 @@ function dt_modal_lexpenses(): void
         <div class="modal-body">
           <div class="mb-3">
             <button type="button" class="btn btn-primary btn-sm" id="leNew"><i class="fas fa-plus mr-1" aria-hidden="true"></i> New Expense</button>
-            <span class="helper-line ml-2">Capitalize adds the cost to the Cost Each of the animal. Expense is charged to an expense account and does not change Cost Each.</span>
+            <span class="helper-line ml-2">Capitalize adds the cost to Added Costs only. Cost Each never changes. Expense is charged to an expense account.</span>
           </div>
           <table id="lexpTable" class="table table-hover table-bordered">
             <thead>
@@ -9768,7 +9768,7 @@ function dt_modal_lexpenses(): void
               <label for="leTreatment">Treatment <span class="req">*</span></label>
               <select class="form-control" id="leTreatment" aria-describedby="leTreatmentHelp">
                 <option value="">Select treatment</option>
-                <option value="Capitalize">Capitalize (adds to Cost Each)</option>
+                <option value="Capitalize">Capitalize (adds to Added Costs)</option>
                 <option value="Expense">Expense (does not change Cost Each)</option>
               </select>
               <div class="helper-line" id="leTreatmentHelp">Capitalize needs animals in stock.</div>
@@ -9852,7 +9852,7 @@ function dt_modal_lexpenses(): void
         </div>
         <div class="modal-body">
           <p>Delete expense <b id="ledNo"></b> (<b id="ledName"></b>)? This cannot be undone.</p>
-          <p class="helper-line mt-2">A capitalized amount comes out of the Cost Each of the animal. Its journal entry is removed and the paid amount goes back to the account.</p>
+          <p class="helper-line mt-2">A capitalized amount comes out of Added Costs. Cost Each is not changed. Its journal entry is removed and the paid amount goes back to the account.</p>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-danger btn-sm" id="btnConfirmLexpDelete"><i class="fas fa-trash mr-1" aria-hidden="true"></i> Delete</button>
@@ -21210,7 +21210,7 @@ list = uniq;
         if (tr === 'Capitalize' && amt > 0n && stock > 0n) {
           var base = stock * toMinor(r.costeach, 2) - (Number(lid) === editLid ? editCap : 0n);
           if (base < 0n) { base = 0n; }
-          info += ' | Cost each of every animal increases by ' + minorMoney((2n * amt + stock) / (2n * stock));
+          info += ' | Added Costs of every animal increase by ' + minorMoney((2n * amt + stock) / (2n * stock)) + ' (Cost Each does not change)';
         }
         if (tr === 'Capitalize' && stock <= 0n) { info += ' | Capitalize needs animals in stock.'; }
       }
