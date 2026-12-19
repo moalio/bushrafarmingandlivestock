@@ -1972,6 +1972,7 @@ function farm_wip_detail(PDO $pdo): array
     foreach ($materials as $r) { $cat['wipmaterial'][$r['id']] = ['m', farm_cents($r['totalcost'])]; }
     foreach ($transfers as $r) { $cat['wiptransfer'][$r['id']] = ['t', farm_cents($r['totalcost'])]; }
     $bal = ['a' => 0, 'm' => 0, 'c' => 0];
+    $showC = 0;   // running costs shown in the box: reset to 0 by a transfer, later costs added in full
     $ev  = $pdo->query("SELECT sourcetype, sourceid FROM journalentries WHERE sourcetype IN ('wipcost', 'wipmaterial', 'wiptransfer') ORDER BY journalentryid")->fetchAll(PDO::FETCH_NUM);
     foreach ($ev as [$evType, $evId]) {
         if (!isset($cat[$evType][(int)$evId])) {
@@ -1980,8 +1981,10 @@ function farm_wip_detail(PDO $pdo): array
         [$k, $c] = $cat[$evType][(int)$evId];
         if ($k !== 't') {
             $bal[$k] += $c;
+            if ($k === 'c') { $showC += $c; }
             continue;
         }
+        $showC = 0;
         $sum = array_sum($bal);
         if ($sum <= 0) {
             continue;
@@ -2004,7 +2007,7 @@ function farm_wip_detail(PDO $pdo): array
         'totals' => [
             'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'activities' => farm_money($pos['activities']), 'total' => farm_money($pos['materials'] + $pos['costs'] + $pos['activities']),
             'transferred' => farm_money($pos['transferred']), 'remaining' => farm_money($pos['remaining']), 'qty' => dt_qty($pos['qty']),
-            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($bal['c']),
+            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($showC),
         ],
         'materials' => $materials, 'costs' => $costs, 'transfers' => $transfers,
     ]];
@@ -7729,7 +7732,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         var tC = Math.min(cC, trC), tM = Math.min(mC, trC - tC), tA = trC - tC - tM;   // order: running costs, then materials, then activities
         $('#wbSumAct').text(fmMoney(t.leftact));
         $('#wbSumMat').text(fmMoney(t.leftmat));
-        $('#wbSumCost').text(fmMoney(num(t.transferred) > 0 ? 0 : t.leftcost));   // a transfer consumes the running costs
+        $('#wbSumCost').text(fmMoney(t.leftcost));
         var $a = $('#wbActBody').empty();
         if (!actRows.length) { emptyRow($a, 9, 'No farm activities yet'); }
         $.each(actRows, function (i, r) {
