@@ -66,7 +66,7 @@ require_once __DIR__ . '/../db.php';
 
 const DT_MAX_NOTE    = 255;
 const DT_MAX_PAGE    = 1000;
-const DT_PARTY_TYPES = ['Supplier', 'Customer', 'Lender'];
+const DT_PARTY_TYPES = ['Supplier', 'Lender'];
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
@@ -1970,7 +1970,7 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
 label .req { color: var(--danger); }
 .text-muted { color: var(--muted) !important; }
 .helper-line { margin-top: 4px; font-size: 13px; color: var(--muted); min-height: 19px; }
-.helper-line.warn { color: var(--warning); font-weight: 500; }
+.helper-line.warn { color: var(--text); font-weight: 500; }
 .journal-hint { border-left: 3px solid var(--brand-accent); background: var(--surface); padding: 8px 12px; font-size: 13px; color: var(--text); }
 .journal-hint strong { color: var(--brand-primary); }
 .setup-sql { background: var(--surface); border: 1px solid var(--line); padding: 12px; font-size: 13px; white-space: pre-wrap; word-break: break-word; margin: 10px 0 0; }
@@ -2269,7 +2269,7 @@ function dt_view_setup(): void
             <div class="card">
               <div class="card-body">
                 <h2 class="header-title mb-2">Database update needed</h2>
-                <p class="mb-0">Payments now support suppliers, customers and lenders with double entry. Run this SQL once in phpMyAdmin (database <b>bushrafarmingandlivestock</b>), then refresh this page. Existing payments are kept as supplier payments.</p>
+                <p class="mb-0">Payments now support suppliers and lenders with double entry. Run this SQL once in phpMyAdmin (database <b>bushrafarmingandlivestock</b>), then refresh this page. Existing payments are kept as supplier payments.</p>
                 <pre class="setup-sql"><?= dt_e(DT_SETUP_SQL) ?></pre>
               </div>
             </div>
@@ -2578,7 +2578,7 @@ $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Payments', 'heading' => 'Payments',
-    'sub' => 'Record money paid to suppliers, customers and lenders.',
+    'sub' => 'Record money paid to suppliers and lenders.',
 ];
 
 /* ---------- Render ---------- */
@@ -2828,9 +2828,9 @@ $n         = dt_n();
         { data: 'paymentdate', render: function (d) { return esc(d); } },
         {
           data: null, orderable: false, searchable: false, className: 'text-center',
-          render: function () {
+          render: function (d, type, row) {
             return '<button type="button" class="btn btn-success act-btn btn-send" title="Send voucher" aria-label="Send payment voucher"><i class="fas fa-paper-plane" aria-hidden="true"></i></button> ' +
-                   '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit payment"><i class="fas fa-edit" aria-hidden="true"></i></button> ' +
+                   (row.paidto === 'Customer' ? '' : '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit payment"><i class="fas fa-edit" aria-hidden="true"></i></button> ') +
                    '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete payment"><i class="fas fa-trash" aria-hidden="true"></i></button>';
           }
         }

@@ -43,6 +43,8 @@ require_once __DIR__ . '/../db.php';
 
 const DT_MAX_MEMO   = 255;
 const DT_MAX_PAYEE  = 150;
+const DT_MAX_CONTACT = 50;
+const DT_MAX_ADDRESS = 255;
 const DT_MAX_DESC   = 255;
 const DT_MAX_AMOUNT = 1000000000; // exclusive upper limit of one amount
 const DT_MAX_LINES  = 1000;
@@ -1323,6 +1325,52 @@ function dt_act_pay_delete(PDO $pdo): array
     });
 }
 
+/**
+ * Add a supplier from the bill modal (same fields and limits as pages/suppliers.php).
+ * Needs the Suppliers permission (People > Suppliers = menu 6, submenu 2).
+ *
+ * @throws DtFail On a missing permission or invalid input.
+ */
+function dt_act_supplier_add(PDO $pdo): array
+{
+    if (!dt_has_permission(6, 2)) {
+        throw new DtFail('You do not have permission to add suppliers.');
+    }
+
+    $name    = trim((string)($_POST['name'] ?? ''));
+    $contact = trim((string)($_POST['contact'] ?? ''));
+    $address = trim((string)($_POST['address'] ?? ''));
+
+    if ($name === '') {
+        throw new DtFail('Supplier name is required.', false, 'name');
+    }
+    if (mb_strlen($name) > DT_MAX_PAYEE) {
+        throw new DtFail('One of the fields is too long.', false, 'name');
+    }
+    if (mb_strlen($contact) > DT_MAX_CONTACT) {
+        throw new DtFail('One of the fields is too long.', false, 'contact');
+    }
+    if (mb_strlen($address) > DT_MAX_ADDRESS) {
+        throw new DtFail('One of the fields is too long.', false, 'address');
+    }
+
+    return dt_transaction(static function (PDO $pdo) use ($name, $contact, $address): array {
+        dt_q(
+            $pdo,
+            'INSERT INTO suppliers (name, contact, address) VALUES (:n, :c, :a)',
+            ['n' => $name, 'c' => $contact === '' ? null : $contact, 'a' => $address === '' ? null : $address]
+        );
+        $id = (int)$pdo->lastInsertId();
+        dt_log_expense($pdo, 'Add', 'Supplier added: ' . $name);
+
+        return [
+            'success'  => true,
+            'message'  => 'Supplier added successfully.',
+            'supplier' => ['id' => $id, 'name' => $name, 'contact' => $contact, 'address' => $address],
+        ];
+    });
+}
+
 /** Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping. */
 function dt_handle_post(): never
 {
@@ -1333,6 +1381,7 @@ function dt_handle_post(): never
     $handlers = [
         'list' => 'dt_act_list', 'bill' => 'dt_act_bill', 'bill_pay' => 'dt_act_bill_pay',
         'account_balance' => 'dt_act_account_balance',
+        'supplier_add' => 'dt_act_supplier_add',
         'save' => 'dt_act_save', 'delete' => 'dt_act_delete',
         'pay' => 'dt_act_pay', 'pay_delete' => 'dt_act_pay_delete',
     ];
@@ -1421,7 +1470,11 @@ function dt_load_ledger_accounts(PDO $pdo, string $type, array $hints): array
 function dt_load_payees(PDO $pdo): array
 {
     $all = [];
-    foreach (['SELECT DISTINCT payee FROM expensebillitems ORDER BY payee LIMIT 200', 'SELECT DISTINCT payee FROM expenses ORDER BY payee LIMIT 200'] as $sql) {
+    foreach ([
+        "SELECT name AS payee FROM suppliers WHERE LOWER(name) <> 'none' ORDER BY name LIMIT 200",
+        'SELECT DISTINCT payee FROM expensebillitems ORDER BY payee LIMIT 200',
+        'SELECT DISTINCT payee FROM expenses ORDER BY payee LIMIT 200',
+    ] as $sql) {
         try {
             foreach (dt_q($pdo, $sql)->fetchAll(PDO::FETCH_COLUMN) as $p) {
                 $all[(string)$p] = true;
@@ -1439,6 +1492,35 @@ function dt_load_payees(PDO $pdo): array
 /* ================================================================
  * 6. HTML SHELL (same look as payrolls.php)
  * ============================================================== */
+
+/**
+ * Suppliers (name, contact, address) plus the other known payees, for the Payee search box.
+ *
+ * @param list<string> $payees Other payees (no phone or address).
+ *
+ * @return list<array{name:string,contact:string,address:string}>
+ */
+function dt_load_suppliers(PDO $pdo, array $payees): array
+{
+    $out  = [];
+    $seen = [];
+    try {
+        $rows = dt_q($pdo, "SELECT name, contact, address FROM suppliers WHERE LOWER(name) <> 'none' ORDER BY name LIMIT 1000")->fetchAll();
+        foreach ($rows as $r) {
+            $out[] = ['name' => (string)$r['name'], 'contact' => (string)($r['contact'] ?? ''), 'address' => (string)($r['address'] ?? '')];
+            $seen[strtolower((string)$r['name'])] = true;
+        }
+    } catch (PDOException $e) {
+        dt_log_error('[expenses suppliers] skipped: ' . dt_describe_throwable($e));
+    }
+    foreach ($payees as $p) {
+        if (!isset($seen[strtolower($p)])) {
+            $out[] = ['name' => $p, 'contact' => '', 'address' => ''];
+        }
+    }
+
+    return $out;
+}
 
 function dt_app_css(): string
 {
@@ -1653,7 +1735,23 @@ table.info-lines tfoot td { font-weight: 600; border-top: 2px solid var(--line);
 .info-grid { display: flex; flex-wrap: wrap; gap: 8px 32px; margin-bottom: 14px; }
 .info-grid .lbl { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; }
 .info-grid .val { font-size: 15px; font-weight: 500; color: var(--heading); }
-.px40 { width: 40px; } .px60 { width: 60px; } .px120 { width: 120px; } .px130 { width: 130px; } .px160 { width: 160px; }
+.px40 { width: 40px; } .px60 { width: 60px; } .px120 { width: 120px; } .px130 { width: 130px; } .px160 { width: 160px; } .px260 { width: 380px; }
+.payee-wrap { display: flex; gap: 6px; align-items: center; }
+.payee-wrap .line-input { flex: 1; min-width: 0; }
+.payee-search { position: relative; flex: 1; min-width: 0; }
+#supBox { position: fixed; z-index: 2100; max-height: 260px; overflow-y: auto; background: #ffffff; border: 1px solid var(--brand-accent); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); }
+.sup-item { padding: 7px 12px; cursor: pointer; border-bottom: 1px solid var(--line); line-height: 1.35; }
+.sup-item:last-child { border-bottom: 0; }
+.sup-name { font-weight: 500; font-size: 14px; color: var(--heading); }
+.sup-sub { font-size: 12.5px; color: var(--muted); }
+.sup-item.active, .sup-item:hover { background: var(--brand-primary); }
+.sup-item.active .sup-name, .sup-item:hover .sup-name, .sup-item.active .sup-sub, .sup-item:hover .sup-sub { color: #ffffff; }
+.sup-empty { padding: 8px 12px; font-size: 13px; color: var(--muted); }
+.payee-search .ico-search { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); font-size: 13px; color: var(--muted); pointer-events: none; }
+.payee-search .line-input { width: 100%; padding-left: 32px; }
+.payee-search input::-webkit-calendar-picker-indicator { display: none !important; opacity: 0; }
+.btn-add-sup { flex: none; height: 34px; padding: 0 10px; font-size: 13px; font-weight: 500; white-space: nowrap; background: #ffffff; color: var(--brand-accent-dark); border: 1px solid var(--brand-accent-dark); border-radius: 0; cursor: pointer; }
+.btn-add-sup:hover { background: var(--brand-accent-dark); color: #ffffff; }
 
 /* ===== Tabs ===== */
 .nav-tabs { border-bottom: 1px solid var(--line); margin-bottom: 14px; }
@@ -1974,7 +2072,7 @@ function dt_modal_bill(string $today, array $payees): void
               <thead>
                 <tr>
                   <th class="px60">No</th>
-                  <th class="px160">Payee</th>
+                  <th class="px260">Payee</th>
                   <th>Description</th>
                   <th class="text-right px160">Amount</th>
                   <th class="px60 text-center">Action</th>
@@ -2162,6 +2260,44 @@ function dt_modal_delete(): void
 <?php
 }
 
+/** Add Supplier modal (opened from the Payee field of a bill line; same fields as pages/suppliers.php). */
+function dt_modal_supplier(): void
+{
+    ?>
+  <div class="modal fade" id="supplierModal" tabindex="-1" role="dialog" aria-labelledby="supplierModalTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered" role="document">
+      <form class="modal-content" id="supForm" novalidate autocomplete="off">
+        <div class="modal-header">
+          <h5 class="modal-title" id="supplierModalTitle">Add Supplier</h5>
+          <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-group">
+            <label for="supName">Supplier name <span class="req">*</span></label>
+            <input type="text" class="form-control" id="supName" maxlength="<?= DT_MAX_PAYEE ?>" required aria-describedby="supNameFb">
+            <div class="invalid-feedback" id="supNameFb">Supplier name is required.</div>
+          </div>
+          <div class="form-group">
+            <label for="supContact">Contact</label>
+            <input type="text" class="form-control" id="supContact" maxlength="<?= DT_MAX_CONTACT ?>" aria-describedby="supContactFb">
+            <div class="invalid-feedback" id="supContactFb">One of the fields is too long.</div>
+          </div>
+          <div class="form-group mb-0">
+            <label for="supAddress">Address</label>
+            <input type="text" class="form-control" id="supAddress" maxlength="<?= DT_MAX_ADDRESS ?>" aria-describedby="supAddressFb">
+            <div class="invalid-feedback" id="supAddressFb">One of the fields is too long.</div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-success btn-sm" id="btnSaveSup"><i class="fas fa-check mr-1" aria-hidden="true"></i> Submit</button>
+          <button type="button" class="btn btn-danger btn-sm" data-dismiss="modal">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+<?php
+}
+
 /** Delete payment confirm modal (opened over the view modal). */
 function dt_modal_delete_payment(): void
 {
@@ -2306,7 +2442,8 @@ $allNavigation = [
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
-$navigation = dt_filter_navigation($allNavigation);
+$navigation     = dt_filter_navigation($allNavigation);
+$canAddSupplier = dt_has_permission(6, 2);
 
 /** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
 $allUserMenu = [
@@ -2343,10 +2480,13 @@ dt_modal_pay($today);
 dt_modal_view();
 dt_modal_delete();
 dt_modal_delete_payment();
+dt_modal_supplier();
 
 $cfg = [
     'csrf' => $csrf, 'self' => 'expenses.php', 'today' => $today,
     'hasAccounts' => $accounts !== [], 'accounts' => $accounts,
+    'canAddSupplier' => $canAddSupplier,
+    'suppliers' => dt_load_suppliers($pdoGet, $payees),
     'expenseAccounts' => $expenseLedger['accounts'], 'payableAccounts' => $payableLedger['accounts'],
     'defaultExpense' => $expenseLedger['default'], 'defaultPayable' => $payableLedger['default'],
 ];
@@ -2685,7 +2825,93 @@ $n         = dt_n();
      * BILL MODAL (lines are added and removed with DOM nodes)
      * ============================================================== */
     var billRows = [];      // [{ tr, payee, desc, amt }]
-    var billBusy = false;
+    /* ---------- Payee search box (name, phone, address) ---------- */
+var SUP_LIST = CFG.suppliers || [];
+var supBox   = document.createElement('div');
+supBox.id = 'supBox';
+supBox.hidden = true;
+document.body.appendChild(supBox);
+var supInput = null, supIdx = -1, supSkip = false;
+
+function supHide() { supBox.hidden = true; supIdx = -1; }
+
+function supPick(s) {
+  if (!supInput) { return; }
+  var inp = supInput;
+  inp.value = s.name;
+  inp.classList.remove('is-invalid');
+  supHide();
+  supSkip = true;
+  inp.dispatchEvent(new Event('input'));   // keeps the total / validation logic working
+  supSkip = false;
+}
+
+function supShow(inp) {
+  supInput = inp;
+  var words = $.trim(inp.value).toLowerCase().split(/\s+/).filter(Boolean);
+  var found = [];
+  $.each(SUP_LIST, function (i, s) {
+    var hay = (s.name + ' ' + (s.contact || '') + ' ' + (s.address || '')).toLowerCase();
+    var ok = true;
+    $.each(words, function (j, w) { if (hay.indexOf(w) === -1) { ok = false; return false; } });
+    if (ok) { found.push(s); }
+    if (found.length >= 30) { return false; }
+  });
+
+  while (supBox.firstChild) { supBox.removeChild(supBox.firstChild); }
+  supIdx = -1;
+  if (!found.length) {
+    supBox.appendChild(el('div', 'sup-empty', 'No supplier found. Keep typing to use this name, or click + Supplier.'));
+  }
+  $.each(found, function (i, s) {
+    var row = el('div', 'sup-item');
+    row.appendChild(el('div', 'sup-name', s.name));
+    var sub = [];
+    if (s.contact) { sub.push(s.contact); }
+    if (s.address) { sub.push(s.address); }
+    if (sub.length) { row.appendChild(el('div', 'sup-sub', sub.join('  \u00B7  '))); }
+    row.addEventListener('mousedown', function (e) { e.preventDefault(); supPick(s); });
+    row._sup = s;
+    supBox.appendChild(row);
+  });
+
+  var r = inp.getBoundingClientRect();
+  supBox.style.left  = r.left + 'px';
+  supBox.style.top   = (r.bottom + 2) + 'px';
+  supBox.style.width = Math.max(r.width, 340) + 'px';
+  supBox.hidden = false;
+}
+
+function supMove(step) {
+  var items = supBox.querySelectorAll('.sup-item');
+  if (!items.length) { return; }
+  if (supIdx > -1) { items[supIdx].classList.remove('active'); }
+  supIdx = (supIdx + step + items.length) % items.length;
+  items[supIdx].classList.add('active');
+  items[supIdx].scrollIntoView({ block: 'nearest' });
+}
+
+function attachPayeeSearch(inp) {
+  inp.setAttribute('autocomplete', 'off');
+  inp.addEventListener('focus', function () { supShow(inp); });
+  inp.addEventListener('input', function () { if (!supSkip) { supShow(inp); } });
+  inp.addEventListener('blur', function () { setTimeout(function () { if (supInput === inp) { supHide(); } }, 150); });
+  inp.addEventListener('keydown', function (e) {
+    if (supBox.hidden || supInput !== inp) { return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); supMove(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); supMove(-1); }
+    else if (e.key === 'Enter' && supIdx > -1) {
+      e.preventDefault();
+      supPick(supBox.querySelectorAll('.sup-item')[supIdx]._sup);
+    }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); supHide(); }
+  });
+}
+
+window.addEventListener('resize', supHide);
+document.addEventListener('scroll', function (e) { if (e.target !== supBox) { supHide(); } }, true);
+
+var billBusy = false;
     var billReq  = 0;       // discards late answers when editing
 
     $('#bExpense, #bPayable').select2({ theme: 'bootstrap4', width: '100%', dropdownParent: $('#billModal') });
@@ -2707,8 +2933,29 @@ $n         = dt_n();
       pIn.type = 'text'; pIn.className = 'form-control line-input'; pIn.maxLength = <?= DT_MAX_PAYEE ?>;
       pIn.setAttribute('list', 'payeeList');
       pIn.setAttribute('aria-label', 'Payee');
+      pIn.placeholder = 'Search name, phone or address...';
       pIn.value = payee || '';
-      tdP.appendChild(pIn);
+      pIn.removeAttribute('list');
+      attachPayeeSearch(pIn);
+      var wrap = el('div', 'payee-wrap');
+      var sWrap = el('div', 'payee-search');
+var sIco = el('i', 'fas fa-search ico-search');
+sIco.setAttribute('aria-hidden', 'true');
+sWrap.appendChild(sIco);
+sWrap.appendChild(pIn);
+wrap.appendChild(sWrap);
+      if (CFG.canAddSupplier) {
+        var sBtn = document.createElement('button');
+        sBtn.type = 'button'; sBtn.className = 'btn-add-sup'; sBtn.title = 'Add a new supplier';
+        sBtn.setAttribute('aria-label', 'Add a new supplier');
+        var si = document.createElement('i');
+        si.className = 'fas fa-plus mr-1'; si.setAttribute('aria-hidden', 'true');
+        sBtn.appendChild(si);
+        sBtn.appendChild(document.createTextNode('Supplier'));
+        sBtn.addEventListener('click', function () { openSupplierModal(pIn); });
+        wrap.appendChild(sBtn);
+      }
+      tdP.appendChild(wrap);
 
       var tdD = document.createElement('td');
       var dIn = document.createElement('input');
@@ -3208,6 +3455,62 @@ $n         = dt_n();
         openView(viewId, 'pay');
       }).fail(function () {
         $('#payDelModal').modal('hide');
+      }).always(function () { $btn.prop('disabled', false); });
+    });
+
+    /* ================================================================
+     * ADD SUPPLIER (from the Payee field)
+     * ============================================================== */
+    var supTarget = null;   // the Payee input that opened the box
+
+    function supClear() {
+      $('#supName, #supContact, #supAddress').removeClass('is-invalid');
+      $('#supNameFb').text('Supplier name is required.');
+      $('#supContactFb, #supAddressFb').text('One of the fields is too long.');
+    }
+
+    function openSupplierModal(input) {
+      supTarget = input;
+      $('#supForm')[0].reset();
+      supClear();
+      $('#supName').val($.trim(input.value));   // what was already typed becomes the name
+      $('#supplierModal').modal('show');
+    }
+
+    $('#supplierModal').on('shown.bs.modal', function () { $('#supName').trigger('focus'); });
+    // Closing this box must keep the scroll lock of the bill modal
+    $('#supplierModal').on('hidden.bs.modal', function () {
+      if ($('#billModal').hasClass('show')) { $('body').addClass('modal-open'); }
+    });
+    $('#supName, #supContact, #supAddress').on('input', function () { $(this).removeClass('is-invalid'); });
+
+    $('#supForm').on('submit', function (e) {
+      e.preventDefault();
+      supClear();
+      var name = $.trim($('#supName').val());
+      if (name === '') { $('#supName').addClass('is-invalid').trigger('focus'); return; }
+
+      var $btn = $('#btnSaveSup').prop('disabled', true);
+      api({
+        action: 'supplier_add', name: name,
+        contact: $.trim($('#supContact').val()), address: $.trim($('#supAddress').val())
+      }).done(function (res) {
+        if (res.success) {
+          toastr.success(res.message);
+          var o = document.createElement('option');          // keep the suggestion list up to date
+          o.value = res.supplier.name;
+          document.getElementById('payeeList').appendChild(o);
+          SUP_LIST.push({ name: res.supplier.name, contact: res.supplier.contact || '', address: res.supplier.address || '' });
+          if (supTarget) { supTarget.value = res.supplier.name; supTarget.classList.remove('is-invalid'); }
+          $('#supplierModal').modal('hide');
+          return;
+        }
+        var map = { name: '#supName', contact: '#supContact', address: '#supAddress' };
+        if (res.field && map[res.field]) {
+          $(map[res.field] + 'Fb').text(res.message);
+          $(map[res.field]).addClass('is-invalid').trigger('focus');
+        }
+        toastr.error(res.message);
       }).always(function () { $btn.prop('disabled', false); });
     });
 

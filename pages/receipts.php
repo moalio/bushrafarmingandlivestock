@@ -61,7 +61,7 @@ require_once __DIR__ . '/../db.php';
 
 const DT_MAX_NOTE   = 255;
 const DT_MAX_PAGE   = 1000;
-const DT_PARTY_TYPES = ['Customer', 'Supplier', 'Lender'];
+const DT_PARTY_TYPES = ['Customer', 'Lender'];
 
 /** Note written by the Sales page with an invoice: such receipts are read-only here. */
 const DT_AUTO_NOTE = 'Received with invoice';
@@ -2560,7 +2560,7 @@ $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Receipts', 'heading' => 'Receipts',
-    'sub' => 'Record money received from customers, suppliers and lenders.',
+    'sub' => 'Record money received from customers and lenders.',
 ];
 
 /* ---------- Render ---------- */
@@ -2820,7 +2820,7 @@ $n         = dt_n();
             if (row.locked) {
               return send + '<span class="lock-note"><i class="fas fa-lock" aria-hidden="true"></i> Change it in Sales</span>';
             }
-            var edit = row.fromdeposit ? '' : '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit receipt"><i class="fas fa-edit" aria-hidden="true"></i></button> ';
+            var edit = (row.fromdeposit || row.receivedfrom === 'Supplier') ? '' : '<button type="button" class="btn btn-primary act-btn btn-edit" title="Edit" aria-label="Edit receipt"><i class="fas fa-edit" aria-hidden="true"></i></button> ';
             return send + edit +
                    '<button type="button" class="btn btn-danger act-btn btn-del" title="Delete" aria-label="Delete receipt"><i class="fas fa-trash" aria-hidden="true"></i></button>';
           }
