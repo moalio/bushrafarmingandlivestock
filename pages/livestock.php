@@ -21748,13 +21748,13 @@ list = uniq;
     $('#ssTreat').on('change', function () { fillDebit(0); });
 
     /* ---------- Issue: Livestock Type and Stage search (same as New Livestock Expense); #ssLive stays as the hidden holder of the id ---------- */
-    var IBOX = '#ssSName, #ssSType, #ssSStage';
-    $('#ssLive').closest('.form-group').children('label').first().html('Livestock Name, Type and Stage <span class="req">*</span>').attr('for', 'ssSName');
+    var IBOX = '#ssSType, #ssSStage';
+    $('#ssLive').closest('.form-group').children('label').first().html('Livestock Type and Stage <span class="req">*</span>').attr('for', 'ssSType');
     $('#ssLive').prop('hidden', true).after(
       '<div class="form-row" id="ssSearch">' +
-        '<div class="col-4"><input type="text" class="form-control le-search" id="ssSName" placeholder="Name..." maxlength="150" autocomplete="new-password" aria-label="Search livestock name"></div>' +
-        '<div class="col-4"><input type="text" class="form-control le-search" id="ssSType" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-label="Search livestock type"></div>' +
-        '<div class="col-4"><input type="text" class="form-control le-search" id="ssSStage" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-label="Search livestock stage"></div>' +
+        '' +
+        '<div class="col-6"><input type="text" class="form-control le-search" id="ssSType" placeholder="Type..." maxlength="100" autocomplete="new-password" aria-label="Search livestock type"></div>' +
+        '<div class="col-6"><input type="text" class="form-control le-search" id="ssSStage" placeholder="Stage..." maxlength="50" autocomplete="new-password" aria-label="Search livestock stage"></div>' +
       '</div>' +
       '<div class="helper-line" id="ssSPicked" aria-live="polite"></div>' +
       '<div class="sl-res" id="ssSRes" style="margin-top:4px" hidden><div class="sl-res-list" role="listbox" aria-label="Livestock results"></div></div>');
@@ -21762,19 +21762,19 @@ list = uniq;
     function isRows() { return (LK && LK.livestock) || []; }
     function isById(id) { var r = null; $.each(isRows(), function (i, a) { if (Number(a.livestockid) === Number(id)) { r = a; } }); return r; }
     function isClose() { $('#ssSRes').prop('hidden', true); }
-    function isSync() {
+    function isSyncNameType() {
       var a = isById($('#ssLive').val());
       $('#ssSName').val(a ? a.name : ''); $('#ssSType').val(a ? a.type : ''); $('#ssSStage').val(a ? a.stage : '');
       var lr = null;
       if (a) { table.rows().every(function () { if (Number(this.data().livestockid) === Number(a.livestockid)) { lr = this.data(); } }); }
       $('#ssSPicked').text(a ? 'Selected: ' + a.name + ' / ' + a.type + ' / ' + a.stage + ' (' + fmtInt(a.currentstock) + ' in stock, Cost Each ' + moneyS(lr ? baseCostEach(lr) : a.costeach) + ', Added Cost ' + moneyS(lr ? (lr.addedtotal || '0') : '0') + ')' : '');
     }
-    function isSyncOld() {
+    function isSync() {
       var a = isById($('#ssLive').val());
       $('#ssSType').val(a ? a.type : ''); $('#ssSStage').val(a ? a.stage : '');
       $('#ssSPicked').text(a ? 'Selected: ' + a.type + ' / ' + a.stage + ' (' + fmtInt($.grep(isRows(), function (x) { return String(x.type).toLowerCase() === String(a.type).toLowerCase() && String(x.stage).toLowerCase() === String(a.stage).toLowerCase(); }).reduce(function (s, x) { return s + Number(x.currentstock); }, 0)) + ' in stock)' : '');
     }
-    function isFind() {
+    function isFindNameType() {
       var n = $.trim($('#ssSName').val()).toLowerCase(), t = $.trim($('#ssSType').val()).toLowerCase(), s = $.trim($('#ssSStage').val()).toLowerCase();
       var list = $.grep(isRows(), function (a) {
         return String(a.name).toLowerCase().indexOf(n) !== -1 && String(a.type).toLowerCase().indexOf(t) !== -1 && String(a.stage).toLowerCase().indexOf(s) !== -1;
@@ -21790,7 +21790,7 @@ list = uniq;
       $('#ssSRes .sl-res-item').first().addClass('is-active');
       $('#ssSRes').prop('hidden', false);
     }
-    function isFindOld() {
+    function isFind() {
       var t = $.trim($('#ssSType').val()).toLowerCase(), s = $.trim($('#ssSStage').val()).toLowerCase();
       var list = $.grep(isRows(), function (a) { return String(a.type).toLowerCase().indexOf(t) !== -1 && String(a.stage).toLowerCase().indexOf(s) !== -1; });
       list.sort(function (x, y) { var a = String(x.type).toLowerCase(), b = String(y.type).toLowerCase(); if (a !== b) { return a < b ? -1 : 1; } a = String(x.stage).toLowerCase(); b = String(y.stage).toLowerCase(); return a < b ? -1 : (a > b ? 1 : 0); });
