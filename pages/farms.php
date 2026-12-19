@@ -7729,7 +7729,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         var tC = Math.min(cC, trC), tM = Math.min(mC, trC - tC), tA = trC - tC - tM;   // order: running costs, then materials, then activities
         $('#wbSumAct').text(fmMoney(t.leftact));
         $('#wbSumMat').text(fmMoney(t.leftmat));
-        $('#wbSumCost').text(fmMoney(t.leftcost));
+        $('#wbSumCost').text(fmMoney(num(t.transferred) > 0 ? 0 : t.leftcost));   // a transfer consumes the running costs
         var $a = $('#wbActBody').empty();
         if (!actRows.length) { emptyRow($a, 9, 'No farm activities yet'); }
         $.each(actRows, function (i, r) {
