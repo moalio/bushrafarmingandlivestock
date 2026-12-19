@@ -1875,13 +1875,15 @@ function farm_wip_position(PDO $pdo, int $batchId): array
         return $st->fetch(PDO::FETCH_NUM) ?: [0, 0];
     };
     [$mat]        = $one('SELECT COALESCE(SUM(totalcost), 0), 0 FROM workinprocessmaterials WHERE workinprocessbatchid = :b');
-    [$cost]       = $one('SELECT COALESCE(SUM(amount), 0), 0 FROM workinprocesscosts WHERE workinprocessbatchid = :b');
+    [$cost]       = $one('SELECT COALESCE(SUM(amount), 0), 0 FROM workinprocesscosts WHERE workinprocessbatchid = :b AND activitytype IS NULL');
+    [$act]        = $one('SELECT COALESCE(SUM(amount), 0), 0 FROM workinprocesscosts WHERE workinprocessbatchid = :b AND activitytype IS NOT NULL');
     [$tcost, $tq] = $one('SELECT COALESCE(SUM(totalcost), 0), COALESCE(SUM(quantity), 0) FROM wiptransfers WHERE workinprocessbatchid = :b');
     $m = farm_cents($mat);
     $c = farm_cents($cost);
+    $a = farm_cents($act);
     $t = farm_cents($tcost);
 
-    return ['materials' => $m, 'costs' => $c, 'transferred' => $t, 'remaining' => $m - $t, 'qty' => (float)$tq];   // remaining = MATERIAL cost left; running costs stay in WIP
+    return ['materials' => $m, 'costs' => $c, 'activities' => $a, 'transferred' => $t, 'remaining' => $m - $t, 'qty' => (float)$tq];   // remaining = MATERIAL cost left; running costs stay in WIP
 }
 
 /** A change must never leave a batch with more cost transferred than it holds. */
@@ -1972,7 +1974,7 @@ function farm_wip_detail(PDO $pdo): array
             'enddate' => (string)($b['enddate'] ?? ''), 'unit' => (string)($b['unit'] ?? ''),
         ],
         'totals' => [
-            'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'total' => farm_money($pos['materials'] + $pos['costs']),
+            'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'activities' => farm_money($pos['activities']), 'total' => farm_money($pos['materials'] + $pos['costs'] + $pos['activities']),
             'transferred' => farm_money($pos['transferred']), 'remaining' => farm_money($pos['remaining']), 'qty' => dt_qty($pos['qty']),
         ],
         'materials' => $materials, 'costs' => $costs, 'transfers' => $transfers,
@@ -4414,7 +4416,7 @@ $farmTabs['rm']['extras'] = array_map(static fn (array $r): array => [
 // Work in Process table rows (one value per field, same order as the fields), the id of each row, the costs of each batch
 // (view workinprocesssummary: materials, other costs, total) and its Status badge
 $wipRows = $pdo->query('SELECT b.workinprocessbatchid, b.batchname, b.startdate, b.enddate, b.expectedoutput, b.unit, b.status, b.note,
-        COALESCE(s.materialscost, 0) AS materialscost, COALESCE(s.runningcosts, 0) AS runningcosts, COALESCE(s.totalcost, 0) AS totalcost, COALESCE(w.tcost, 0) AS transferredcost, COALESCE(w.tqty, 0) AS transferredqty
+        COALESCE(s.materialscost, 0) AS materialscost, COALESCE((SELECT SUM(c.amount) FROM workinprocesscosts c WHERE c.workinprocessbatchid = b.workinprocessbatchid AND c.activitytype IS NULL), 0) AS runningcosts, COALESCE(s.totalcost, 0) AS totalcost, COALESCE(w.tcost, 0) AS transferredcost, COALESCE(w.tqty, 0) AS transferredqty
     FROM workinprocessbatches b
     LEFT JOIN workinprocesssummary s ON s.workinprocessbatchid = b.workinprocessbatchid
     LEFT JOIN (SELECT workinprocessbatchid, SUM(totalcost) AS tcost, SUM(quantity) AS tqty
