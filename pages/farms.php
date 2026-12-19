@@ -2007,7 +2007,7 @@ function farm_wip_detail(PDO $pdo): array
         'totals' => [
             'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'activities' => farm_money($pos['activities']), 'total' => farm_money($pos['materials'] + $pos['costs'] + $pos['activities']),
             'transferred' => farm_money($pos['transferred']), 'remaining' => farm_money($pos['remaining']), 'qty' => dt_qty($pos['qty']),
-            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($showC),
+            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($bal['c']),
         ],
         'materials' => $materials, 'costs' => $costs, 'transfers' => $transfers,
     ]];
@@ -4448,7 +4448,7 @@ $farmTabs['rm']['extras'] = array_map(static fn (array $r): array => [
 // Work in Process table rows (one value per field, same order as the fields), the id of each row, the costs of each batch
 // (view workinprocesssummary: materials, other costs, total) and its Status badge
 $wipRows = $pdo->query('SELECT b.workinprocessbatchid, b.batchname, b.startdate, b.enddate, b.expectedoutput, b.unit, b.status, b.note,
-        COALESCE(s.materialscost, 0) AS materialscost, COALESCE((SELECT SUM(c.amount) FROM workinprocesscosts c WHERE c.workinprocessbatchid = b.workinprocessbatchid AND c.activitytype IS NULL), 0) AS runningcosts, COALESCE(s.totalcost, 0) AS totalcost, COALESCE(w.tcost, 0) AS transferredcost, COALESCE(w.tqty, 0) AS transferredqty
+        COALESCE(s.materialscost, 0) AS materialscost, COALESCE((SELECT SUM(c.amount) FROM workinprocesscosts c WHERE c.workinprocessbatchid = b.workinprocessbatchid AND c.activitytype IS NULL), 0) AS runningcosts, (COALESCE((SELECT SUM(wm.totalcost) FROM workinprocessmaterials wm WHERE wm.workinprocessbatchid = b.workinprocessbatchid), 0) + COALESCE((SELECT SUM(wc.amount) FROM workinprocesscosts wc WHERE wc.workinprocessbatchid = b.workinprocessbatchid), 0)) AS totalcost, COALESCE(w.tcost, 0) AS transferredcost, COALESCE(w.tqty, 0) AS transferredqty
     FROM workinprocessbatches b
     LEFT JOIN workinprocesssummary s ON s.workinprocessbatchid = b.workinprocessbatchid
     LEFT JOIN (SELECT workinprocessbatchid, SUM(totalcost) AS tcost, SUM(quantity) AS tqty
@@ -7701,7 +7701,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         $('#wbInfo').text('Start date: ' + b.startdate + (b.enddate ? ' | End date: ' + b.enddate : '') + (b.expected ? ' | Expected output: ' + b.expected + (b.unit ? ' ' + b.unit : '') : '') + (open ? '' : ' | Closed on ' + b.closeddate));
         $('#wbSumMat').text(fmMoney(t.materials));
         $('#wbSumCost').text(fmMoney(t.costs));
-        $('#wbSumTotal').text(fmMoney(t.total));
+        $('#wbSumTotal').text(fmMoney((Math.round(num(t.transferred) * 100) + Math.round(num(t.remaining) * 100)) / 100));
         $('#wbSumTrf').text(fmMoney(t.transferred));
         $('#wbSumRem').text(fmMoney(t.remaining));
         $('#wbSumQty').text(t.qty + ' / ' + (b.expected || '-') + (b.unit ? ' ' + b.unit : ''));
