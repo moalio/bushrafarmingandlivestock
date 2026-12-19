@@ -21428,6 +21428,7 @@ list = uniq;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b727b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='8'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E");
 }
 #leSRes { margin-top: 4px; }
+#ssSRes .sl-res-item { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
 #lexpModal .sl-res-item { grid-template-columns: minmax(0, 2fr) minmax(0, 1.5fr) minmax(0, 1.5fr) auto; }
 .ls-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
 .ls-card { background: #ffffff; border: 1px solid var(--line); border-top: 3px solid var(--brand-accent); padding: 12px; display: flex; flex-direction: column; gap: 6px; }
@@ -21783,7 +21784,7 @@ list = uniq;
       var h = '';
       $.each(list.slice(0, 100), function (i, a) {
         h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
-             '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+             '<span class="sl-res-name">' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
              '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
       });
       $('#ssSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
@@ -21803,7 +21804,7 @@ list = uniq;
       var h = '';
       $.each(uniq.slice(0, 100), function (i, a) {
         h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
-             '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+             '<span class="sl-res-name">' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
              '<span class="sl-res-stock">' + fmtInt(a.total) + ' in stock</span></button>';
       });
       $('#ssSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
@@ -23194,7 +23195,7 @@ list = uniq;
         var h = '';
         $.each(list.slice(0, LIMIT), function (i, a) {
             h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
-                 '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-name">' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
                  '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
         });
         $('#bRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
@@ -23324,7 +23325,7 @@ list = uniq;
         var h = '';
         $.each(list.slice(0, LIMIT), function (i, a) {
             h += '<button type="button" tabindex="-1" role="option" class="sl-res-item" data-id="' + Number(a.livestockid) + '">' +
-                 '<span class="sl-res-name">' + esc(a.name) + '</span><span>' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
+                 '<span class="sl-res-name">' + esc(a.type) + '</span><span>' + esc(a.stage) + '</span>' +
                  '<span class="sl-res-stock">' + fmtInt(a.currentstock) + ' in stock</span></button>';
         });
         $('#laSRes .sl-res-list').html(h || '<div class="sl-res-empty">No livestock found.</div>');
