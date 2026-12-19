@@ -5257,9 +5257,9 @@ foreach ($wbGoods as $g) {
       <div class="modal-body">
         <p class="design-note mb-2" id="wbInfo"></p>
         <div class="wb-sum">
-          <div class="wb-box"><div class="lbl">Farm Activities Costs</div><div class="val" id="wbSumAct">$0.00</div></div>
-          <div class="wb-box"><div class="lbl">Raw Materials Cost</div><div class="val" id="wbSumMat">$0.00</div></div>
-          <div class="wb-box"><div class="lbl">Running Costs</div><div class="val" id="wbSumCost">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Farm Activities Left</div><div class="val" id="wbSumAct">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Raw Materials Left</div><div class="val" id="wbSumMat">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Running Costs Left</div><div class="val" id="wbSumCost">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Total Cost</div><div class="val" id="wbSumTotal">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Transferred</div><div class="val" id="wbSumTrf">$0.00</div></div>
           <div class="wb-box warn"><div class="lbl">Cost Left in WIP</div><div class="val" id="wbSumRem">$0.00</div></div>
@@ -7694,6 +7694,13 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         $('#wbSumAct').text(fmMoney(actBal / 100));
         $('#wbSumMat').text(fmMoney(t.materials));
         $('#wbSumCost').text(fmMoney(t.costs));
+        // Each box = what is left after the transfers (cost spread by stored value, rounding goes to activities)
+        var tcT = Math.round(num(t.total) * 100), trC = Math.round(num(t.transferred) * 100);
+        var mC = Math.round(num(t.materials) * 100), cC = Math.round(num(t.costs) * 100);
+        var tM = tcT > 0 ? Math.round(mC * trC / tcT) : 0, tC = tcT > 0 ? Math.round(cC * trC / tcT) : 0, tA = trC - tM - tC;
+        $('#wbSumAct').text(fmMoney((actBal - tA) / 100));
+        $('#wbSumMat').text(fmMoney((mC - tM) / 100));
+        $('#wbSumCost').text(fmMoney((cC - tC) / 100));
         var $a = $('#wbActBody').empty();
         if (!actRows.length) { emptyRow($a, 9, 'No farm activities yet'); }
         $.each(actRows, function (i, r) {
