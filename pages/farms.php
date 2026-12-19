@@ -7697,10 +7697,10 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         // Each box = what is left after the transfers (cost spread by stored value, rounding goes to activities)
         var tcT = Math.round(num(t.total) * 100), trC = Math.round(num(t.transferred) * 100);
         var mC = Math.round(num(t.materials) * 100), cC = Math.round(num(t.costs) * 100);
-        var tM = tcT > 0 ? Math.round(mC * trC / tcT) : 0, tC = tcT > 0 ? Math.round(cC * trC / tcT) : 0, tA = trC - tM - tC;
+        var tC = Math.min(cC, trC), tM = Math.min(mC, trC - tC), tA = trC - tC - tM;   // order: running costs, then materials, then activities
         $('#wbSumAct').text(fmMoney((actBal - tA) / 100));
         $('#wbSumMat').text(fmMoney((mC - tM) / 100));
-        $('#wbSumCost').text(fmMoney(trC > 0 ? 0 : cC / 100));   // any transfer consumes the running costs
+        $('#wbSumCost').text(fmMoney((cC - tC) / 100));
         var $a = $('#wbActBody').empty();
         if (!actRows.length) { emptyRow($a, 9, 'No farm activities yet'); }
         $.each(actRows, function (i, r) {
