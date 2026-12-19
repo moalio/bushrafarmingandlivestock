@@ -7688,7 +7688,12 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         WB.acts = {};
         var actBal = 0;
         $.each(actRows, function (i, r) { actBal += Math.round(num(r.amount) * 100); });
-        $('#wbSumAct').text(fmMoney(actBal / 100));
+        var wbQty = num(t.qty), wbExp = num(b.expected);
+        var wbOut = (wbQty > 0 && wbExp > 0) ? Math.min(1, wbQty / wbExp) : 0;
+        var wbPart = num(t.transferred) > 0 ? (num(t.remaining) <= 0 ? 0 : 1 - wbOut) : 1;
+        $('#wbSumAct').text(fmMoney(r2(actBal / 100 * wbPart)));
+        $('#wbSumMat').text(fmMoney(r2(num(t.materials) * wbPart)));
+        $('#wbSumCost').text(fmMoney(num(t.transferred) > 0 ? 0 : num(t.costs)));
         var $a = $('#wbActBody').empty();
         if (!actRows.length) { emptyRow($a, 9, 'No farm activities yet'); }
         $.each(actRows, function (i, r) {
