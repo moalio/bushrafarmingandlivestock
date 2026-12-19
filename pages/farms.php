@@ -7701,7 +7701,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         $('#wbInfo').text('Start date: ' + b.startdate + (b.enddate ? ' | End date: ' + b.enddate : '') + (b.expected ? ' | Expected output: ' + b.expected + (b.unit ? ' ' + b.unit : '') : '') + (open ? '' : ' | Closed on ' + b.closeddate));
         $('#wbSumMat').text(fmMoney(t.materials));
         $('#wbSumCost').text(fmMoney(t.costs));
-        $('#wbSumTotal').text(fmMoney(t.total));
+        $('#wbSumTotal').text(fmMoney(r2(num(t.leftact) + num(t.leftmat) + num(t.leftcost))));
         $('#wbSumTrf').text(fmMoney(t.transferred));
         $('#wbSumRem').text(fmMoney(t.remaining));
         $('#wbSumQty').text(t.qty + ' / ' + (b.expected || '-') + (b.unit ? ' ' + b.unit : ''));
