@@ -1972,7 +1972,6 @@ function farm_wip_detail(PDO $pdo): array
     foreach ($materials as $r) { $cat['wipmaterial'][$r['id']] = ['m', farm_cents($r['totalcost'])]; }
     foreach ($transfers as $r) { $cat['wiptransfer'][$r['id']] = ['t', farm_cents($r['totalcost'])]; }
     $bal = ['a' => 0, 'm' => 0, 'c' => 0];
-    $trfShown = 0;   // Transferred box: activities share + materials share only (running costs = 0)
     $showC = 0;   // running costs shown in the box: reset to 0 by a transfer, later costs added in full
     $ev  = $pdo->query("SELECT sourcetype, sourceid FROM journalentries WHERE sourcetype IN ('wipcost', 'wipmaterial', 'wiptransfer') ORDER BY journalentryid")->fetchAll(PDO::FETCH_NUM);
     foreach ($ev as [$evType, $evId]) {
@@ -1996,7 +1995,6 @@ function farm_wip_detail(PDO $pdo): array
         $bal['c'] -= $tc;
         $bal['m'] -= $tm;
         $bal['a'] -= $take - $tc - $tm;
-        $trfShown += $take - $tc;   // take = activities + materials + running share; running share ($tc) is left out
     }
 
     return ['success' => true, 'data' => [
@@ -2009,7 +2007,7 @@ function farm_wip_detail(PDO $pdo): array
         'totals' => [
             'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'activities' => farm_money($pos['activities']), 'total' => farm_money($pos['materials'] + $pos['costs'] + $pos['activities']),
             'transferred' => farm_money($pos['transferred']), 'remaining' => farm_money($pos['remaining']), 'qty' => dt_qty($pos['qty']),
-            'trfshown' => farm_money($trfShown), 'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($showC),
+            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($showC),
         ],
         'materials' => $materials, 'costs' => $costs, 'transfers' => $transfers,
     ]];
@@ -7704,7 +7702,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         $('#wbSumMat').text(fmMoney(t.materials));
         $('#wbSumCost').text(fmMoney(t.costs));
         $('#wbSumTotal').text(fmMoney((Math.round(num(t.transferred) * 100) + Math.round(num(t.remaining) * 100)) / 100));
-        $('#wbSumTrf').text(fmMoney(t.trfshown));
+        $('#wbSumTrf').text(fmMoney(t.transferred));
         $('#wbSumRem').text(fmMoney(t.remaining));
         $('#wbSumQty').text(t.qty + ' / ' + (b.expected || '-') + (b.unit ? ' ' + b.unit : ''));
         $('#modal-wb .wb-open-only').prop('hidden', !open);
