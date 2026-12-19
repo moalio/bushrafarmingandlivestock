@@ -1990,8 +1990,8 @@ function farm_wip_detail(PDO $pdo): array
             continue;
         }
         $take = min($c, $sum);
-        $tc   = (int)round($bal['c'] * $take / $sum);
-        $tm   = (int)round($bal['m'] * $take / $sum);
+        $tc   = min($bal['c'], $take);   // running costs: taken in full by a transfer
+        $tm   = ($bal['a'] + $bal['m']) > 0 ? (int)round($bal['m'] * ($take - $tc) / ($bal['a'] + $bal['m'])) : 0;
         $bal['c'] -= $tc;
         $bal['m'] -= $tm;
         $bal['a'] -= $take - $tc - $tm;
@@ -2403,7 +2403,9 @@ function farm_wip_transfer_save(PDO $pdo): array
             if ($remQty <= 0.00005) {
                 throw new FarmFail('The expected output was already transferred. Tick Final transfer to move the material cost that is left.', 'wt-quantity');
             }
-            $totalCents = (int)round($matLeftCents * min(1.0, $qtyF / $remQty));   // material cost x quantity / expected quantity left
+            $left       = farm_wip_left($pdo, $batchId);
+            $share      = min(1.0, $qtyF / $remQty);
+            $totalCents = min($matLeftCents, $left['c'] + (int)round($left['a'] * $share) + (int)round($left['m'] * $share));   // running costs 100% + (activities + materials) x quantity / expected quantity left
         }
         $eachCost = farm_unit_cost($totalCents, $qtyF);   // 6 decimals
 
@@ -2422,6 +2424,53 @@ function farm_wip_transfer_save(PDO $pdo): array
     });
 
     return ['success' => true, 'message' => 'Transfer #' . $id . ' from WIP-' . $batchId . ' saved successfully.', 'id' => $id];
+}
+
+/** What is left in a batch after its transfers, in cents: a = farm activities, m = raw materials, c = running costs.
+ *  A transfer takes ALL the running costs (box back to $0.00) plus its share of activities and materials; later costs stay in full. */
+function farm_wip_left(PDO $pdo, int $batchId): array
+{
+    $rows = static function (string $sql) use ($pdo, $batchId): array {
+        $st = $pdo->prepare($sql);
+        $st->execute(['b' => $batchId]);
+
+        return $st->fetchAll(PDO::FETCH_NUM);
+    };
+    $cat = [];
+    foreach ($rows('SELECT workinprocesscostid, activitytype, amount FROM workinprocesscosts WHERE workinprocessbatchid = :b') as [$i, $type, $amt]) {
+        $cat['wipcost'][(int)$i] = [((string)($type ?? '')) !== '' ? 'a' : 'c', farm_cents($amt)];
+    }
+    foreach ($rows('SELECT workinprocessmaterialid, totalcost FROM workinprocessmaterials WHERE workinprocessbatchid = :b') as [$i, $amt]) {
+        $cat['wipmaterial'][(int)$i] = ['m', farm_cents($amt)];
+    }
+    foreach ($rows('SELECT wiptransferid, totalcost FROM wiptransfers WHERE workinprocessbatchid = :b') as [$i, $amt]) {
+        $cat['wiptransfer'][(int)$i] = ['t', farm_cents($amt)];
+    }
+    $bal = ['a' => 0, 'm' => 0, 'c' => 0];
+    $ev  = $pdo->query("SELECT sourcetype, sourceid FROM journalentries WHERE sourcetype IN ('wipcost', 'wipmaterial', 'wiptransfer') ORDER BY journalentryid")->fetchAll(PDO::FETCH_NUM);
+    foreach ($ev as [$evType, $evId]) {
+        if (!isset($cat[$evType][(int)$evId])) {
+            continue;   // another batch
+        }
+        [$k, $c] = $cat[$evType][(int)$evId];
+        if ($k !== 't') {
+            $bal[$k] += $c;
+            continue;
+        }
+        $sum = array_sum($bal);
+        if ($sum <= 0) {
+            continue;
+        }
+        $take = min($c, $sum);
+        $tc   = min($bal['c'], $take);   // running costs: taken in full
+        $am   = $bal['a'] + $bal['m'];
+        $tm   = $am > 0 ? (int)round($bal['m'] * ($take - $tc) / $am) : 0;
+        $bal['c'] -= $tc;
+        $bal['m'] -= $tm;
+        $bal['a'] -= $take - $tc - $tm;
+    }
+
+    return $bal;
 }
 
 /** Unit cost with 6 decimals from a total in cents and a quantity (never rounded to 2 decimals). */
@@ -7979,7 +8028,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         else if (rem <= 0) { msg = 'No cost is left in this batch. Add costs first, or tick Final transfer.'; }
         else if (exp <= 0) { msg = 'Set the Expected Output of the batch first (Edit), or tick Final transfer.'; }
         else if (exp - done <= 0.00005) { msg = 'The expected output was already transferred. Tick Final transfer to move the cost that is left.'; }
-        else { cost = r2(rem * Math.min(1, q / (exp - done))); }
+        else { var sh = Math.min(1, q / (exp - done)); cost = Math.min(rem, r2(num(d.totals.leftcost) + r2(num(d.totals.leftact) * sh) + r2(num(d.totals.leftmat) * sh))); }
         if (cost === null) { $e.text(msg); return; }
         $e.text('Cost moved out of WIP: ' + fmMoney(cost) + ' ($' + (cost / q).toFixed(4) + ' each). Cost left after this: ' + fmMoney(r2(rem - cost)) + '. Includes materials, running costs and farm activities.');
     }
