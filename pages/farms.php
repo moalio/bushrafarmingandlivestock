@@ -1956,7 +1956,7 @@ function farm_wip_detail(PDO $pdo): array
 
     $transfers = array_map(static fn (array $r): array => [
         'id' => (int)$r['id'], 'date' => (string)$r['transferdate'], 'name' => (string)$r['name'], 'unit' => (string)$r['unit'],
-        'quantity' => dt_qty($r['quantity']), 'costeach' => farm_dec($r['costeach']), 'totalcost' => farm_dec($r['totalcost']), 'final' => (int)$r['isfinal'] === 1,
+        'quantity' => dt_qty($r['quantity']), 'costeach' => number_format((float)$r['costeach'], 6, '.', ''), 'totalcost' => farm_dec($r['totalcost']), 'final' => (int)$r['isfinal'] === 1,
     ], $list('SELECT t.wiptransferid AS id, t.transferdate, COALESCE(g.finishedgoodname, \'\') AS name, COALESCE(g.unit, \'\') AS unit, t.quantity, t.costeach, t.totalcost, t.isfinal
         FROM wiptransfers t LEFT JOIN finishedgoods g ON g.finishedgoodid = t.finishedgoodid
         WHERE t.workinprocessbatchid = :b ORDER BY t.transferdate, t.wiptransferid'));
@@ -2290,7 +2290,11 @@ function farm_wip_transfer_save(PDO $pdo): array
 /** Unit cost with 6 decimals from a total in cents and a quantity (never rounded to 2 decimals). */
 function farm_unit_cost(int $totalCents, float $qty): string
 {
-    return $qty > 0 ? number_format(($totalCents / 100) / $qty, 6, '.', '') : '0.000000';
+    $each = $qty > 0 ? ($totalCents / 100) / $qty : 0.0;   // total / quantity, never rounded to cents
+if ($each > 99999999.999999) {
+    throw new FarmFail('The unit cost is too large for this quantity. Check the quantity.', 'wt-quantity');
+}
+return number_format($each, 6, '.', '');
 }
 
 function farm_wip_transfer_save_old(PDO $pdo): array
@@ -6320,7 +6324,9 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
     function esc(s) { return $('<div>').text(s == null ? '' : s).html(); }
     function fmMoney(v) {
         var n = Number(v) || 0;
-        return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        var dp = 2, mm = (typeof v === 'string') ? /\.(\d+)$/.exec(v.trim()) : null;
+if (mm && mm[1].length > 2) { dp = Math.min(6, Math.max(4, mm[1].replace(/0+$/, '').length)); }   // unit costs: 4 to 6 decimals
+return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
     }
 
     $(window).on('scroll', function () { $('.scroll-to-top').toggle($(this).scrollTop() > 100); });
