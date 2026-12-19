@@ -1966,6 +1966,34 @@ function farm_wip_detail(PDO $pdo): array
 
     $pos = farm_wip_position($pdo, $id);
 
+    // Replay the journal in posting order: a transfer takes its share of what existed before it; later costs stay in full
+    $cat = [];
+    foreach ($costs as $r)     { $cat['wipcost'][$r['id']]     = [$r['type'] !== '' ? 'a' : 'c', farm_cents($r['amount'])]; }
+    foreach ($materials as $r) { $cat['wipmaterial'][$r['id']] = ['m', farm_cents($r['totalcost'])]; }
+    foreach ($transfers as $r) { $cat['wiptransfer'][$r['id']] = ['t', farm_cents($r['totalcost'])]; }
+    $bal = ['a' => 0, 'm' => 0, 'c' => 0];
+    $ev  = $pdo->query("SELECT sourcetype, sourceid FROM journalentries WHERE sourcetype IN ('wipcost', 'wipmaterial', 'wiptransfer') ORDER BY journalentryid")->fetchAll(PDO::FETCH_NUM);
+    foreach ($ev as [$evType, $evId]) {
+        if (!isset($cat[$evType][(int)$evId])) {
+            continue;   // another batch
+        }
+        [$k, $c] = $cat[$evType][(int)$evId];
+        if ($k !== 't') {
+            $bal[$k] += $c;
+            continue;
+        }
+        $sum = array_sum($bal);
+        if ($sum <= 0) {
+            continue;
+        }
+        $take = min($c, $sum);
+        $tc   = (int)round($bal['c'] * $take / $sum);
+        $tm   = (int)round($bal['m'] * $take / $sum);
+        $bal['c'] -= $tc;
+        $bal['m'] -= $tm;
+        $bal['a'] -= $take - $tc - $tm;
+    }
+
     return ['success' => true, 'data' => [
         'batch' => [
             'id' => (int)$b['workinprocessbatchid'], 'no' => 'WIP-' . (int)$b['workinprocessbatchid'], 'name' => (string)$b['batchname'],
@@ -1976,6 +2004,7 @@ function farm_wip_detail(PDO $pdo): array
         'totals' => [
             'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'activities' => farm_money($pos['activities']), 'total' => farm_money($pos['materials'] + $pos['costs'] + $pos['activities']),
             'transferred' => farm_money($pos['transferred']), 'remaining' => farm_money($pos['remaining']), 'qty' => dt_qty($pos['qty']),
+            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($bal['c']),
         ],
         'materials' => $materials, 'costs' => $costs, 'transfers' => $transfers,
     ]];
@@ -7698,9 +7727,9 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         var tcT = Math.round(num(t.total) * 100), trC = Math.round(num(t.transferred) * 100);
         var mC = Math.round(num(t.materials) * 100), cC = Math.round(num(t.costs) * 100);
         var tC = Math.min(cC, trC), tM = Math.min(mC, trC - tC), tA = trC - tC - tM;   // order: running costs, then materials, then activities
-        $('#wbSumAct').text(fmMoney((actBal - tA) / 100));
-        $('#wbSumMat').text(fmMoney((mC - tM) / 100));
-        $('#wbSumCost').text(fmMoney((cC - tC) / 100));
+        $('#wbSumAct').text(fmMoney(t.leftact));
+        $('#wbSumMat').text(fmMoney(t.leftmat));
+        $('#wbSumCost').text(fmMoney(t.leftcost));
         var $a = $('#wbActBody').empty();
         if (!actRows.length) { emptyRow($a, 9, 'No farm activities yet'); }
         $.each(actRows, function (i, r) {
