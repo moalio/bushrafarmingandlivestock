@@ -5487,7 +5487,7 @@ function dt_act_list(PDO $pdo): array
     foreach ($rows as $r) {
         $k            = mb_strtolower((string)($r['type'] ?? '')) . '|' . mb_strtolower((string)($r['stage'] ?? ''));
         $grpStock[$k] = ($grpStock[$k] ?? 0) + (int)($r['currentstock'] ?? 0);
-        $grpExp[$k]   = ($grpExp[$k] ?? 0) + ($exp[(int)$r['livestockid']] ?? 0);
+        $grpExp[$k]   = ($grpExp[$k] ?? 0) + ($exp[(int)$r['livestockid']] ?? 0) + ($iss[(int)$r['livestockid']] ?? 0);
     }
 
     $out = [];
@@ -5497,10 +5497,10 @@ function dt_act_list(PDO $pdo): array
         $k     = mb_strtolower((string)($r['type'] ?? '')) . '|' . mb_strtolower((string)($r['stage'] ?? ''));
         $gs    = $grpStock[$k] ?? 0;
         $share = ($gs > 0 && $stock > 0) ? intdiv(2 * ($grpExp[$k] ?? 0) * $stock + $gs, 2 * $gs) : 0;
-        $added   = $share + ($iss[$id] ?? 0);
+        $added   = $share;
         /* Added Costs is frozen: recalculated ONLY when expenses / store issues change, never by purchase, sale or return. */
         $perUnit = $stock > 0 ? intdiv(2 * $added + $stock, 2 * $stock) : 0;
-        $sig     = ($grpExp[$k] ?? 0) + ($iss[$id] ?? 0);
+        $sig     = ($grpExp[$k] ?? 0);
         $sv      = $saved[$id] ?? ['addedeach' => null, 'addedpool' => null];
         $each    = $sv['addedeach'] === null ? -1 : dt_sum_to_minor((string)$sv['addedeach']);
         if ($each < 0 || $sv['addedpool'] === null || dt_sum_to_minor((string)$sv['addedpool']) !== $sig || ($each === 0 && $sig > 0 && $stock > 0)) {
@@ -9372,7 +9372,11 @@ function dt_act_ssissuesave(PDO $pdo): array
     return dt_ss_save('storeissue', [$item], static function (PDO $pdo, array $pk, int $id) use ($date, $item, $lid, $qty, $note, $treat): int {
         $a   = dt_lock_livestock($pdo, $lid, 'livestockid');
         $cap = $treat === 'Capitalize';
-        if ($cap && (int)$a['stock'] <= 0) {
+        $gs = 0;
+        foreach (dt_lexp_group_ids($pdo, $lid) as $gid) {
+            $gs += (int)dt_q($pdo, 'SELECT currentstock FROM livestock WHERE livestockid = :i', ['i' => $gid])->fetchColumn();
+        }
+        if ($cap && $gs <= 0) {
             throw new DtFail('Cannot capitalize: no animals in stock.', false, 'treatment');
         }
         [$each, $total] = dt_ss_average($pdo, 'livestockstorestock', 'itemid', $item, $qty);
