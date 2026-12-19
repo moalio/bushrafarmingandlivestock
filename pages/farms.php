@@ -194,7 +194,7 @@ $farmTabs = [
         // and Status (badge) before Action. The note is only in the form.
         'hideCols'  => ['unit', 'note'],
         'prefixCol' => 'Batch No',
-        'extraCols' => ['Materials Cost', 'Running Costs', 'Total Cost', 'Transferred', 'Material Left', 'Quantity Left', 'Status'],
+        'extraCols' => ['Materials Cost', 'Running Costs', 'Total Cost', 'Transferred', 'Cost Left', 'Quantity Left', 'Status'],
         'leftCols'  => ['Status'],
         'extras'    => [],
     ],
@@ -1883,7 +1883,7 @@ function farm_wip_position(PDO $pdo, int $batchId): array
     $a = farm_cents($act);
     $t = farm_cents($tcost);
 
-    return ['materials' => $m, 'costs' => $c, 'activities' => $a, 'transferred' => $t, 'remaining' => $m - $t, 'qty' => (float)$tq];   // remaining = MATERIAL cost left; running costs stay in WIP
+    return ['materials' => $m, 'costs' => $c, 'activities' => $a, 'transferred' => $t, 'remaining' => $m + $c + $a - $t, 'qty' => (float)$tq];   // remaining = MATERIAL cost left; running costs stay in WIP
 }
 
 /** A change must never leave a batch with more cost transferred than it holds. */
@@ -4431,7 +4431,7 @@ $farmTabs['wp']['extras'] = array_map(static fn (array $r): array => [
     [(float)$r['runningcosts'],    '$' . number_format((float)$r['runningcosts'], 2)],
     [(float)$r['totalcost'],     '$' . number_format((float)$r['totalcost'], 2)],
     [(float)$r['transferredcost'], '$' . number_format((float)$r['transferredcost'], 2)],
-    [(farm_cents($r['materialscost']) - farm_cents($r['transferredcost'])) / 100, '$' . number_format((farm_cents($r['materialscost']) - farm_cents($r['transferredcost'])) / 100, 2)],
+    [(farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, '$' . number_format((farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, 2)],
     $r['status'] === 'Closed'
         ? [0, trim('0 ' . $r['unit'])]
         : ($r['expectedoutput'] === null
@@ -5262,7 +5262,7 @@ foreach ($wbGoods as $g) {
           <div class="wb-box"><div class="lbl">Running Costs</div><div class="val" id="wbSumCost">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Total Cost</div><div class="val" id="wbSumTotal">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Transferred</div><div class="val" id="wbSumTrf">$0.00</div></div>
-          <div class="wb-box warn"><div class="lbl">Raw Materials Cost Left</div><div class="val" id="wbSumRem">$0.00</div></div>
+          <div class="wb-box warn"><div class="lbl">Cost Left in WIP</div><div class="val" id="wbSumRem">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Output / Expected</div><div class="val" id="wbSumQty">0</div></div>
         </div>
 
@@ -5484,7 +5484,7 @@ foreach ($wbGoods as $g) {
               </div>
               <div class="custom-control custom-checkbox mb-2">
                 <input type="checkbox" class="custom-control-input" id="wt-final">
-                <label class="custom-control-label" for="wt-final">Final transfer (takes all the material cost left, so the batch can be closed)</label>
+                <label class="custom-control-label" for="wt-final">Final transfer (takes all the cost left, so the batch can be closed)</label>
               </div>
               <div class="rmp-balbox mb-2" id="wtEst" aria-live="polite">Enter the quantity to see the cost.</div>
               <p class="helper-line mb-2">Journal: Debit Finished Goods Inventory, Credit Work in Process.</p>
@@ -7932,12 +7932,12 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         var exp = num(d.batch.expected), done = num(d.totals.qty), cost = null, msg = '';
         if (!(q > 0)) { $e.text('Enter the quantity to see the cost.'); return; }
         if (fin) { cost = Math.max(0, rem); }
-        else if (rem <= 0) { msg = 'No material cost is left in this batch. Use raw materials first, or tick Final transfer.'; }
+        else if (rem <= 0) { msg = 'No cost is left in this batch. Add costs first, or tick Final transfer.'; }
         else if (exp <= 0) { msg = 'Set the Expected Output of the batch first (Edit), or tick Final transfer.'; }
         else if (exp - done <= 0.00005) { msg = 'The expected output was already transferred. Tick Final transfer to move the cost that is left.'; }
         else { cost = r2(rem * Math.min(1, q / (exp - done))); }
         if (cost === null) { $e.text(msg); return; }
-        $e.text('Material cost moved out of WIP: ' + fmMoney(cost) + ' ($' + (cost / q).toFixed(4) + ' each). Material cost left after this: ' + fmMoney(r2(rem - cost)) + '. Running costs stay in WIP.');
+        $e.text('Cost moved out of WIP: ' + fmMoney(cost) + ' ($' + (cost / q).toFixed(4) + ' each). Cost left after this: ' + fmMoney(r2(rem - cost)) + '. Includes materials, running costs and farm activities.');
     }
     $('#wbTrfAdd').on('click', function () {
         openPanel('#wbTrfPanel', function () {
