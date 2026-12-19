@@ -5504,10 +5504,10 @@ function dt_act_saleeditlookups_v3(PDO $pdo): array
     $inv   = dt_sale_row($row);
     $lines = [];
     $held  = [];
-    foreach (dt_q($pdo, "SELECT productid, quantity, priceeach, COALESCE(inventoryaccountid, 0) AS inv FROM invoiceitems WHERE invoiceid = :id ORDER BY invoiceitemid ASC", ['id' => $id])->fetchAll() as $r) {
+    foreach (dt_q($pdo, "SELECT productid, quantity, priceeach, costeach, COALESCE(inventoryaccountid, 0) AS inv FROM invoiceitems WHERE invoiceid = :id ORDER BY invoiceitemid ASC", ['id' => $id])->fetchAll() as $r) {
         $pid        = (int)$r['productid'];
         $held[$pid] = ($held[$pid] ?? 0) + (int)$r['quantity'];
-        $lines[]    = ['productid' => $pid, 'quantity' => (int)$r['quantity'], 'priceeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['priceeach'])), 'inventoryaccountid' => (int)$r['inv']];
+        $lines[]    = ['productid' => $pid, 'quantity' => (int)$r['quantity'], 'priceeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['priceeach'])), 'inventoryaccountid' => (int)$r['inv'], 'costeach' => dt_signed_decimal(dt_sum_to_minor((string)$r['costeach']))];
     }
     $data = dt_act_salelookups_v2($pdo)['data'];
     foreach ($data['products'] as $k => $a) {
@@ -10881,5 +10881,325 @@ $n         = dt_n();
     $('#saleModal').on('shown.bs.modal', function () { touched.sa = false; if (saEditId === 0) { saRecalc(); } });
 })();
 </script>
+<style nonce="<?= $n ?>">
+/* ===== Product search per line (shared) ===== */
+.sl-holder, .sl-holder + .select2-container { display: none !important; }
+.sl-pick { display: flex; gap: 6px; align-items: flex-start; }
+.sl-pick .sl-name { flex: 1 1 auto; min-width: 0; }
+.sl-pick .sl-unit { flex: 0 0 84px; width: 84px; background-color: var(--surface); }
+.sl-search { background-color: #ffffff; background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b727b' stroke-width='2' stroke-linecap='round'><circle cx='11' cy='11' r='7'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>"); background-repeat: no-repeat; background-position: 9px center; background-size: 14px; padding-left: 30px; }
+.sl-res-row > td { padding: 0 !important; border: 0 !important; }
+.sl-res { border: 1px solid var(--brand-accent); background: #ffffff; margin: 2px 0 8px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08); }
+.sl-res-head, .sl-res-item { display: grid; grid-template-columns: minmax(0, 1fr) 110px 130px; gap: 8px; padding: 6px 10px; align-items: center; }
+.sl-res-head { background: var(--surface); font-size: 12.5px; font-weight: 600; color: var(--heading); border-bottom: 1px solid var(--line); }
+.sl-res-head span:last-child, .sl-res-stock { text-align: right; }
+.sl-res-list { max-height: 210px; overflow-y: auto; }
+.sl-res-item { cursor: pointer; font-size: 14px; border-bottom: 1px solid var(--line); }
+.sl-res-item:last-child { border-bottom: 0; }
+.sl-res-item.active, .sl-res-item:hover { background: rgba(22, 160, 74, 0.1); }
+.sl-res-item.disabled, .sl-res-item.disabled:hover { opacity: .5; cursor: not-allowed; background: transparent; }
+.sl-res-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--heading); }
+.sl-res-empty { padding: 10px; color: var(--muted); font-size: 14px; }
+.sl-costcell .sl-cost { color: var(--muted); }
+
+/* ===== Lines box, sections ===== */
+.sale-lines-box { border: 1px solid var(--line); padding: 12px; margin-bottom: 14px; background: #ffffff; }
+.sale-lines-box .lines-head { margin-top: 0; }
+.sale-lines-box .lines-title, #quotationModal .lines-title { font-size: 18px; font-weight: 400; color: var(--heading); }
+.sale-addline { display: flex; justify-content: flex-end; margin-top: 8px; }
+.sale-tax { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; margin-top: 14px; }
+.sale-sec { border: 1px solid var(--line); padding: 12px 14px 2px; margin-top: 14px; }
+.sale-sec-title { font-size: 15px; font-weight: 600; color: var(--brand-primary); margin-bottom: 10px; }
+.sale-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 16px; }
+
+/* ===== Fixed columns, no inner scroll, no horizontal scroll ===== */
+#saleModal .lines-table, #purchaseModal .lines-table, #quotationModal .lines-table { table-layout: fixed; width: 100%; min-width: 0; }
+#saleModal .lines-table th, #saleModal .lines-table td, #purchaseModal .lines-table th, #purchaseModal .lines-table td,
+#quotationModal .lines-table th, #quotationModal .lines-table td { padding: 5px 6px; }
+#saleModal .lines-scroll, #purchaseModal .lines-scroll, #quotationModal .lines-scroll { max-height: none; overflow: visible; border: 0; }
+#saleModal .lines-scroll .lines-table thead th, #purchaseModal .lines-scroll .lines-table thead th, #quotationModal .lines-scroll .lines-table thead th { position: static; box-shadow: none; }
+#saleModal .lines-table th:nth-child(1), #quotationModal .lines-table th:nth-child(1) { width: 38% !important; }
+#saleModal .lines-table th:nth-child(2), #quotationModal .lines-table th:nth-child(2) { width: 11% !important; }
+#saleModal .lines-table th:nth-child(3), #quotationModal .lines-table th:nth-child(3) { width: 13% !important; }
+#saleModal .lines-table th:nth-child(4), #quotationModal .lines-table th:nth-child(4) { width: 14% !important; }
+#saleModal .lines-table th:nth-child(5), #quotationModal .lines-table th:nth-child(5) { width: 16% !important; }
+#saleModal .lines-table th:nth-child(6), #quotationModal .lines-table th:nth-child(6) { width: 8% !important; }
+#purchaseModal .lines-table th:nth-child(1) { width: 36% !important; }
+#purchaseModal .lines-table th:nth-child(2) { width: 13% !important; }
+#purchaseModal .lines-table th:nth-child(3) { width: 14% !important; }
+#purchaseModal .lines-table th:nth-child(4) { width: 14% !important; }
+#purchaseModal .lines-table th:nth-child(5) { width: 15% !important; }
+#purchaseModal .lines-table th:nth-child(6) { width: 8% !important; }
+
+@media (max-width: 991px) {
+  .sale-tax, .sale-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .modal .lines-table.sl-cards, .modal .lines-table.sl-cards tbody { display: block; width: 100%; min-width: 0; }
+  .modal .lines-table.sl-cards thead { display: none; }
+  .modal .lines-table.sl-cards tr.line-row { display: block; border: 1px solid var(--line); margin: 0 0 10px; padding: 6px 8px; background: #ffffff; }
+  .modal .lines-table.sl-cards tr.line-row > td { display: flex; align-items: center; gap: 8px; width: 100% !important; border: 0; padding: 4px 0; }
+  .modal .lines-table.sl-cards tr.line-row > td::before { content: attr(data-label); flex: 0 0 38%; font-size: 13px; font-weight: 500; color: var(--muted); }
+  .modal .lines-table.sl-cards tr.line-row > td.sl-prod-cell { display: block; }
+  .modal .lines-table.sl-cards tr.line-row > td.sl-prod-cell::before { display: none; }
+  .modal .lines-table.sl-cards tr.line-row > td .form-control { flex: 1 1 auto; width: auto; }
+  .modal .lines-table.sl-cards tr.line-row > td.num-cell { padding-top: 4px; }
+  .modal .lines-table.sl-cards tr.line-row > td:last-child { justify-content: flex-end; }
+  .modal .lines-table.sl-cards tr.line-row > td:last-child::before { display: none; }
+  .modal .lines-table.sl-cards tr.sl-res-row { display: block; }
+  .modal .lines-table.sl-cards tr.sl-res-row > td { display: block; width: 100% !important; }
+}
+@media (max-width: 575px) {
+  .sale-tax, .sale-grid { grid-template-columns: 1fr; }
+  .sl-res-head, .sl-res-item { grid-template-columns: minmax(0, 1fr) 70px 90px; }
+}
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var uid = 0;
+
+    function closeAll() { $('.sl-res-row').prop('hidden', true); }
+    $(document).on('mousedown.slp', function (e) { if (!$(e.target).closest('.sl-res-row, .sl-pick').length) { closeAll(); } });
+    // Removing a line also removes its results row (capture phase: runs before the old remove handlers)
+    document.addEventListener('click', function (e) {
+        var b = e.target.closest ? e.target.closest('.btn-sl-remove, .btn-pl-remove, .btn-qu-remove') : null;
+        if (!b) { return; }
+        var tr = b.closest('tr'), u = tr ? tr.getAttribute('data-uid') : null;
+        if (u) { $('.sl-res-row[data-for="' + u + '"]').remove(); }
+    }, true);
+
+    function decorate($tr, c) {
+        if ($tr.data('slp')) { return; }
+        $tr.data('slp', 1);
+        var id = ++uid, $sel = $tr.find(c.sel).first(), $td = $sel.closest('td'), typing = false, useQ = false;
+        $tr.attr('data-uid', id);
+        $sel.addClass('sl-holder');
+        $td.addClass('sl-prod-cell');
+        var $pick = $('<div class="sl-pick"><input type="text" class="form-control sl-search sl-name" placeholder="Name" aria-label="Product name" autocomplete="off">' +
+                      '<input type="text" class="form-control sl-unit" placeholder="Unit" aria-label="Unit" readonly tabindex="-1"></div>');
+        $td.prepend($pick);
+        var $name = $pick.find('.sl-name'), $unit = $pick.find('.sl-unit');
+        if (c.cost) { $tr.find(c.qty).closest('td').after('<td class="num-cell sl-costcell"><output class="sl-cost">-</output></td>'); }
+        $tr.children('td').each(function (i) { $(this).attr('data-label', c.labels[i] || ''); });
+        var $res = $('<tr class="sl-res-row" hidden data-for="' + id + '"><td colspan="' + $tr.children('td').length + '"><div class="sl-res" role="listbox">' +
+                     '<div class="sl-res-head"><span>Product</span><span>Unit</span><span>Stock</span></div><div class="sl-res-list"></div></div></td></tr>');
+        $tr.after($res);
+        var $list = $res.find('.sl-res-list');
+
+        function find(v) {
+            var r = null;
+            $.each(c.src(), function (i, p) { if (String(p.productid) === v) { r = p; return false; } });
+            return r;
+        }
+        function sync() {
+            var p = find(String($sel.val() || ''));
+            if (p) { $name.val(p.name); $unit.val(p[c.unit] || ''); }
+            else { if (!typing) { $name.val(''); } $unit.val(''); }
+            if (c.cost) { $tr.find('.sl-cost').text(p ? moneyS(c.costFor ? c.costFor(p) : p.unitcost) : '-'); }
+        }
+        function render() {
+            var q = useQ ? $.trim($name.val()).toLowerCase() : '', list = [], h = '';
+            $.each(c.src(), function (i, p) { if (q === '' || String(p.name).toLowerCase().indexOf(q) > -1) { list.push(p); } });
+            if (c.zero) {
+                var a = [], b = [];
+                $.each(list, function (i, p) { (Number(p.quantity) > 0 ? a : b).push(p); });
+                list = a.concat(b);
+            }
+            $.each(list.slice(0, 100), function (i, p) {
+                var off = c.zero === 'disable' && Number(p.quantity) <= 0;
+                h += '<div class="sl-res-item' + (off ? ' disabled' : '') + '" role="option" aria-disabled="' + (off ? 'true' : 'false') + '" data-id="' + Number(p.productid) + '">' +
+                     '<span class="sl-res-name">' + esc(p.name) + '</span><span class="sl-res-unit">' + esc(p[c.unit] || '') + '</span>' +
+                     '<span class="sl-res-stock">' + esc(fmtInt(p.quantity)) + ' ' + c.stock + '</span></div>';
+            });
+            $list.html(h || '<div class="sl-res-empty">No product found</div>');
+            $list.find('.sl-res-item:not(.disabled)').first().addClass('active');
+        }
+        function openRes() { closeAll(); render(); $res.prop('hidden', false); }
+        function move(d) {
+            var $e = $list.find('.sl-res-item:not(.disabled)');
+            if (!$e.length) { return; }
+            var i = $e.index($e.filter('.active'));
+            i = (i + d + $e.length) % $e.length;
+            $list.find('.active').removeClass('active');
+            var el = $e.eq(i).addClass('active')[0];
+            if (el.scrollIntoView) { el.scrollIntoView({ block: 'nearest' }); }
+        }
+        function pick(pid) {
+            $sel.val(String(pid)).trigger('change');
+            closeAll();
+            $tr.find(c.qty).trigger('focus');
+        }
+
+        $name.on('focus', function () { if ($sel.val()) { useQ = false; this.select(); } });
+        $name.on('click', function () { if ($res.prop('hidden')) { openRes(); } });
+        $name.on('input', function () {
+            $name.removeClass('is-invalid');
+            useQ = true; typing = true;
+            if ($sel.val()) { $sel.val('').trigger('change'); }
+            typing = false;
+            openRes();
+        });
+        $name.on('keydown', function (e) {
+            var open = !$res.prop('hidden');
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                if (!open) { openRes(); } else { move(e.key === 'ArrowDown' ? 1 : -1); }
+            } else if (e.key === 'Enter') {
+                e.preventDefault();                       // never submits the form
+                if (open) {
+                    var $a = $list.find('.sl-res-item.active');
+                    if (!$a.length) { $a = $list.find('.sl-res-item:not(.disabled)').first(); }
+                    if ($a.length) { pick(Number($a.attr('data-id'))); }
+                }
+            } else if (e.key === 'Escape') {
+                if (open) { e.preventDefault(); e.stopPropagation(); closeAll(); }   // closes the list only
+            } else if (e.key === 'Tab') { closeAll(); }
+        });
+        $list.on('mousedown', '.sl-res-item', function (e) {
+            e.preventDefault();
+            if (!$(this).hasClass('disabled')) { pick(Number($(this).attr('data-id'))); }
+        });
+        $list.on('mouseenter', '.sl-res-item:not(.disabled)', function () { $list.find('.active').removeClass('active'); $(this).addClass('active'); });
+
+        // The hidden select stays the holder: show its saved/selected product, mirror its invalid mark and focus
+        $sel.on('change.select2 change.slp', sync);
+        $sel.on('focus', function () { $name.trigger('focus'); });
+        if (window.MutationObserver) {
+            new MutationObserver(function () { $name.toggleClass('is-invalid', $sel.hasClass('is-invalid')); })
+                .observe($sel[0], { attributes: true, attributeFilter: ['class'] });
+        }
+        sync();
+    }
+
+    function attach(c) {
+        var old = window[c.add];
+        window[c.add] = function () {
+            var $tr = old.apply(this, arguments);
+            if ($tr && $tr.length) { decorate($tr, c); }
+            return $tr;
+        };
+    }
+    window.BFPick = { attach: attach };
+})();
+</script>
+<style nonce="<?= $n ?>">
+.sl-pick .sl-name.is-invalid { border-color: var(--danger); }
+</style>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var SAVED = {};
+
+    /* ---- Layout: lines box, preview, discount + VAT, Accounts and payment ---- */
+    var $body = $('#saleForm .modal-body');
+    var $lh = $body.children('.lines-head'), $ts = $body.children('.table-scroll'), $fb = $('#saLinesFb');
+    var $jp = $('#jpSaBody').closest('.mt-3'), $add = $('#btnAddSaleLine');
+    var $box = $('<div class="sale-lines-box"></div>');
+    $lh.before($box);
+    $box.append($lh, $ts, $fb, $('<div class="sale-addline"></div>').append($add));
+    $box.after($jp);
+    var $tax = $('<div class="sale-tax"></div>').append($('#saDiscText').closest('.form-group'), $('#saVat').closest('.form-group'));
+    $jp.after($tax);
+    var $sec = $('<div class="sale-sec"><h6 class="sale-sec-title">Accounts and payment</h6><div class="sale-grid"></div></div>');
+    $sec.find('.sale-grid').append(
+        $('#saRevenue').closest('.form-group'), $('#saReceivable').closest('.form-group'), $('#saCogs').closest('.form-group'),
+        $('#saPaid').closest('.form-group'), $('#saleForm .sa-dep'), $('#saAccount').closest('.form-group'), $('#saNote').closest('.form-group'));
+    $tax.after($sec);
+
+    /* ---- Table: Cost Each header, fixed columns, cards on small screens ---- */
+    $('#saleModal .lines-table thead th').eq(1).after('<th>Cost Each ($)</th>');
+    $('#saleModal .lines-table').addClass('sl-cards');
+
+    /* ---- Saved cost on edit (needs Edits 1 and 2; otherwise the current product cost is shown) ---- */
+    var oldApi = api;
+    api = function (data) {
+        var req = oldApi(data);
+        if (data && data.action === 'salelookups') { SAVED = {}; }
+        if (data && data.action === 'saleeditlookups') {
+            req.done(function (res) {
+                SAVED = {};
+                if (res && res.success) {
+                    $.each(res.data.lines || [], function (i, l) { if (l.costeach !== undefined && SAVED[l.productid] === undefined) { SAVED[l.productid] = l.costeach; } });
+                }
+            });
+        }
+        return req;
+    };
+
+    BFPick.attach({
+        add: 'saAddLine', sel: '.sl-product', qty: '.sl-qty', cost: true, zero: 'disable', unit: 'salesunit', stock: 'in stock',
+        labels: ['Product', 'Quantity', 'Cost Each ($)', 'Unit Price ($)', 'Line Total', ''],
+        src: function () { return (window.SL && SL.products) || []; },
+        costFor: function (p) { return (typeof saEditId !== 'undefined' && saEditId > 0 && SAVED[p.productid] !== undefined) ? SAVED[p.productid] : p.unitcost; }
+    });
+
+    /* ---- Preview: hide the COGS row and the inventory credit rows; footer deposit only when not $0.00 ---- */
+    function digits(s) { return BigInt(String(s).replace(/[^0-9]/g, '') || '0'); }
+    function trimPreview() {
+        var cogs = $('#saCogs').val() ? $.trim($('#saCogs option:selected').text()) : 'Cost of Goods Sold account not selected', inv = {};
+        $('#saLinesBody .sl-inv').each(function () { inv[$(this).val() ? $.trim($(this).find('option:selected').text()) : 'Inventory account not selected'] = 1; });
+        var dr = 0n, cr = 0n;
+        $('#jpSaBody tr').each(function () {
+            var $td = $(this).children('td');
+            if ($td.length !== 3) { return; }
+            var l = $.trim($td.eq(0).text()), d = $.trim($td.eq(1).text()), c = $.trim($td.eq(2).text());
+            if ((d !== '' && l === cogs) || (c !== '' && inv[l])) { $(this).prop('hidden', true); return; }
+            dr += digits(d); cr += digits(c);
+        });
+        $('#jpSaDr').text(minorMoney(dr));
+        $('#jpSaCr').text(minorMoney(cr));
+        $('#saFootDep').parent().prop('hidden', $('#saFootDep').text() === '$0.00');
+    }
+    var prevRecalc = saRecalc;
+    saRecalc = function () { var t = prevRecalc.apply(this, arguments); trimPreview(); return t; };
+})();
+</script>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    var $body = $('#purchaseForm .modal-body');
+    var $lh = $body.children('.lines-head'), $ts = $body.children('.table-scroll'), $fb = $('#puLinesFb');
+    var $jp = $('#jpPuBody').closest('.mt-3'), $q = $('#qpdPanel'), $add = $('#btnAddPurchaseLine');
+    var $box = $('<div class="sale-lines-box"></div>');
+    $lh.before($box);
+    $box.append($lh, $ts, $fb, $('<div class="sale-addline"></div>').append($add), $q);   // "New product" stays in the Lines title row
+    var $sec = $('<div class="sale-sec"><h6 class="sale-sec-title">Accounts and payment</h6><div class="sale-grid"></div></div>');
+    $sec.find('.sale-grid').append($('#puPaid').closest('.form-group'), $('#puAccount').closest('.form-group'), $('#puPayable').closest('.form-group'), $('#puNote').closest('.form-group'));
+    $box.after($sec);
+    $sec.after($jp);                                   // Journal Entry Preview stays at the bottom
+
+    $('#purchaseModal .lines-table').addClass('sl-cards');
+
+    BFPick.attach({
+        add: 'puAddLine', sel: '.pl-product', qty: '.pl-qty', cost: false, zero: '', unit: 'purchaseunit', stock: 'on hand',
+        labels: ['Product', 'Quantity', 'Unit Cost ($)', 'Total Cost ($)', 'Unit Price ($)', ''],
+        src: function () { return (window.PL && PL.products) || []; }
+    });
+})();
+</script>
+<script nonce="<?= $n ?>">
+(function () {
+    'use strict';
+    $('#quotationModal .lines-table thead th').eq(1).after('<th>Cost Each ($)</th>');
+    $('#quotationModal .lines-table').addClass('sl-cards');
+
+    BFPick.attach({
+        add: 'quAddLine', sel: '.qu-product', qty: '.qu-qty', cost: true, zero: 'last', unit: 'salesunit', stock: 'in stock',
+        labels: ['Product', 'Quantity', 'Cost Each ($)', 'Unit Price ($)', 'Line Total', ''],
+        src: function () { return (window.QL && QL.products) || []; }
+    });
+})();
+</script>
+<style nonce="<?= $n ?>">
+.lines-table .form-control.sl-search,
+#saleModal .lines-table .form-control.sl-search,
+#purchaseModal .lines-table .form-control.sl-search,
+#quotationModal .lines-table .form-control.sl-search {
+    padding-left: 30px !important;
+    background-position: 9px center !important;
+    background-repeat: no-repeat !important;
+    background-size: 14px !important;
+}
+.sl-pick .sl-unit { padding-left: 8px; }
+</style>
 </body>
 </html>
