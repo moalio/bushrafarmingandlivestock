@@ -1990,13 +1990,11 @@ function farm_wip_detail(PDO $pdo): array
             continue;
         }
         $take = min($c, $sum);
-        $tc   = min($bal['c'], $take);                      // running costs leave WIP first
-        $rest = $take - $tc;
-        $ma   = $bal['m'] + $bal['a'];
-        $tm   = $ma > 0 ? (int)round($bal['m'] * $rest / $ma) : 0;   // the rest is shared by materials and activities
+        $tc   = (int)round($bal['c'] * $take / $sum);
+        $tm   = (int)round($bal['m'] * $take / $sum);
         $bal['c'] -= $tc;
         $bal['m'] -= $tm;
-        $bal['a'] -= $rest - $tm;
+        $bal['a'] -= $take - $tc - $tm;
     }
 
     return ['success' => true, 'data' => [
@@ -2009,7 +2007,7 @@ function farm_wip_detail(PDO $pdo): array
         'totals' => [
             'materials' => farm_money($pos['materials']), 'costs' => farm_money($pos['costs']), 'activities' => farm_money($pos['activities']), 'total' => farm_money($pos['materials'] + $pos['costs'] + $pos['activities']),
             'transferred' => farm_money($pos['transferred']), 'remaining' => farm_money($pos['remaining']), 'qty' => dt_qty($pos['qty']),
-            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($bal['c']),
+            'leftact' => farm_money($bal['a']), 'leftmat' => farm_money($bal['m']), 'leftcost' => farm_money($showC),
         ],
         'materials' => $materials, 'costs' => $costs, 'transfers' => $transfers,
     ]];
