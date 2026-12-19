@@ -1990,11 +1990,13 @@ function farm_wip_detail(PDO $pdo): array
             continue;
         }
         $take = min($c, $sum);
-        $tc   = (int)round($bal['c'] * $take / $sum);
-        $tm   = (int)round($bal['m'] * $take / $sum);
+        $tc   = min($bal['c'], $take);                      // running costs leave WIP first
+        $rest = $take - $tc;
+        $ma   = $bal['m'] + $bal['a'];
+        $tm   = $ma > 0 ? (int)round($bal['m'] * $rest / $ma) : 0;   // the rest is shared by materials and activities
         $bal['c'] -= $tc;
         $bal['m'] -= $tm;
-        $bal['a'] -= $take - $tc - $tm;
+        $bal['a'] -= $rest - $tm;
     }
 
     return ['success' => true, 'data' => [
