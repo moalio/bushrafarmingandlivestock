@@ -194,7 +194,7 @@ $farmTabs = [
         // and Status (badge) before Action. The note is only in the form.
         'hideCols'  => ['unit', 'note'],
         'prefixCol' => 'Batch No',
-        'extraCols' => ['Materials Cost', 'Running Costs', 'Total Cost', 'Transferred', 'Cost Left', 'Quantity Left', 'Status'],
+        'extraCols' => ['Materials Cost', 'Running Costs', 'Total Cost', 'Transferred', 'Material Left', 'Quantity Left', 'Status'],
         'leftCols'  => ['Status'],
         'extras'    => [],
     ],
@@ -1881,7 +1881,7 @@ function farm_wip_position(PDO $pdo, int $batchId): array
     $c = farm_cents($cost);
     $t = farm_cents($tcost);
 
-    return ['materials' => $m, 'costs' => $c, 'transferred' => $t, 'remaining' => $m + $c - $t, 'qty' => (float)$tq];
+    return ['materials' => $m, 'costs' => $c, 'transferred' => $t, 'remaining' => $m - $t, 'qty' => (float)$tq];   // remaining = MATERIAL cost left; running costs stay in WIP
 }
 
 /** A change must never leave a batch with more cost transferred than it holds. */
@@ -2209,6 +2209,91 @@ function farm_fg_quick_save(PDO $pdo): array
  * Partial: cost = cost left x quantity / expected output still to come. Final: takes all the cost left (WIP reaches 0).
  */
 function farm_wip_transfer_save(PDO $pdo): array
+{
+    $batchId = max(0, (int)($_POST['batchid'] ?? 0));
+    $good    = max(0, (int)($_POST['finishedgoodid'] ?? 0));
+    $qty     = trim((string)($_POST['quantity'] ?? ''));
+    $date    = trim((string)($_POST['transferdate'] ?? ''));
+    $final   = (string)($_POST['isfinal'] ?? '0') === '1';
+    $note    = trim((string)($_POST['note'] ?? ''));
+
+    if ($good === 0) {
+        throw new FarmFail('Finished good is required.', 'wt-good');
+    }
+    if (!preg_match('/^\d{1,6}(\.\d{1,4})?$/D', $qty) || (float)$qty <= 0) {
+        throw new FarmFail('Quantity must be above 0 (up to 4 decimals).', 'wt-quantity');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid transfer date is required.', 'wt-date');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'wt-note');
+    }
+    $accounts = farm_accounts($pdo);
+    $wip      = farm_wip_account($accounts, (int)($_POST['wipaccountid'] ?? 0));
+    $fgAcc    = array_key_first($accounts['fg']);
+    if ($fgAcc === null) {
+        throw new FarmFail('No Finished Goods Inventory account found. Its dropdownroles must contain fginventory in Chart of Accounts.', '');
+    }
+    $fgAcc = (int)$fgAcc;
+
+    $id = (int)farm_run($pdo, static function () use ($pdo, $batchId, $good, $qty, $date, $final, $note, $wip, $fgAcc): int {
+        $b = farm_wip_lock($pdo, $batchId);
+        if ($date < (string)$b['startdate']) {
+            throw new FarmFail('The transfer date cannot be before the batch start date (' . $b['startdate'] . ').', 'wt-date');
+        }
+        $st = $pdo->prepare('SELECT finishedgoodname, unit FROM finishedgoods WHERE finishedgoodid = :i FOR UPDATE');
+        $st->execute(['i' => $good]);
+        $g = $st->fetch(PDO::FETCH_ASSOC);
+        if ($g === false) {
+            throw new FarmFail('The selected finished good does not exist.', 'wt-good');
+        }
+
+        $qtyF         = (float)$qty;
+        $pos          = farm_wip_position($pdo, $batchId);
+        $matLeftCents = max(0, $pos['remaining']);   // MATERIAL cost left in the batch (running costs are never transferred)
+        if ($final) {
+            $totalCents = $matLeftCents;
+        } else {
+            if ($matLeftCents <= 0) {
+                throw new FarmFail('This batch has no material cost left to transfer. Use raw materials first, or tick Final transfer.', 'wt-quantity');
+            }
+            $expected = (float)($b['expectedoutput'] ?? 0);
+            if ($expected <= 0) {
+                throw new FarmFail('Set the Expected Output of the batch first (Edit), or tick Final transfer.', 'wt-quantity');
+            }
+            $remQty = $expected - $pos['qty'];
+            if ($remQty <= 0.00005) {
+                throw new FarmFail('The expected output was already transferred. Tick Final transfer to move the material cost that is left.', 'wt-quantity');
+            }
+            $totalCents = (int)round($matLeftCents * min(1.0, $qtyF / $remQty));   // material cost x quantity / expected quantity left
+        }
+        $eachCost = farm_unit_cost($totalCents, $qtyF);   // 6 decimals
+
+        $pdo->prepare('INSERT INTO wiptransfers (workinprocessbatchid, finishedgoodid, quantity, costeach, totalcost, transferdate, isfinal, inventoryaccountid, wipaccountid, note)
+            VALUES (:b, :g, :q, :c, :t, :d, :f, :i, :w, :n)')->execute([
+            'b' => $batchId, 'g' => $good, 'q' => $qty, 'c' => $eachCost, 't' => farm_money($totalCents), 'd' => $date,
+            'f' => $final ? 1 : 0, 'i' => $fgAcc, 'w' => $wip, 'n' => $note === '' ? null : $note,
+        ]);
+        $tid = (int)$pdo->lastInsertId();
+
+        // Dr Finished Goods Inventory, Cr Work in Process: MATERIAL cost only
+        farm_wip_journal($pdo, 'wiptransfer', $tid, $date, "WIP-$batchId transfer #$tid to {$g['finishedgoodname']}", $totalCents, [[$fgAcc, $totalCents, 0], [$wip, 0, $totalCents]]);
+        farm_log($pdo, 'Add', "Work in Process transfer: WIP-$batchId -> {$g['finishedgoodname']} " . dt_qty($qty) . ' ' . $g['unit']);
+
+        return $tid;
+    });
+
+    return ['success' => true, 'message' => 'Transfer #' . $id . ' from WIP-' . $batchId . ' saved successfully.', 'id' => $id];
+}
+
+/** Unit cost with 6 decimals from a total in cents and a quantity (never rounded to 2 decimals). */
+function farm_unit_cost(int $totalCents, float $qty): string
+{
+    return $qty > 0 ? number_format(($totalCents / 100) / $qty, 6, '.', '') : '0.000000';
+}
+
+function farm_wip_transfer_save_old(PDO $pdo): array
 {
     $batchId = max(0, (int)($_POST['batchid'] ?? 0));
     $good    = max(0, (int)($_POST['finishedgoodid'] ?? 0));
@@ -4236,7 +4321,7 @@ $farmTabs['wp']['extras'] = array_map(static fn (array $r): array => [
     [(float)$r['runningcosts'],    '$' . number_format((float)$r['runningcosts'], 2)],
     [(float)$r['totalcost'],     '$' . number_format((float)$r['totalcost'], 2)],
     [(float)$r['transferredcost'], '$' . number_format((float)$r['transferredcost'], 2)],
-    [(farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, '$' . number_format((farm_cents($r['totalcost']) - farm_cents($r['transferredcost'])) / 100, 2)],
+    [(farm_cents($r['materialscost']) - farm_cents($r['transferredcost'])) / 100, '$' . number_format((farm_cents($r['materialscost']) - farm_cents($r['transferredcost'])) / 100, 2)],
     $r['status'] === 'Closed'
         ? [0, trim('0 ' . $r['unit'])]
         : ($r['expectedoutput'] === null
@@ -5066,7 +5151,7 @@ foreach ($wbGoods as $g) {
           <div class="wb-box"><div class="lbl">Running Costs</div><div class="val" id="wbSumCost">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Total Cost</div><div class="val" id="wbSumTotal">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Transferred</div><div class="val" id="wbSumTrf">$0.00</div></div>
-          <div class="wb-box warn"><div class="lbl">Cost Left in WIP</div><div class="val" id="wbSumRem">$0.00</div></div>
+          <div class="wb-box warn"><div class="lbl">Material Cost Left</div><div class="val" id="wbSumRem">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Output / Expected</div><div class="val" id="wbSumQty">0</div></div>
         </div>
 
@@ -5216,7 +5301,7 @@ foreach ($wbGoods as $g) {
               </div>
               <div class="custom-control custom-checkbox mb-2">
                 <input type="checkbox" class="custom-control-input" id="wt-final">
-                <label class="custom-control-label" for="wt-final">Final transfer (takes all the cost left, so the batch can be closed)</label>
+                <label class="custom-control-label" for="wt-final">Final transfer (takes all the material cost left, so the batch can be closed)</label>
               </div>
               <div class="rmp-balbox mb-2" id="wtEst" aria-live="polite">Enter the quantity to see the cost.</div>
               <p class="helper-line mb-2">Journal: Debit Finished Goods Inventory, Credit Work in Process.</p>
@@ -7591,12 +7676,12 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
         var exp = num(d.batch.expected), done = num(d.totals.qty), cost = null, msg = '';
         if (!(q > 0)) { $e.text('Enter the quantity to see the cost.'); return; }
         if (fin) { cost = Math.max(0, rem); }
-        else if (rem <= 0) { msg = 'No cost is left in this batch. Add materials or costs first, or tick Final transfer.'; }
+        else if (rem <= 0) { msg = 'No material cost is left in this batch. Use raw materials first, or tick Final transfer.'; }
         else if (exp <= 0) { msg = 'Set the Expected Output of the batch first (Edit), or tick Final transfer.'; }
         else if (exp - done <= 0.00005) { msg = 'The expected output was already transferred. Tick Final transfer to move the cost that is left.'; }
         else { cost = r2(rem * Math.min(1, q / (exp - done))); }
         if (cost === null) { $e.text(msg); return; }
-        $e.text('Cost moved out of WIP: ' + fmMoney(cost) + ' (' + fmMoney(r2(cost / q)) + ' each). Cost left after this: ' + fmMoney(r2(rem - cost)) + '.');
+        $e.text('Material cost moved out of WIP: ' + fmMoney(cost) + ' ($' + (cost / q).toFixed(4) + ' each). Material cost left after this: ' + fmMoney(r2(rem - cost)) + '. Running costs stay in WIP.');
     }
     $('#wbTrfAdd').on('click', function () {
         openPanel('#wbTrfPanel', function () {
