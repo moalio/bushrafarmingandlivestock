@@ -6895,7 +6895,7 @@ function dt_modal_purchase(): void
           <div class="table-scroll lines-scroll">
             <table class="table table-bordered lines-table" aria-labelledby="puLinesHeading">
               <thead>
-                <tr><th>Product / Inventory Account (Debit)</th><th style="width:150px">Quantity</th><th style="width:150px">Unit Cost ($)</th><th style="width:150px">Total Cost ($)</th><th style="width:140px">Unit Price ($)</th><th style="width:56px" class="text-center"><span class="sr-only">Remove</span></th></tr>
+                <tr><th>Product</th><th style="width:150px">Quantity</th><th style="width:150px">Unit Cost ($)</th><th style="width:150px">Total Cost ($)</th><th style="width:140px">Unit Price ($)</th><th style="width:56px" class="text-center"><span class="sr-only">Remove</span></th></tr>
               </thead>
               <tbody id="puLinesBody"></tbody>
             </table>
@@ -7007,7 +7007,7 @@ function dt_modal_sale(): void
           <div class="table-scroll lines-scroll">
             <table class="table table-bordered lines-table" aria-labelledby="saLinesHeading">
               <thead>
-                <tr><th>Product / Inventory Account (Credit)</th><th style="width:140px">Quantity</th><th style="width:150px">Unit Price ($)</th><th style="width:150px" class="text-right">Line Total</th><th style="width:56px" class="text-center"><span class="sr-only">Remove</span></th></tr>
+                <tr><th>Product</th><th style="width:140px">Quantity</th><th style="width:150px">Unit Price ($)</th><th style="width:150px" class="text-right">Line Total</th><th style="width:56px" class="text-center"><span class="sr-only">Remove</span></th></tr>
               </thead>
               <tbody id="saLinesBody"></tbody>
             </table>
@@ -11095,7 +11095,7 @@ $n         = dt_n();
     var $jp = $('#jpSaBody').closest('.mt-3'), $add = $('#btnAddSaleLine');
     var $box = $('<div class="sale-lines-box"></div>');
     $lh.before($box);
-    $box.append($lh, $ts, $fb, $('<div class="sale-addline"></div>').append($add));
+    $box.append($lh, $ts, $fb);
     $box.after($jp);
     var $tax = $('<div class="sale-tax"></div>').append($('#saDiscText').closest('.form-group'), $('#saVat').closest('.form-group'));
     $jp.after($tax);
@@ -11161,7 +11161,7 @@ $n         = dt_n();
     var $jp = $('#jpPuBody').closest('.mt-3'), $q = $('#qpdPanel'), $add = $('#btnAddPurchaseLine');
     var $box = $('<div class="sale-lines-box"></div>');
     $lh.before($box);
-    $box.append($lh, $ts, $fb, $('<div class="sale-addline"></div>').append($add), $q);   // "New product" stays in the Lines title row
+    $box.append($lh, $ts, $fb, $q);   // "New product" stays in the Lines title row
     var $sec = $('<div class="sale-sec"><h6 class="sale-sec-title">Accounts and payment</h6><div class="sale-grid"></div></div>');
     $sec.find('.sale-grid').append($('#puPaid').closest('.form-group'), $('#puAccount').closest('.form-group'), $('#puPayable').closest('.form-group'), $('#puNote').closest('.form-group'));
     $box.after($sec);
@@ -11201,5 +11201,97 @@ $n         = dt_n();
 }
 .sl-pick .sl-unit { padding-left: 8px; }
 </style>
+<style nonce="<?= $n ?>">
+/* Per-row inventory selects stay in the DOM (the old logic reads them) but are hidden */
+#puLinesBody .pl-debit, #saLinesBody .sl-inv { display: none !important; }
+</style>
+<script nonce="<?= $n ?>">
+/* ===================== One Inventory Account field for Purchase and Sale ===================== */
+(function () {
+    'use strict';
+
+    function field(id, label) {
+        return '<div class="form-group"><label for="' + id + '">' + label + ' <span class="req">*</span></label>' +
+               '<select class="form-control" id="' + id + '"><option value="">Select account</option></select>' +
+               '<div class="invalid-feedback">Select the inventory account.</div></div>';
+    }
+    $('#purchaseModal .sale-grid').prepend(field('puInvAll', 'Inventory Account (Debit)'));
+    $('#saleModal .sale-grid').prepend(field('saInvAll', 'Inventory Account (Credit)'));
+
+    var CFGS = [
+        { all: '#puInvAll', rows: '#puLinesBody .pl-debit', modal: '#purchaseModal', body: '#puLinesBody', sel: '.pl-debit',
+          edit: function () { return typeof puEditId !== 'undefined' && puEditId > 0; }, recalc: function () { puRecalc(); } },
+        { all: '#saInvAll', rows: '#saLinesBody .sl-inv', modal: '#saleModal', body: '#saLinesBody', sel: '.sl-inv',
+          edit: function () { return typeof saEditId !== 'undefined' && saEditId > 0; }, recalc: function () { saRecalc(); } }
+    ];
+
+    $.each(CFGS, function (i, c) {
+        /* Changing the field sets every line, then the old recalculation and journal preview run once */
+        $(c.all).on('change', function () {
+            var v = $(this).val() || '';
+            $(this).removeClass('is-invalid');
+            $(c.rows).val(v);
+            c.recalc();
+        });
+
+        /* Modal opens: fill the list; new = default account, edit = account of the first line */
+        $(c.modal).on('show.bs.modal', function () {
+            $(c.all).html(jaOpts('inventory', 'Select account')).removeClass('is-invalid');
+            var v;
+            if (c.edit()) { v = $(c.body + ' ' + c.sel).first().val() || ''; }
+            else { v = String(Number(JA.defaults.inventory) > 0 ? JA.defaults.inventory : ''); $(c.rows).val(v); }
+            $(c.all).val(v);
+            if ($(c.all).val() === null) { $(c.all).val(''); }
+            c.recalc();
+        });
+    });
+
+    /* New lines take the account of the field (edit code then sets its own saved value after this) */
+    var prevPuAdd = puAddLine;
+    puAddLine = function () {
+        var $tr = prevPuAdd.apply(this, arguments), v = $('#puInvAll').val();
+        if ($tr && $tr.length && v) { $tr.find('.pl-debit').val(v); }
+        return $tr;
+    };
+    var prevSaAdd = saAddLine;
+    saAddLine = function () {
+        var $tr = prevSaAdd.apply(this, arguments), v = $('#saInvAll').val();
+        if ($tr && $tr.length && v) { $tr.find('.sl-inv').val(v); }
+        return $tr;
+    };
+
+    /* Old validation marks the hidden row select: show the error on the visible field instead */
+    var prevPuValidate = puValidate;
+    puValidate = function () {
+        var ok = prevPuValidate.apply(this, arguments);
+        if (!ok && $('#puLinesBody .pl-debit.is-invalid').length) {
+            $('#puLinesBody .pl-debit').removeClass('is-invalid');
+            $('#puInvAll').addClass('is-invalid').trigger('focus');
+        }
+        return ok;
+    };
+    var prevSaValidate = saValidate;
+    saValidate = function () {
+        var ok = prevSaValidate.apply(this, arguments);
+        if (!ok && $('#saLinesBody .sl-inv.is-invalid').length) {
+            $('#saLinesBody .sl-inv').removeClass('is-invalid');
+            $('#saInvAll').addClass('is-invalid').trigger('focus');
+        }
+        return ok;
+    };
+
+    /* Server errors "lines:N:debit" / "lines:N:inventory" also land on the visible field */
+    var prevSrvErr = srvErr;
+    srvErr = function (map, body, fb, field, msg) {
+        if (/^lines:\d+:(debit|inventory)$/.test(field || '')) {
+            var $f = body === '#puLinesBody' ? $('#puInvAll') : $('#saInvAll');
+            $f.addClass('is-invalid').trigger('focus');
+            $(fb).text(msg).prop('hidden', false);
+            return;
+        }
+        return prevSrvErr.apply(this, arguments);
+    };
+})();
+</script>
 </body>
 </html>

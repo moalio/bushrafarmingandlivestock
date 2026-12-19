@@ -1951,7 +1951,8 @@ function farm_wip_detail(PDO $pdo): array
     $costs = array_map(static fn (array $r): array => [
         'id' => (int)$r['id'], 'date' => (string)$r['costdate'], 'payee' => (string)$r['payee'], 'description' => (string)$r['description'],
         'amount' => farm_dec($r['amount']), 'paid' => farm_dec($r['paidamount']), 'balance' => farm_dec((float)$r['amount'] - (float)$r['paidamount']),
-    ], $list('SELECT workinprocesscostid AS id, costdate, payee, description, amount, paidamount FROM workinprocesscosts
+        'type' => (string)($r['activitytype'] ?? ''), 'paidfrom' => (int)($r['paidfromaccountid'] ?? 0), 'payable' => (int)($r['payableaccountid'] ?? 0), 'note' => (string)($r['note'] ?? ''),
+    ], $list('SELECT workinprocesscostid AS id, costdate, payee, description, amount, paidamount, activitytype, paidfromaccountid, payableaccountid, note FROM workinprocesscosts
         WHERE workinprocessbatchid = :b ORDER BY costdate, workinprocesscostid'));
 
     $transfers = array_map(static fn (array $r): array => [
@@ -2154,6 +2155,108 @@ function farm_wip_cost_save(PDO $pdo): array
     });
 
     return ['success' => true, 'message' => 'Running cost added to WIP-' . $batchId . ' successfully.', 'id' => $id];
+}
+
+const FARM_ACTIVITY_TYPES = ['Land Preparation', 'Irrigation', 'Planting', 'Fertilizing', 'Weeding', 'Pest Control', 'Harvesting', 'Other'];
+
+/** Farm activity on an open batch (add id = 0, edit id > 0). Dr WIP, Cr paid-from (paid part), Cr payable (unpaid part). Closed batch = locked. */
+function farm_wip_activity_save(PDO $pdo): array
+{
+    $id       = max(0, (int)($_POST['id'] ?? 0));
+    $batchId  = max(0, (int)($_POST['batchid'] ?? 0));
+    $type     = trim((string)($_POST['activitytype'] ?? ''));
+    $payee    = trim((string)($_POST['payee'] ?? ''));
+    $desc     = trim((string)($_POST['description'] ?? ''));
+    $amount   = trim((string)($_POST['amount'] ?? ''));
+    $paidRaw  = trim((string)($_POST['paidamount'] ?? ''));
+    $paidRaw  = $paidRaw === '' ? '0' : $paidRaw;
+    $date     = trim((string)($_POST['costdate'] ?? ''));
+    $paidFrom = (int)($_POST['paidfromaccountid'] ?? 0);
+    $payable  = (int)($_POST['payableaccountid'] ?? 0);
+    $note     = trim((string)($_POST['note'] ?? ''));
+
+    if ($type === '' || mb_strlen($type) > 50) {
+        throw new FarmFail('Activity type is required (maximum 50 characters).', 'wa-type');
+    }
+    if ($payee === '' || mb_strlen($payee) > 150) {
+        throw new FarmFail('Payee is required (maximum 150 characters).', 'wa-payee');
+    }
+    if ($desc === '' || mb_strlen($desc) > 255) {
+        throw new FarmFail('Description is required (maximum 255 characters).', 'wa-description');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $amount) || (float)$amount <= 0) {
+        throw new FarmFail('Amount must be above 0 (up to 2 decimals).', 'wa-amount');
+    }
+    if (!preg_match('/^\d{1,9}(\.\d{1,2})?$/D', $paidRaw)) {
+        throw new FarmFail('Paid Amount must be 0 or more with up to 2 decimals.', 'wa-paid');
+    }
+    if (!farm_valid_date($date)) {
+        throw new FarmFail('A valid activity date is required.', 'wa-date');
+    }
+    if (mb_strlen($note) > 255) {
+        throw new FarmFail('Note is too long (maximum 255 characters).', 'wa-note');
+    }
+    $totalCents = farm_cents($amount);
+    $paidCents  = farm_cents($paidRaw);
+    if ($paidCents > $totalCents) {
+        throw new FarmFail('Paid Amount cannot be above the Amount.', 'wa-paid');
+    }
+    $unpaidCents = $totalCents - $paidCents;
+    $accounts    = farm_accounts($pdo);
+    if ($paidCents > 0 && !isset($accounts['paidfrom'][$paidFrom])) {
+        throw new FarmFail('Select the account the payment came from.', 'wa-paidfrom');
+    }
+    if ($unpaidCents > 0 && !isset($accounts['payable'][$payable])) {
+        throw new FarmFail('Select the payable account for the unpaid part.', 'wa-payable');
+    }
+    $wip = farm_wip_account($accounts, (int)($_POST['wipaccountid'] ?? 0));
+
+    $costId = (int)farm_run($pdo, static function () use ($pdo, $id, $batchId, $type, $payee, $desc, $date, $paidFrom, $payable, $note, $totalCents, $paidCents, $unpaidCents, $wip): int {
+        $b = farm_wip_lock($pdo, $batchId);   // a Closed batch is refused here
+        if ($date < (string)$b['startdate']) {
+            throw new FarmFail('The activity date cannot be before the batch start date (' . $b['startdate'] . ').', 'wa-date');
+        }
+        $vals = [
+            't' => $type, 'p' => $payee, 'd' => $desc, 'a' => farm_money($totalCents), 'pa' => farm_money($paidCents), 'cd' => $date, 'w' => $wip,
+            'f' => $paidCents > 0 ? $paidFrom : null, 'y' => $unpaidCents > 0 ? $payable : null, 'n' => $note === '' ? null : $note,
+        ];
+        if ($id > 0) {
+            $st = $pdo->prepare('SELECT workinprocesscostid FROM workinprocesscosts WHERE workinprocesscostid = :i AND workinprocessbatchid = :b AND activitytype IS NOT NULL FOR UPDATE');
+            $st->execute(['i' => $id, 'b' => $batchId]);
+            if ($st->fetchColumn() === false) {
+                throw new FarmFail('Farm activity not found. Refresh the page.', '');
+            }
+            $pdo->prepare('UPDATE workinprocesscosts SET activitytype = :t, payee = :p, description = :d, amount = :a, paidamount = :pa, costdate = :cd,
+                wipaccountid = :w, paidfromaccountid = :f, payableaccountid = :y, note = :n WHERE workinprocesscostid = :i')->execute($vals + ['i' => $id]);
+            farm_journal_delete($pdo, $id, 'wipcost');
+            $cid = $id;
+        } else {
+            $pdo->prepare('INSERT INTO workinprocesscosts (workinprocessbatchid, activitytype, payee, description, amount, paidamount, costdate, wipaccountid, paidfromaccountid, payableaccountid, note)
+                VALUES (:b, :t, :p, :d, :a, :pa, :cd, :w, :f, :y, :n)')->execute($vals + ['b' => $batchId]);
+            $cid = (int)$pdo->lastInsertId();
+        }
+
+        $lines = [[$wip, $totalCents, 0]];
+        if ($paidCents > 0) {
+            $lines[] = [$paidFrom, 0, $paidCents];
+        }
+        if ($unpaidCents > 0) {
+            $lines[] = [$payable, 0, $unpaidCents];
+        }
+        farm_wip_journal($pdo, 'wipcost', $cid, $date, "WIP-$batchId $type #$cid $payee - $desc", $totalCents, $lines);
+
+        if ($paidCents > 0) {
+            $pdo->prepare('SELECT accountid FROM accounts WHERE accountid = :a FOR UPDATE')->execute(['a' => $paidFrom]);
+            if (farm_balance($pdo, $paidFrom) < 0) {
+                throw new FarmFail('Not enough money in the paid-from account.', 'wa-paidfrom');
+            }
+        }
+        farm_log($pdo, $id > 0 ? 'Update' : 'Add', ($id > 0 ? 'Work in Process farm activity updated' : 'Work in Process farm activity added') . ": WIP-$batchId $type $payee " . farm_money($totalCents));
+
+        return $cid;
+    });
+
+    return ['success' => true, 'message' => 'Farm activity ' . ($id > 0 ? 'updated' : 'added to WIP-' . $batchId) . ' successfully.', 'id' => $costId];
 }
 
 /** Remove a cost line from an open batch together with its journal entry. */
@@ -4179,6 +4282,7 @@ function farm_handle_post(): never
             'wipmatdelete'     => farm_wip_material_delete($pdo),
             'wipcostsave'      => farm_wip_cost_save($pdo),
             'wipcostdelete'    => farm_wip_cost_delete($pdo),
+            'wipactsave'       => farm_wip_activity_save($pdo),
             'fgsave'           => farm_fg_quick_save($pdo),
             'fgitemsave'       => farm_fg_save($pdo),
             'fgitemdelete'     => farm_fg_delete($pdo),
@@ -5151,23 +5255,25 @@ foreach ($wbGoods as $g) {
       <div class="modal-body">
         <p class="design-note mb-2" id="wbInfo"></p>
         <div class="wb-sum">
-          <div class="wb-box"><div class="lbl">Materials Cost</div><div class="val" id="wbSumMat">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Farm Activities Costs</div><div class="val" id="wbSumAct">$0.00</div></div>
+          <div class="wb-box"><div class="lbl">Raw Materials Cost</div><div class="val" id="wbSumMat">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Running Costs</div><div class="val" id="wbSumCost">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Total Cost</div><div class="val" id="wbSumTotal">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Transferred</div><div class="val" id="wbSumTrf">$0.00</div></div>
-          <div class="wb-box warn"><div class="lbl">Material Cost Left</div><div class="val" id="wbSumRem">$0.00</div></div>
+          <div class="wb-box warn"><div class="lbl">Raw Materials Cost Left</div><div class="val" id="wbSumRem">$0.00</div></div>
           <div class="wb-box"><div class="lbl">Output / Expected</div><div class="val" id="wbSumQty">0</div></div>
         </div>
 
         <ul class="nav nav-tabs" id="wbTabs" role="tablist">
-          <li class="nav-item"><a class="nav-link active" data-toggle="tab" href="#wbPaneMat" role="tab" aria-selected="true"><i class="fas fa-seedling mr-1" aria-hidden="true"></i>Materials Used</a></li>
+          <li class="nav-item"><a class="nav-link active" data-toggle="tab" href="#wbPaneAct" role="tab" aria-selected="true"><i class="fas fa-tractor mr-1" aria-hidden="true"></i>Farm Activities</a></li>
+          <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneMat" role="tab" aria-selected="false"><i class="fas fa-seedling mr-1" aria-hidden="true"></i>Materials Used</a></li>
           <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneCost" role="tab" aria-selected="false"><i class="fas fa-coins mr-1" aria-hidden="true"></i>Running Costs</a></li>
           <li class="nav-item"><a class="nav-link" data-toggle="tab" href="#wbPaneTrf" role="tab" aria-selected="false"><i class="fas fa-box-open mr-1" aria-hidden="true"></i>Transfers to Finished Goods</a></li>
         </ul>
 
         <div class="tab-content">
           <!-- ===== Materials ===== -->
-          <div class="tab-pane fade show active" id="wbPaneMat" role="tabpanel">
+          <div class="tab-pane fade" id="wbPaneMat" role="tabpanel">
             <div class="mb-2 wb-open-only"><button type="button" class="btn btn-success btn-sm" id="wbMatAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Use Raw Material</button></div>
             <div class="rmp-panel wb-panel" id="wbMatPanel" hidden>
               <div class="rmp-panel-title">Use a raw material in this batch</div>
@@ -5270,6 +5376,77 @@ foreach ($wbGoods as $g) {
               <table class="table table-bordered table-sm wb-table">
                 <thead><tr><th>#</th><th>Date</th><th>Payee</th><th>Description</th><th class="text-right">Amount</th><th class="text-right">Paid</th><th class="text-right">Unpaid</th><th class="text-center">Action</th></tr></thead>
                 <tbody id="wbCostBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- ===== Farm Activities ===== -->
+          <div class="tab-pane fade show active" id="wbPaneAct" role="tabpanel">
+            <div class="mb-2 wb-open-only"><button type="button" class="btn btn-success btn-sm" id="wbActAdd"><i class="fas fa-plus mr-1" aria-hidden="true"></i> Add Activity</button></div>
+            <div class="rmp-panel wb-panel" id="wbActPanel" hidden>
+              <input type="hidden" id="wa-id" value="0">
+              <div class="rmp-panel-title" id="wbActTitle">Add a farm activity to this batch</div>
+              <div class="form-row">
+                <div class="form-group col-md-3">
+                  <label for="wa-type">Activity Type <span class="req">*</span></label>
+                  <input type="text" class="form-control" id="wa-type" maxlength="50" list="waTypes" placeholder="Type or choose, e.g. Irrigation" autocomplete="off">
+                  <datalist id="waTypes">
+                    <?php foreach (FARM_ACTIVITY_TYPES as $at): ?><option value="<?= dt_e($at) ?>"></option><?php endforeach; ?>
+                  </datalist>
+                  <select hidden>
+                  </select>
+                  <div class="invalid-feedback">Activity type is required.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wa-date">Date <span class="req">*</span></label>
+                  <input type="date" class="form-control" id="wa-date">
+                  <div class="invalid-feedback">A valid date is required.</div>
+                </div>
+                <div class="form-group col-md-6">
+                  <label for="wa-payee">Payee <span class="req">*</span></label>
+                  <input type="text" class="form-control" id="wa-payee" maxlength="150">
+                  <div class="invalid-feedback">Payee is required.</div>
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group col-md-6">
+                  <label for="wa-description">Description <span class="req">*</span></label>
+                  <input type="text" class="form-control" id="wa-description" maxlength="255" placeholder="e.g. Tractor ploughing 2 hectares">
+                  <div class="invalid-feedback">Description is required.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wa-amount">Amount <span class="req">*</span></label>
+                  <input type="number" class="form-control" id="wa-amount" min="0" step="0.01" inputmode="decimal">
+                  <div class="invalid-feedback">Amount must be above 0.</div>
+                </div>
+                <div class="form-group col-md-3">
+                  <label for="wa-paid">Paid Amount</label>
+                  <input type="number" class="form-control" id="wa-paid" min="0" step="0.01" inputmode="decimal" value="0.00">
+                  <div class="invalid-feedback">Paid cannot be below 0 or above the Amount.</div>
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="form-group col-md-4">
+                  <label for="wa-paidfrom">Paid From Account <span class="badge rmp-cr">Credit</span></label>
+                  <select class="form-control" id="wa-paidfrom"><?= dt_rmp_opts($rmpPaidFrom, 'Select account') ?></select>
+                  <div class="invalid-feedback">Paid From Account is required when something is paid.</div>
+                </div>
+                <div class="form-group col-md-3"><label for="wa-balance">Unpaid (Payable)</label><input type="text" class="form-control" id="wa-balance" value="0.00" readonly tabindex="-1"></div>
+                <div class="form-group col-md-5">
+                  <label for="wa-payable">Payable Account (for the unpaid part) <span class="badge rmp-cr">Credit</span></label>
+                  <select class="form-control" id="wa-payable"><?= dt_rmp_opts($rmpPayable, 'Select account') ?></select>
+                  <div class="invalid-feedback">Payable Account is required when a balance remains.</div>
+                </div>
+              </div>
+              <div class="form-group"><label for="wa-note">Note</label><input type="text" class="form-control" id="wa-note" maxlength="255"></div>
+              <p class="helper-line mb-2">Journal: Debit Work in Process, Credit Bank/Cash (paid part) and/or Payables (unpaid part).</p>
+              <button type="button" class="btn btn-success btn-sm wb-save" id="waSave"><i class="fas fa-check mr-1" aria-hidden="true"></i> Save</button>
+              <button type="button" class="btn btn-secondary btn-sm wb-cancel">Cancel</button>
+            </div>
+            <div class="table-scroll">
+              <table class="table table-bordered table-sm wb-table">
+                <thead><tr><th>#</th><th>Date</th><th>Type</th><th>Payee</th><th>Description</th><th class="text-right">Amount</th><th class="text-right">Paid</th><th class="text-right">Unpaid</th><th class="text-center">Action</th></tr></thead>
+                <tbody id="wbActBody"></tbody>
               </table>
             </div>
           </div>
@@ -7495,7 +7672,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         $('#wbSumRem').text(fmMoney(t.remaining));
         $('#wbSumQty').text(t.qty + ' / ' + (b.expected || '-') + (b.unit ? ' ' + b.unit : ''));
         $('#modal-wb .wb-open-only').prop('hidden', !open);
-        $('#wm-date, #wc-date, #wt-date').attr('min', b.startdate);
+        $('#wm-date, #wc-date, #wa-date, #wt-date').attr('min', b.startdate);
 
         var $m = $('#wbMatBody').empty();
         if (!d.materials.length) { emptyRow($m, 7, 'No raw materials used yet'); }
@@ -7505,9 +7682,25 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
                 $('<td class="text-center">').append(open ? trashBtn('wb-del-mat', r.id, 'Remove material line') : '')));
         });
 
+        var costRows = $.grep(d.costs, function (r) { return !r.type; }), actRows = $.grep(d.costs, function (r) { return !!r.type; });
+        WB.acts = {};
+        var actBal = 0;
+        $.each(actRows, function (i, r) { actBal += Math.round(num(r.amount) * 100); });
+        $('#wbSumAct').text(fmMoney(actBal / 100));
+        var $a = $('#wbActBody').empty();
+        if (!actRows.length) { emptyRow($a, 9, 'No farm activities yet'); }
+        $.each(actRows, function (i, r) {
+            WB.acts[r.id] = r;
+            $a.append($('<tr>').append(cell(i + 1), cell(r.date, 'text-nowrap'), cell(r.type), cell(r.payee), cell(r.description), cell(fmMoney(r.amount), 'text-right'),
+                cell(fmMoney(r.paid), 'text-right'), cell(fmMoney(r.balance), 'text-right'),
+                $('<td class="text-center text-nowrap">').append(open ? [
+                    $('<button type="button" class="btn btn-primary act-btn wb-edit-act mr-1">').attr({ 'data-id': r.id, title: 'Edit activity', 'aria-label': 'Edit activity' }).append('<i class="fas fa-edit" aria-hidden="true"></i>'),
+                    trashBtn('wb-del-act', r.id, 'Remove activity')
+                ] : '')));
+        });
         var $c = $('#wbCostBody').empty();
-        if (!d.costs.length) { emptyRow($c, 8, 'No running costs yet'); }
-        $.each(d.costs, function (i, r) {
+        if (!costRows.length) { emptyRow($c, 8, 'No running costs yet'); }
+        $.each(costRows, function (i, r) {
             $c.append($('<tr>').append(cell(i + 1), cell(r.date, 'text-nowrap'), cell(r.payee), cell(r.description), cell(fmMoney(r.amount), 'text-right'),
                 cell(fmMoney(r.paid), 'text-right'), cell(fmMoney(r.balance), 'text-right'),
                 $('<td class="text-center">').append(open ? trashBtn('wb-del-cost', r.id, 'Remove cost line') : '')));
@@ -7542,7 +7735,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
 
     /* ---------- Panels ---------- */
     function resetPanels() {
-        $('#wbMatPanel, #wbCostPanel, #wbTrfPanel, #wtNewPanel').prop('hidden', true);
+        $('#wbMatPanel, #wbCostPanel, #wbActPanel, #wbTrfPanel, #wtNewPanel').prop('hidden', true);
         $('#modal-wb .is-invalid').removeClass('is-invalid');
     }
     function openPanel(sel, init) {
@@ -7673,6 +7866,61 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
             paidfromaccountid: $('#wc-paidfrom').val(), payableaccountid: $('#wc-payable').val(), note: $.trim($('#wc-note').val())
         }, '#wbCostPanel');
     });
+
+    /* ---------- Farm Activities ---------- */
+    var waTouched = false;
+    function waRecalc() {
+        var a = num($('#wa-amount').val());
+        if (!waTouched) { $('#wa-paid').val(r2(a).toFixed(2)); }   // paid = amount until the user types in Paid
+        $('#wa-balance').val(r2(a - num($('#wa-paid').val())).toFixed(2));
+    }
+    function waSet($s, v) { $s.val(v ? String(v) : ''); if ($s.val() === null) { $s.val(''); } }
+    function waOpen(r) {
+        openPanel('#wbActPanel', function () {
+            $('#wa-id').val(r ? r.id : 0);
+            $('#wa-type').val(r ? r.type : '');
+            $('#wa-date').val(r ? r.date : rmpToday());
+            $('#wa-payee').val(r ? r.payee : '');
+            $('#wa-description').val(r ? r.description : '');
+            $('#wa-amount').val(r ? r.amount : '');
+            $('#wa-paid').val(r ? r.paid : '0.00');
+            waSet($('#wa-paidfrom'), r ? r.paidfrom : 0);
+            var only = $('#wa-payable option').filter(function () { return this.value; });
+            waSet($('#wa-payable'), r ? r.payable : (only.length === 1 ? only.val() : ''));
+            $('#wa-note').val(r ? r.note : '');
+            waTouched = !!r;
+            $('#wbActTitle').text(r ? 'Edit farm activity' : 'Add a farm activity to this batch');
+            waRecalc();
+        });
+    }
+    $('#wbActAdd').on('click', function () { waOpen(null); });
+    $('#wbActBody').on('click', '.wb-edit-act', function () {
+        var r = WB.acts && WB.acts[$(this).attr('data-id')];
+        if (r) { waOpen(r); }
+    });
+    $('#wa-amount').on('input change', waRecalc);
+    $('#wa-paid').on('input change', function () { waTouched = true; waRecalc(); });
+    $('#waSave').on('click', function () {
+        var c = checker(), a = num($('#wa-amount').val()), p = num($('#wa-paid').val());
+        $('#wbActPanel .is-invalid').removeClass('is-invalid');
+        if (!$('#wa-type').val()) { c.bad($('#wa-type')); }
+        if (!$('#wa-date').val()) { c.bad($('#wa-date')); }
+        if ($.trim($('#wa-payee').val()) === '') { c.bad($('#wa-payee')); }
+        if ($.trim($('#wa-description').val()) === '') { c.bad($('#wa-description')); }
+        if (!(a > 0)) { c.bad($('#wa-amount')); }
+        if (p < 0 || p > a) { c.bad($('#wa-paid')); }
+        else {
+            if (p > 0 && !$('#wa-paidfrom').val()) { c.bad($('#wa-paidfrom')); }
+            if (a - p > 0 && !$('#wa-payable').val()) { c.bad($('#wa-payable')); }
+        }
+        if (!c.ok) { c.first.trigger('focus'); return; }
+        save($(this), {
+            action: 'wipactsave', id: $('#wa-id').val(), batchid: WB.id, activitytype: $('#wa-type').val(), payee: $.trim($('#wa-payee').val()),
+            description: $.trim($('#wa-description').val()), amount: $('#wa-amount').val(), paidamount: $('#wa-paid').val(), costdate: $('#wa-date').val(),
+            paidfromaccountid: $('#wa-paidfrom').val(), payableaccountid: $('#wa-payable').val(), note: $.trim($('#wa-note').val())
+        }, '#wbActPanel');
+    });
+    $('#wbActBody').on('click', '.wb-del-act', function () { removeLine('wipcostdelete', $(this).attr('data-id'), 'Remove this farm activity? Its journal entry is removed.'); });
 
     /* ---------- Transfers to Finished Goods ---------- */
     function wtEstimate() {
