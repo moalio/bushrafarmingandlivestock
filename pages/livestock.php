@@ -12452,6 +12452,7 @@ function dt_view_list(): void
                       <th class="px120">Cost Each</th>
                       <th class="px120">Price Each</th>
                       <th class="px120">Added Costs</th>
+                      <th class="px120">Final Cost</th>
                       <th class="px120">Total Cost</th>
                       <th class="px120">Stage</th>
                       <th class="px220 text-center">Action</th>
@@ -15021,7 +15022,7 @@ $n         = dt_n();
       if (base < 0n) { base = 0n; }
       return (base / 100n).toString() + '.' + (base % 100n).toString().padStart(2, '0');
     }
-    var exportCols = { columns: [0, 1, 2, 3, 4, 6, 7, 8] };
+    var exportCols = { columns: [0, 1, 2, 3, 4, 6, 7, 8, 9] };
 
     var table = $('#livestockTable').DataTable({
       ajax: {
@@ -15050,6 +15051,13 @@ $n         = dt_n();
         {
           data: 'addedtotal', className: 'text-right',
           render: function (d, type) { return type === 'display' || type === 'filter' ? money(d) : Number(toMinorSigned(d)); }
+        },
+        {
+          data: null, className: 'text-right',
+          render: function (d, type, row) {
+            var f = toMinorSigned(baseCostEach(row)) + toMinorSigned(row.addedtotal || '0'); // Cost Each + Added Costs
+            return (type === 'display' || type === 'filter') ? minorMoney(f).replace('$', '') : Number(f);
+          }
         },
         {
           data: null, className: 'text-right',
