@@ -435,6 +435,9 @@ function dt_icon(string $name): string
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'       => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'   => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+        'investments' => '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -705,7 +708,7 @@ function dt_check_debit_choice(PDO $pdo, string $type, int $debit, int $current)
         return;
     }
     $message = match ($type) {
-        'Lender'   => 'A payment to a lender must debit a loan account (a Liability account such as Loan Payable). Add one in the Chart of Accounts.',
+        'Lender'   => 'A payment to a lender must debit an Assets account.',
         'Customer' => 'A payment to a customer must debit an Accounts Receivable account.',
         default    => 'A payment to a supplier must debit an Accounts Payable account.',
     };
@@ -1203,7 +1206,7 @@ function dt_act_balance(PDO $pdo): array
         'Customer' => $owe > 0
             ? 'We owe customer: ' . dt_money_minor($owe) . ' (you can pay up to this amount)'
             : ($owe < 0 ? 'Customer owes us: ' . dt_money_minor(-$owe) . '. Nothing can be paid to this customer.' : 'We owe this customer nothing.'),
-        'Lender'   => $owe >= 0 ? 'Loan outstanding: ' . dt_money_minor($owe) : 'Paid more than borrowed: ' . dt_money_minor(-$owe),
+        'Lender'   => $owe <= 0 ? 'Lender owes us: ' . dt_money_minor(-$owe) : 'Lender repaid more than we lent: ' . dt_money_minor($owe),
         default    => $owe >= 0 ? 'We owe supplier: ' . dt_money_minor($owe) : 'Supplier holds our advance: ' . dt_money_minor(-$owe),
     };
 
@@ -1248,7 +1251,7 @@ function dt_act_save(PDO $pdo): array
         $sameType   = $old !== null && (string)$old['paidto'] === $d['to'];
 
         dt_check_posting_account($pdo, $d['account'], 'Assets', 'Paid From account', 'accountid');
-        dt_check_posting_account($pdo, $d['debit'], $d['to'] === 'Customer' ? 'Assets' : 'Liability', 'debit account', 'debitaccountid');
+        dt_check_posting_account($pdo, $d['debit'], $d['to'] === 'Supplier' ? 'Liability' : 'Assets', 'debit account', 'debitaccountid');
         /* The debit account must fit the person: Supplier = payable, Customer = receivable, Lender = loan account. */
         dt_check_debit_choice($pdo, $d['to'], $d['debit'], $sameType ? $oldDebit : 0);
 
@@ -1448,9 +1451,10 @@ function dt_company_profile(PDO $pdo): array
  */
 function dt_voucher_balance(PDO $pdo, string $type, int $party): array
 {
-    $owe = $party > 0 ? max(0, dt_we_owe($pdo, $type, $party)) : 0;
+    $owe = $party > 0 ? dt_we_owe($pdo, $type, $party) : 0;
+    $owe = $type === 'Lender' ? max(0, -$owe) : max(0, $owe);
 
-    return [dt_minor_to_decimal($owe), $type === 'Lender' ? 'Loan Outstanding' : 'Remaining Balance'];
+    return [dt_minor_to_decimal($owe), $type === 'Lender' ? 'Loan Balance' : 'Remaining Balance'];
 }
 
 /**
@@ -1730,10 +1734,14 @@ function dt_load_account_choices(PDO $pdo): array
     foreach ($rows as $r) {
         if ((string)$r['accounttype'] === 'Assets') {
             $assets[] = $r;
+            $isLoanAsset = $role($r, 'loan') || $tick($r, 'loan') || $has($r, 'loan');
+            if ($isLoanAsset) {
+                $loans[] = $r;
+            }
             if ($tick($r, 'paidfrom')) {
                 $paidFrom[] = $r;
             }
-            if ($role($r, 'receivable') || $tick($r, 'receivable') || $has($r, 'receivable')) {
+            if (!$isLoanAsset && ($role($r, 'receivable') || $tick($r, 'receivable') || $has($r, 'receivable'))) {
                 $receivable[] = $r;
             }
             continue;
@@ -1754,14 +1762,14 @@ function dt_load_account_choices(PDO $pdo): array
                 $isLoan = true;
             }
         }
-        if ($isLoan) {
+        if (false && $isLoan) { // old: Liability "Loan Payable" is no longer used for lender payments
             $loans[] = $r;
         }
     }
 
     $from = $paidFrom !== []
         ? $paidFrom
-        : array_values(array_filter($assets, static fn (array $r): bool => !$has($r, 'inventory') && !$has($r, 'receivable')));
+        : array_values(array_filter($assets, static fn (array $r): bool => !$has($r, 'inventory') && !$has($r, 'receivable') && !$has($r, 'loan')));
 
     /* Supplier: the most specific list that is not empty. A default is preselected only when the list is a real payable list. */
     $supplierList    = $payableRole !== [] ? $payableRole : ($payableName !== [] ? $payableName : ($payableAny !== [] ? $payableAny : $liabilities));
@@ -1772,12 +1780,12 @@ function dt_load_account_choices(PDO $pdo): array
         'debits'   => [
             'Supplier' => array_map($item, $supplierList),
             'Customer' => array_map($item, $receivable),
-            'Lender'   => array_map($item, $loans),
+            'Lender'   => array_map($item, $loans !== [] ? $loans : $receivable),
         ],
         'defaults' => [
             'Supplier' => $supplierDefault,
             'Customer' => $receivable !== [] ? (int)$receivable[0]['accountid'] : 0,
-            'Lender'   => $loans !== [] ? (int)$loans[0]['accountid'] : 0,
+            'Lender'   => $loans !== [] ? (int)$loans[0]['accountid'] : ($receivable !== [] ? (int)$receivable[0]['accountid'] : 0),
         ],
     ];
 }
@@ -2507,6 +2515,7 @@ try {
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',    'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
@@ -2514,7 +2523,9 @@ $allNavigation = [
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -2526,6 +2537,7 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
@@ -2546,6 +2558,8 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php', 'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',       'submenu' => 25],
         ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
@@ -2942,12 +2956,12 @@ $n         = dt_n();
     var DEBIT_HELP = {
       Supplier: 'Accounts Payable: what we owe the supplier goes down.',
       Customer: 'Accounts Receivable: only for money we owe the customer (credit balance). A deposit is returned from Customer Deposit.',
-      Lender:   'Loan account: what we owe the lender goes down.'
+      Lender:   'Assets account: the lender owes us this money (loan given).'
     };
     var DEBIT_NONE = {
       Supplier: 'No Accounts Payable account found in the Chart of Accounts.',
       Customer: 'No Accounts Receivable account found in the Chart of Accounts.',
-      Lender:   'No loan account found. Add a Liability account such as "Loan Payable" in the Chart of Accounts first.'
+      Lender:   'No Assets account is available for lender payments. Add one in the Chart of Accounts.'
     };
 
     function fillDebit(type, selected, selectedName) {

@@ -8,17 +8,25 @@ declare(strict_types=1);
  * Bushra Farming and Livestock: Sales Report (sidebar > Reports > Sales Report).
  *
  * READ-ONLY page: no INSERT, UPDATE or DELETE, no activitylogs row, no table or column is created.
- * One row per invoice dated in the chosen range: total, returned, net sales, paid, refunded, balance, status.
- * One AJAX action (POST, JSON): report.
+ * Reports ALL sales of the system, from three sources, one row per document dated in the chosen range:
+ *   1. Livestock sales (pages/livestock.php)  -> `invoices` + `invoiceitems` (itemtype 'Livestock')
+ *   2. Product sales   (pages/products.php)   -> `invoices` + `invoiceitems` (itemtype 'Product')
+ *      An invoice is classified Livestock, Products or Mixed (both kinds) with EXISTS on invoiceitems.itemtype.
+ *   3. Farm Finished Goods sales (pages/farms.php) -> `fgsales` (+ `fgsaleitems`, not needed for the report)
+ *      They have no returns, no refunds and no deposit usage (returned = refunded = deposit = 0).
  *
- * Returns and refunds come from derived tables grouped by invoiceid and joined with LEFT JOIN, so an invoice
- * row is never multiplied by another join. Same arithmetic as dt_sale_row() of pages/livestock.php, in integer
- * minor units (no float anywhere):
+ * Columns: Doc No (INV-n for invoices, FG-n for finished goods sales), Source, Customer, Discount, VAT, Total,
+ * Returned, Net Sales, Paid, Refunded, Deposit Used, Balance, Status. A per-source summary block sits above the table.
+ *
+ * Arithmetic (same as dt_sale_row() of pages/products.php), integer minor units, no float anywhere:
  *   net     = total - returned
- *   balance = net - (paid - refunded)      (SIGNED: negative = the customer overpaid, never clamped here)
- *   status  = Paid when balance <= 0; Partial when balance > 0 and (paid - refunded) > 0; otherwise Unpaid.
- * Returned and Refunded are all returns and refunds of the invoice up to today (not limited to the range).
+ *   netPaid = paid - refunded + deposit
+ *   balance = net - netPaid                (SIGNED: negative = the customer overpaid, never clamped here)
+ *   status  = Paid when balance <= 0; Partial when balance > 0 and netPaid > 0; otherwise Unpaid.
+ * Returns, refunds and deposit usages come from derived tables grouped by invoiceid and joined with LEFT JOIN,
+ * so an invoice row is never multiplied by another join. They are all of the invoice up to today (not limited to the range).
  *
+ * One AJAX action (POST, JSON): report.
  * LOGIN REQUIRED: anonymous = login.php; needs Reports > Sales Report permission (8-1), also for the report action. Single tenant: no agency id.
  * ---------------------------------------------------------------
  */
@@ -43,6 +51,21 @@ const BF_WALKIN_NAME = 'Walk-in'; // name of the customers row used for unregist
 
 /** Statuses accepted by the Status filter (case-sensitive whitelist). */
 const DT_STATUSES = ['Paid', 'Partial', 'Unpaid'];
+
+/** Source filter whitelist (case-sensitive) and the invoiceitems.itemtype literal each invoice source maps to. */
+const DT_SRC_LIVESTOCK = 'Livestock';
+const DT_SRC_PRODUCTS  = 'Products';
+const DT_SRC_FG        = 'Farm Finished Goods';
+const DT_SRC_MIXED     = 'Mixed';
+const DT_SRC_OTHER     = 'Other'; // invoice without any line (should not exist)
+const DT_SOURCES       = [DT_SRC_LIVESTOCK, DT_SRC_PRODUCTS, DT_SRC_FG];
+const DT_ITEMTYPES     = [DT_SRC_LIVESTOCK => 'Livestock', DT_SRC_PRODUCTS => 'Product'];
+
+/**
+ * TRUE: totalamount already includes discount and VAT (total = subtotal - discount + VAT), as in dt_sale_row().
+ * FALSE: totalamount is the plain sum of the lines, so the report derives total = totalamount - discount + VAT.
+ */
+const DT_TOTAL_INCLUDES_ADJUSTMENTS = true;
 
 /** Business-rule failure: message is shown to the user. */
 final class DtFail extends RuntimeException
@@ -311,8 +334,10 @@ function dt_icon(string $name): string
     static $paths = [
         'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
         'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
+        'farms'      => '<path d="M3 21h18"/><path d="M5 21V10l7-6 7 6v11"/><path d="M9 21v-6h6v6"/><line x1="9" y1="11" x2="15" y2="11"/>',
         'products'   => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
         'people'     => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+        'workspace'  => '<rect x="2" y="7" width="20" height="14" rx="2" ry="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/>',
         'users'      => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
         'accounting' => '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
         'reports'    => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
@@ -394,8 +419,8 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Split the note of a Walk-in invoice ("Walk-in: NAME - note") into the walk-in name and the user note
- * (same rule as dt_parse_walkin_note() of pages/livestock.php).
+ * Split the note of a Walk-in document ("Walk-in: NAME - note") into the walk-in name and the user note
+ * (same rule as dt_parse_walkin_note() of pages/livestock.php). Used for invoices and finished goods sales.
  *
  * @param string $customerName Customer name of the row.
  * @param string $note         Stored note.
@@ -450,12 +475,50 @@ function dt_customer_label(string $name, string $contact, int $id): string
     return $name . ' (' . (trim($contact) !== '' ? trim($contact) : '#' . $id) . ')';
 }
 
+/**
+ * Money figures of one sale document, in signed minor units (same math as dt_sale_row() of pages/products.php).
+ *
+ * @param array<string,string> $raw Database decimal texts: total, discount, vat, paid, returned, refunded, deposit.
+ *
+ * @return array<string,int|string> total, discount, vat, returned, net, paid, refunded, deposit, balance, status.
+ */
+function dt_sale_figures(array $raw): array
+{
+    $discount = dt_sum_to_minor($raw['discount']);
+    $vat      = dt_sum_to_minor($raw['vat']);
+    $total    = dt_sum_to_minor($raw['total']);
+    if (!DT_TOTAL_INCLUDES_ADJUSTMENTS) {
+        $total = $total - $discount + $vat;
+    }
+    $returned = dt_sum_to_minor($raw['returned']);
+    $paid     = dt_sum_to_minor($raw['paid']);
+    $refunded = dt_sum_to_minor($raw['refunded']);
+    $deposit  = dt_sum_to_minor($raw['deposit']);
+
+    $net     = $total - $returned;
+    $netPaid = $paid - $refunded + $deposit;
+    $balance = $net - $netPaid; // signed: negative = overpaid
+
+    return [
+        'total'    => $total,
+        'discount' => $discount,
+        'vat'      => $vat,
+        'returned' => $returned,
+        'net'      => $net,
+        'paid'     => $paid,
+        'refunded' => $refunded,
+        'deposit'  => $deposit,
+        'balance'  => $balance,
+        'status'   => $balance <= 0 ? 'Paid' : ($netPaid > 0 ? 'Partial' : 'Unpaid'),
+    ];
+}
+
 /* ================================================================
  * 3. AJAX ACTION
  * ============================================================== */
 
 /**
- * Sales report for a date range: one row per invoice, with totals.
+ * Sales report for a date range: one row per invoice or finished goods sale, with totals and a summary per source.
  *
  * @param PDO $pdo Connection.
  *
@@ -469,6 +532,7 @@ function dt_act_report(PDO $pdo): array
     $toRaw     = trim((string)($_POST['To'] ?? ''));
     $cidRaw    = trim((string)($_POST['CustomerId'] ?? ''));
     $statusRaw = trim((string)($_POST['Status'] ?? ''));
+    $sourceRaw = trim((string)($_POST['Source'] ?? ''));
 
     if ($fromRaw === '' || $toRaw === '') {
         throw new DtFail('Both From and To dates are required.', false, $fromRaw === '' ? 'From' : 'To');
@@ -505,78 +569,193 @@ function dt_act_report(PDO $pdo): array
         $labelStatus = $statusRaw;
     }
 
-    $from = new DateTimeImmutable($fromRaw);
-    $to   = new DateTimeImmutable($toRaw);
-    $t    = $to->modify('+1 day')->format('Y-m-d'); // invoicedate >= From AND invoicedate < To + 1 day: the whole To day
-
-    $params = ['f' => $from->format('Y-m-d'), 't' => $t];
-    $extra  = '';
-    if ($cid > 0) {
-        $extra         = ' AND i.customerid = :cid';
-        $params['cid'] = $cid;
+    $labelSource = 'All';
+    if ($sourceRaw !== '') {
+        if (!in_array($sourceRaw, DT_SOURCES, true)) {
+            throw new DtFail('Select a valid source.', false, 'Source');
+        }
+        $labelSource = $sourceRaw;
     }
 
-    $list = dt_q(
-        $pdo,
-        "SELECT i.invoiceid, i.invoicedate, i.reference, i.note, i.totalamount, i.paidamount,
-                COALESCE(c.name, '(customer deleted)') AS customername,
-                COALESCE(r.returned, 0) AS returned, COALESCE(f.refunded, 0) AS refunded
-           FROM invoices i
-      LEFT JOIN customers c ON c.customerid = i.customerid
-      LEFT JOIN (SELECT invoiceid, SUM(totalamount) AS returned FROM salereturns GROUP BY invoiceid) r ON r.invoiceid = i.invoiceid
-      LEFT JOIN (SELECT invoiceid, SUM(amount) AS refunded FROM salerefunds GROUP BY invoiceid) f ON f.invoiceid = i.invoiceid
-          WHERE i.invoicedate >= :f AND i.invoicedate < :t" . $extra . '
-          ORDER BY i.invoicedate ASC, i.invoiceid ASC LIMIT ' . (DT_MAX_ROWS + 1),
-        $params
-    )->fetchAll();
+    $from = new DateTimeImmutable($fromRaw);
+    $to   = new DateTimeImmutable($toRaw);
+    $t    = $to->modify('+1 day')->format('Y-m-d'); // date >= From AND date < To + 1 day: the whole To day
 
-    if (count($list) > DT_MAX_ROWS) {
+    $params = ['f' => $from->format('Y-m-d'), 't' => $t];
+    if ($cid > 0) {
+        $params['cid'] = $cid;
+    }
+    $limit = ' LIMIT ' . (DT_MAX_ROWS + 1);
+
+    $docs = []; // unified documents before the status filter
+
+    /* ---------- Sources 1 and 2: invoices (Livestock, Products, Mixed) ---------- */
+    if ($sourceRaw !== DT_SRC_FG) {
+        $extra = $cid > 0 ? ' AND i.customerid = :cid' : '';
+        if ($sourceRaw !== '') {
+            // The literal comes from the DT_ITEMTYPES whitelist, never from the request.
+            $extra .= " AND EXISTS (SELECT 1 FROM invoiceitems xf WHERE xf.invoiceid = i.invoiceid AND xf.itemtype = '" . DT_ITEMTYPES[$sourceRaw] . "')";
+        }
+
+        $invoices = dt_q(
+            $pdo,
+            "SELECT i.invoiceid, i.invoicedate, i.note, i.totalamount, i.discountamount, i.vatamount, i.paidamount,
+                    COALESCE(c.name, '(customer deleted)') AS customername,
+                    COALESCE(r.returned, 0) AS returned, COALESCE(f.refunded, 0) AS refunded, COALESCE(d.deposit, 0) AS deposit,
+                    EXISTS (SELECT 1 FROM invoiceitems xl WHERE xl.invoiceid = i.invoiceid AND xl.itemtype = 'Livestock') AS haslivestock,
+                    EXISTS (SELECT 1 FROM invoiceitems xp WHERE xp.invoiceid = i.invoiceid AND xp.itemtype = 'Product') AS hasproduct
+               FROM invoices i
+          LEFT JOIN customers c ON c.customerid = i.customerid
+          LEFT JOIN (SELECT invoiceid, SUM(totalamount) AS returned FROM salereturns GROUP BY invoiceid) r ON r.invoiceid = i.invoiceid
+          LEFT JOIN (SELECT invoiceid, SUM(amount) AS refunded FROM salerefunds GROUP BY invoiceid) f ON f.invoiceid = i.invoiceid
+          LEFT JOIN (SELECT invoiceid, SUM(amount) AS deposit FROM customerdepositusages GROUP BY invoiceid) d ON d.invoiceid = i.invoiceid
+              WHERE i.invoicedate >= :f AND i.invoicedate < :t" . $extra . '
+              ORDER BY i.invoicedate ASC, i.invoiceid ASC' . $limit,
+            $params
+        )->fetchAll();
+
+        foreach ($invoices as $r) {
+            $hasL   = (int)$r['haslivestock'] === 1;
+            $hasP   = (int)$r['hasproduct'] === 1;
+            $source = $hasL && $hasP ? DT_SRC_MIXED : ($hasL ? DT_SRC_LIVESTOCK : ($hasP ? DT_SRC_PRODUCTS : DT_SRC_OTHER));
+
+            $docs[] = [
+                'sort'     => (string)$r['invoicedate'],
+                'rank'     => 0,
+                'id'       => (int)$r['invoiceid'],
+                'docno'    => 'INV-' . (int)$r['invoiceid'],
+                'source'   => $source,
+                'date'     => (string)$r['invoicedate'],
+                'customer' => (string)$r['customername'],
+                'note'     => (string)($r['note'] ?? ''),
+                'raw'      => [
+                    'total'    => (string)$r['totalamount'],
+                    'discount' => (string)$r['discountamount'],
+                    'vat'      => (string)$r['vatamount'],
+                    'paid'     => (string)$r['paidamount'],
+                    'returned' => (string)$r['returned'],
+                    'refunded' => (string)$r['refunded'],
+                    'deposit'  => (string)$r['deposit'],
+                ],
+            ];
+        }
+    }
+
+    /* ---------- Source 3: Farm Finished Goods sales (no returns, refunds or deposit usage) ---------- */
+    if ($sourceRaw === '' || $sourceRaw === DT_SRC_FG) {
+        $extra = $cid > 0 ? ' AND s.customerid = :cid' : '';
+
+        $sales = dt_q(
+            $pdo,
+            "SELECT s.fgsaleid, s.saledate, s.note, s.totalamount, s.discountamount, s.vatamount, s.paidamount,
+                    COALESCE(c.name, '(customer deleted)') AS customername
+               FROM fgsales s
+          LEFT JOIN customers c ON c.customerid = s.customerid
+              WHERE s.saledate >= :f AND s.saledate < :t" . $extra . '
+              ORDER BY s.saledate ASC, s.fgsaleid ASC' . $limit,
+            $params
+        )->fetchAll();
+
+        foreach ($sales as $r) {
+            $docs[] = [
+                'sort'     => (string)$r['saledate'],
+                'rank'     => 1,
+                'id'       => (int)$r['fgsaleid'],
+                'docno'    => 'FG-' . (int)$r['fgsaleid'],
+                'source'   => DT_SRC_FG,
+                'date'     => (string)$r['saledate'],
+                'customer' => (string)$r['customername'],
+                'note'     => (string)($r['note'] ?? ''),
+                'raw'      => [
+                    'total'    => (string)$r['totalamount'],
+                    'discount' => (string)$r['discountamount'],
+                    'vat'      => (string)$r['vatamount'],
+                    'paid'     => (string)$r['paidamount'],
+                    'returned' => '0',
+                    'refunded' => '0',
+                    'deposit'  => '0',
+                ],
+            ];
+        }
+    }
+
+    if (count($docs) > DT_MAX_ROWS) {
         throw new DtFail('Too many rows. Please choose a shorter date range or select a single customer.');
     }
 
-    $tot  = ['total' => 0, 'returned' => 0, 'net' => 0, 'paid' => 0, 'refunded' => 0, 'balance' => 0];
-    $rows = [];
-    foreach ($list as $r) {
-        $total    = dt_sum_to_minor((string)$r['totalamount']);
-        $returned = dt_sum_to_minor((string)$r['returned']);
-        $paid     = dt_sum_to_minor((string)$r['paidamount']);
-        $refunded = dt_sum_to_minor((string)$r['refunded']);
-        $net      = $total - $returned;
-        $netPaid  = $paid - $refunded;
-        $balance  = $net - $netPaid; // signed: negative = overpaid
-        $status   = $balance <= 0 ? 'Paid' : ($netPaid > 0 ? 'Partial' : 'Unpaid');
+    // Date, then invoices before finished goods sales, then id.
+    usort($docs, static fn (array $a, array $b): int => [$a['sort'], $a['rank'], $a['id']] <=> [$b['sort'], $b['rank'], $b['id']]);
 
-        if ($statusRaw !== '' && $status !== $statusRaw) {
+    $keys = ['total', 'discount', 'vat', 'returned', 'net', 'paid', 'refunded', 'deposit', 'balance'];
+    $tot  = array_fill_keys($keys, 0);
+    $sum  = []; // per source: count, total, net, paid, balance
+    $rows = [];
+
+    foreach ($docs as $d) {
+        $m = dt_sale_figures($d['raw']);
+
+        if ($statusRaw !== '' && $m['status'] !== $statusRaw) {
             continue;
         }
 
-        $customer = (string)$r['customername'];
-        $w        = dt_parse_walkin_note($customer, (string)($r['note'] ?? ''));
+        $customer = $d['customer'];
+        $w        = dt_parse_walkin_note($customer, $d['note']);
         if ($w['is']) {
             $customer = BF_WALKIN_NAME . ($w['name'] !== '' ? ' (' . $w['name'] . ')' : '');
         }
 
-        $time = strtotime((string)$r['invoicedate']);
+        $time = strtotime($d['date']);
 
-        $tot['total']    += $total;
-        $tot['returned'] += $returned;
-        $tot['net']      += $net;
-        $tot['paid']     += $paid;
-        $tot['refunded'] += $refunded;
-        $tot['balance']  += $balance;
+        foreach ($keys as $k) {
+            $tot[$k] += $m[$k];
+        }
+        $s = $d['source'];
+        $sum[$s] ??= ['count' => 0, 'total' => 0, 'net' => 0, 'paid' => 0, 'balance' => 0];
+        $sum[$s]['count']++;
+        $sum[$s]['total']   += $m['total'];
+        $sum[$s]['net']     += $m['net'];
+        $sum[$s]['paid']    += $m['paid'];
+        $sum[$s]['balance'] += $m['balance'];
 
         $rows[] = [
-            'invoiceid' => (int)$r['invoiceid'],
-            'date'      => $time !== false ? date('M d, Y', $time) : '-',
-            'customer'  => $customer,
-            'total'     => dt_signed_decimal($total),
-            'returned'  => dt_signed_decimal($returned),
-            'net'       => dt_signed_decimal($net),
-            'paid'      => dt_signed_decimal($paid),
-            'refunded'  => dt_signed_decimal($refunded),
-            'balance'   => dt_signed_decimal($balance),
-            'status'    => $status,
+            'docno'    => $d['docno'],
+            'source'   => $s,
+            'date'     => $time !== false ? date('M d, Y', $time) : '-',
+            'customer' => $customer,
+            'discount' => dt_signed_decimal($m['discount']),
+            'vat'      => dt_signed_decimal($m['vat']),
+            'total'    => dt_signed_decimal($m['total']),
+            'returned' => dt_signed_decimal($m['returned']),
+            'net'      => dt_signed_decimal($m['net']),
+            'paid'     => dt_signed_decimal($m['paid']),
+            'refunded' => dt_signed_decimal($m['refunded']),
+            'deposit'  => dt_signed_decimal($m['deposit']),
+            'balance'  => dt_signed_decimal($m['balance']),
+            'status'   => $m['status'],
         ];
+    }
+
+    // Summary: the three sources always, Mixed and Other only when they have documents.
+    $summary = [];
+    foreach ([DT_SRC_LIVESTOCK, DT_SRC_PRODUCTS, DT_SRC_MIXED, DT_SRC_OTHER, DT_SRC_FG] as $s) {
+        $isMain = in_array($s, DT_SOURCES, true);
+        if (!isset($sum[$s]) && !$isMain) {
+            continue;
+        }
+        $x         = $sum[$s] ?? ['count' => 0, 'total' => 0, 'net' => 0, 'paid' => 0, 'balance' => 0];
+        $summary[] = [
+            'source'  => $s,
+            'count'   => $x['count'],
+            'total'   => dt_signed_decimal($x['total']),
+            'net'     => dt_signed_decimal($x['net']),
+            'paid'    => dt_signed_decimal($x['paid']),
+            'balance' => dt_signed_decimal($x['balance']),
+        ];
+    }
+
+    $totals = [];
+    foreach ($keys as $k) {
+        $totals[$k] = dt_signed_decimal($tot[$k]);
     }
 
     return [
@@ -584,15 +763,9 @@ function dt_act_report(PDO $pdo): array
         'from'    => $from->format('M d, Y'),
         'to'      => $to->format('M d, Y'),
         'rows'    => $rows,
-        'totals'  => [
-            'total'    => dt_signed_decimal($tot['total']),
-            'returned' => dt_signed_decimal($tot['returned']),
-            'net'      => dt_signed_decimal($tot['net']),
-            'paid'     => dt_signed_decimal($tot['paid']),
-            'refunded' => dt_signed_decimal($tot['refunded']),
-            'balance'  => dt_signed_decimal($tot['balance']),
-        ],
-        'filters' => ['customer' => $labelCustomer, 'status' => $labelStatus],
+        'totals'  => $totals,
+        'summary' => $summary,
+        'filters' => ['customer' => $labelCustomer, 'status' => $labelStatus, 'source' => $labelSource],
     ];
 }
 
@@ -871,7 +1044,7 @@ CSS;
 }
 
 /**
- * Stylesheet additions for this page (report block, export bar, print rules).
+ * Stylesheet additions for this page (report block, summary, export bar, print rules).
  *
  * @return string CSS rules.
  */
@@ -880,7 +1053,7 @@ function dt_report_css(): string
     return <<<'CSS'
 /* ===== Sales report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 13px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 900px; }
+#dprint .rp-wrap { min-width: 1150px; }
 #dprint .rp-head {
     display: flex; justify-content: space-between; align-items: flex-end; gap: 12px;
     border: 1px solid var(--line); padding: 8px 10px;
@@ -902,18 +1075,31 @@ function dt_report_css(): string
 #dprint table.rp-table thead th { background: var(--surface); color: var(--heading); font-weight: 600; text-align: left; }
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.rp-total td { font-weight: 700; color: var(--heading); background: var(--surface); }
-#dprint table.rp-table th:nth-child(1) { width: 3%; }
-#dprint table.rp-table th:nth-child(2) { width: 9%; }
-#dprint table.rp-table th:nth-child(3) { width: 6%; }
-#dprint table.rp-table th:nth-child(4) { width: 17%; }
-#dprint table.rp-table th:nth-child(5) { width: 10%; }
-#dprint table.rp-table th:nth-child(6) { width: 9%; }
-#dprint table.rp-table th:nth-child(7) { width: 10%; }
-#dprint table.rp-table th:nth-child(8) { width: 9%; }
-#dprint table.rp-table th:nth-child(9) { width: 9%; }
-#dprint table.rp-table th:nth-child(10) { width: 10%; }
-#dprint table.rp-table th:nth-child(11) { width: 8%; }
-#dprint table.rp-table th:nth-child(n+5):nth-child(-n+10), #dprint table.rp-table td.rp-num { text-align: right; }
+
+/* Main table: 15 columns, widths add up to 100% */
+#dprint table.rp-main th:nth-child(1)  { width: 2%; }
+#dprint table.rp-main th:nth-child(2)  { width: 6%; }
+#dprint table.rp-main th:nth-child(3)  { width: 5.5%; }
+#dprint table.rp-main th:nth-child(4)  { width: 7%; }
+#dprint table.rp-main th:nth-child(5)  { width: 14%; }
+#dprint table.rp-main th:nth-child(6)  { width: 5.5%; }
+#dprint table.rp-main th:nth-child(7)  { width: 5.5%; }
+#dprint table.rp-main th:nth-child(8)  { width: 7.5%; }
+#dprint table.rp-main th:nth-child(9)  { width: 6.5%; }
+#dprint table.rp-main th:nth-child(10) { width: 7.5%; }
+#dprint table.rp-main th:nth-child(11) { width: 7.5%; }
+#dprint table.rp-main th:nth-child(12) { width: 6.5%; }
+#dprint table.rp-main th:nth-child(13) { width: 6.5%; }
+#dprint table.rp-main th:nth-child(14) { width: 7.5%; }
+#dprint table.rp-main th:nth-child(15) { width: 5%; }
+#dprint table.rp-main th:nth-child(n+6):nth-child(-n+14), #dprint table.rp-main td.rp-num { text-align: right; }
+
+/* Summary per source */
+#dprint table.rp-sum { width: 62%; margin-top: 8px; }
+#dprint table.rp-sum th:first-child { width: 28%; }
+#dprint table.rp-sum th:nth-child(n+2), #dprint table.rp-sum td:nth-child(n+2) { text-align: right; }
+#dprint .rp-sumtitle { margin-top: 8px; font-weight: 600; color: var(--heading); }
+
 #dprint .rp-owe { color: var(--danger); font-weight: 600; }
 #dprint .rp-credit { color: var(--brand-accent-dark); font-weight: 600; }
 #dprint .rp-note { margin-top: 6px; font-size: 11px; color: var(--muted); }
@@ -937,8 +1123,10 @@ function dt_report_css(): string
     .content { padding: 0 !important; }
     #reportCard { box-shadow: none !important; background: #ffffff !important; }
     #reportCard .card-body { padding: 0 !important; }
-    #dprint { font-size: 9px; overflow: visible; width: 100%; }
+    #dprint { font-size: 8px; overflow: visible; width: 100%; }
     #dprint .rp-wrap { min-width: 0; }
+    #dprint table.rp-table th, #dprint table.rp-table td { padding: 2px 3px; }
+    #dprint .rp-title { font-size: 16px; }
     #dprint thead { display: table-header-group; }
     #dprint tr { break-inside: avoid; page-break-inside: avoid; }
 }
@@ -1090,9 +1278,9 @@ function dt_render_close(): void
 /**
  * Filter card and report card.
  *
- * @param string                                       $from      Default From (Y-m-d).
- * @param string                                       $to        Default To (Y-m-d).
- * @param list<array{id:int,label:string}>             $customers Customers that have at least one invoice.
+ * @param string                           $from      Default From (Y-m-d).
+ * @param string                           $to        Default To (Y-m-d).
+ * @param list<array{id:int,label:string}> $customers Customers that have at least one invoice or finished goods sale.
  *
  * @return void
  */
@@ -1131,7 +1319,17 @@ function dt_view_report(string $from, string $to, array $customers): void
                     </div>
                   </div>
                   <div class="form-row">
-                    <div class="form-group col-12 col-md-4">
+                    <div class="form-group col-12 col-md-3">
+                      <label for="Source">Source</label>
+                      <select class="form-control" id="Source" name="Source">
+                        <option value="">All</option>
+<?php foreach (DT_SOURCES as $src): ?>
+                        <option value="<?= dt_e($src) ?>"><?= dt_e($src) ?></option>
+<?php endforeach; ?>
+                      </select>
+                      <div class="invalid-feedback" id="SourceFb">Select a valid source.</div>
+                    </div>
+                    <div class="form-group col-12 col-md-3">
                       <label for="Status">Status</label>
                       <select class="form-control" id="Status" name="Status">
                         <option value="">All</option>
@@ -1172,17 +1370,10 @@ function dt_view_report(string $from, string $to, array $customers): void
  * 6. REQUEST FLOW
  * ============================================================== */
 
-/* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
- * When login returns, call dt_require_permission for Reports > Sales Report
- * (menu 8, submenu 1, key "8-1") for the page (including the customer list
- * rendered on GET below) and for the report action (dt_handle_post).
- * ============================================================== */
-
 dt_security_headers();
 
 dt_require_login();
-dt_require_permission(8, 1);
+dt_require_permission(8, 1); // Reports > Sales Report, for the page and for the report action
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1213,6 +1404,7 @@ try {
         $pdo,
         'SELECT c.customerid, c.name, c.companycontact AS primarycontact FROM customers c
           WHERE EXISTS (SELECT 1 FROM invoices i WHERE i.customerid = c.customerid)
+             OR EXISTS (SELECT 1 FROM fgsales s WHERE s.customerid = c.customerid)
           ORDER BY c.name ASC, c.customerid ASC'
     )->fetchAll() as $row) {
         $customers[] = [
@@ -1228,14 +1420,8 @@ try {
     exit;
 }
 
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
-
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/livestockreport.php.
- *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/farms.php and pages/products.php.
  */
 if (!function_exists('dt_filter_navigation')) {
     /**
@@ -1269,17 +1455,23 @@ if (!function_exists('dt_filter_navigation')) {
     }
 }
 
-/** Same menu and permission ids as pages/dashboard.php. */
+/** Same menu and permission ids as pages/farms.php and pages/products.php (ids marked CHECK are not in the .sql: confirm them against farms.php). */
 $allNavigation = [
-    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
-    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
-    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1,  'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3,  'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',     'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4,  'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
         ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],  // CHECK submenu id
+    ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'tasks.php', 'subs' => [
+        ['label' => 'Tasks',     'page' => 'tasks.php',     'submenu' => 1],        // CHECK page names (menu 14 has submenus 1 and 2 in `permissions`)
+        ['label' => 'Documents', 'page' => 'documents.php', 'submenu' => 2],
     ]],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
@@ -1291,32 +1483,35 @@ $allNavigation = [
         ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11], // CHECK submenu id
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
-        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
-        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
-        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
-        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
-        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
-        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
-        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
-        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
-        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
-        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
-        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
-        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
-        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
-        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
-        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
-        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
-        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
-        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
-        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
-        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
-        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
-        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
-        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+        ['label' => 'Sales Report',       'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',    'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',    'page' => 'productsreport.php',        'submenu' => 23],
+        ['label' => 'Livestock',          'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',          'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',          'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',          'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',       'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',              'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts',  'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',           'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',     'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',           'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',        'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',           'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',   'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',           'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',             'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Trial Balance',      'page' => 'trialbalance.php',          'submenu' => 22],
+        ['label' => 'Income Statement',   'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',   'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',      'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',          'page' => 'cashflow.php',              'submenu' => 20],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php',     'submenu' => 24], // CHECK page name
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',           'submenu' => 25], // CHECK page name
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
@@ -1330,53 +1525,6 @@ $navigation = array_map(
     dt_filter_navigation($allNavigation)
 );
 
-/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
 $userMenuAll = [
     ['Users',      'users.php',      'users'],
@@ -1389,14 +1537,14 @@ $userMenu    = array_values(array_filter(
     static fn (array $m): bool => dt_has_permission(10, $userMenuIds[$m[1]] ?? 0)
 ));
 
-$today     = date('Y-m-d');
-$firstDay  = date('Y-m-01');
+$today    = date('Y-m-d');
+$firstDay = date('Y-m-01');
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Sales Report', 'heading' => 'Sales Report',
-    'sub' => 'Review the invoices of a period: what was sold, returned, paid and refunded, and what each customer still owes. Choose a date range and, if you want, one customer or status.',
+    'sub' => 'Review all sales of a period (livestock, products and farm finished goods): what was sold, returned, paid, refunded and paid from deposit, and what each customer still owes. Choose a date range and, if you want, one customer, source or status.',
 ];
 
 /* ---------- Render ---------- */
@@ -1592,6 +1740,7 @@ $n         = dt_n();
       From:       ['#From',       '#FromFb'],
       To:         ['#To',         '#ToFb'],
       CustomerId: ['#CustomerId', '#CustomerIdFb'],
+      Source:     ['#Source',     '#SourceFb'],
       Status:     ['#Status',     '#StatusFb']
     };
     var FB_DEFAULTS = {};
@@ -1622,8 +1771,9 @@ $n         = dt_n();
 
     /* ---------- Select2 setup ---------- */
     $('#CustomerId').select2({ theme: 'bootstrap4', width: '100%', placeholder: 'All customers', allowClear: true });
+    $('#Source').select2({ theme: 'bootstrap4', width: '100%', minimumResultsForSearch: Infinity });
     $('#Status').select2({ theme: 'bootstrap4', width: '100%', minimumResultsForSearch: Infinity });
-    $('#From, #To, #CustomerId, #Status').on('input change', function () {
+    $('#From, #To, #CustomerId, #Source, #Status').on('input change', function () {
       var id = '#' + this.id;
       $.each(FIELDS, function (key, pair) {
         if (pair[0] === id) { $(pair[0]).removeClass('is-invalid'); $(pair[1]).text(FB_DEFAULTS[key]); }
@@ -1631,8 +1781,10 @@ $n         = dt_n();
     });
 
     /* ---------- Report (printable block) ---------- */
-    var MONEY_KEYS = ['total', 'returned', 'net', 'paid', 'refunded'];
-    var COLS = ['#', 'Date', 'Invoice', 'Customer', 'Total', 'Returned', 'Net Sales', 'Paid', 'Refunded', 'Balance', 'Status'];
+    // 15 columns: the money columns are indexes 5 to 13 (Discount ... Balance); Status is the last one.
+    var COLS = ['#', 'Date', 'Doc No', 'Source', 'Customer', 'Discount', 'VAT', 'Total', 'Returned', 'Net Sales', 'Paid', 'Refunded', 'Deposit Used', 'Balance'];
+    COLS.push('Status');
+    var NCOLS = COLS.length;
 
     function moneyCell(s) { return '<td class="rp-num">' + esc(moneyS(s)) + '</td>'; }
     function balanceCell(s) {
@@ -1641,7 +1793,9 @@ $n         = dt_n();
       return '<td class="rp-num ' + cls + '">' + esc(minorMoney(m)) + '</td>';
     }
 
-    function filterLine(res) { return 'Customer: ' + res.filters.customer + ' | Status: ' + res.filters.status; }
+    function filterLine(res) {
+      return 'Customer: ' + res.filters.customer + ' | Source: ' + res.filters.source + ' | Status: ' + res.filters.status;
+    }
     function rangeLine(res) { return 'Print Date: ' + res.from + ' UP ' + res.to; }
 
     function buildReport(res) {
@@ -1652,39 +1806,59 @@ $n         = dt_n();
              '<div class="rp-right">' +
                '<div class="rp-title">Sales Report</div>' +
                '<div class="rp-dates"><b>Print Date:</b> ' + esc(res.from) + ' <b>UP</b> ' + esc(res.to) + '</div>' +
-               '<div class="rp-filters"><b>Customer:</b> ' + esc(res.filters.customer) + ' | <b>Status:</b> ' + esc(res.filters.status) + '</div>' +
+               '<div class="rp-filters"><b>Customer:</b> ' + esc(res.filters.customer) +
+                 ' | <b>Source:</b> ' + esc(res.filters.source) +
+                 ' | <b>Status:</b> ' + esc(res.filters.status) + '</div>' +
              '</div>' +
            '</div>';
 
-      h += '<table class="rp-table"><thead><tr>';
-      for (var c = 0; c < COLS.length; c++) { h += '<th>' + esc(COLS[c]) + '</th>'; }
+      // Summary per source (printed with the report)
+      if (res.rows.length) {
+        h += '<div class="rp-sumtitle">Summary by source</div>';
+        h += '<table class="rp-table rp-sum"><thead><tr><th>Source</th><th>Documents</th><th>Total</th><th>Net Sales</th><th>Paid</th><th>Balance</th></tr></thead><tbody>';
+        for (var s = 0; s < res.summary.length; s++) {
+          var x = res.summary[s];
+          h += '<tr><td>' + esc(x.source) + '</td><td>' + esc(x.count) + '</td>' +
+               moneyCell(x.total).replace(' class="rp-num"', '') + moneyCell(x.net).replace(' class="rp-num"', '') +
+               moneyCell(x.paid).replace(' class="rp-num"', '') + moneyCell(x.balance).replace(' class="rp-num"', '') + '</tr>';
+        }
+        h += '</tbody></table>';
+      }
+
+      h += '<table class="rp-table rp-main"><thead><tr>';
+      for (var c = 0; c < NCOLS; c++) { h += '<th>' + esc(COLS[c]) + '</th>'; }
       h += '</tr></thead><tbody>';
 
       if (!res.rows.length) {
-        h += '<tr><td class="rp-empty" colspan="11">No sales found for this period.</td></tr>';
+        h += '<tr><td class="rp-empty" colspan="' + NCOLS + '">No sales found for this period.</td></tr>';
       }
       for (var i = 0; i < res.rows.length; i++) {
         var r = res.rows[i];
         h += '<tr>' +
                '<td>' + esc(i + 1) + '</td>' +
                '<td>' + esc(r.date) + '</td>' +
-               '<td>' + esc(r.invoiceid) + '</td>' +
+               '<td>' + esc(r.docno) + '</td>' +
+               '<td>' + esc(r.source) + '</td>' +
                '<td>' + esc(r.customer) + '</td>' +
-               moneyCell(r.total) + moneyCell(r.returned) + moneyCell(r.net) + moneyCell(r.paid) + moneyCell(r.refunded) +
+               moneyCell(r.discount) + moneyCell(r.vat) + moneyCell(r.total) + moneyCell(r.returned) + moneyCell(r.net) +
+               moneyCell(r.paid) + moneyCell(r.refunded) + moneyCell(r.deposit) +
                balanceCell(r.balance) +
                '<td>' + esc(r.status) + '</td>' +
              '</tr>';
       }
       var t = res.totals;
       h += '<tr class="rp-total">' +
-             '<td colspan="4">Total</td>' +
-             moneyCell(t.total) + moneyCell(t.returned) + moneyCell(t.net) + moneyCell(t.paid) + moneyCell(t.refunded) +
+             '<td colspan="5">Total</td>' +
+             moneyCell(t.discount) + moneyCell(t.vat) + moneyCell(t.total) + moneyCell(t.returned) + moneyCell(t.net) +
+             moneyCell(t.paid) + moneyCell(t.refunded) + moneyCell(t.deposit) +
              balanceCell(t.balance) +
              '<td></td>' +
            '</tr>';
       h += '</tbody></table>';
 
-      h += '<div class="rp-note">Returned and Refunded are all returns and refunds of these invoices up to today.</div>';
+      h += '<div class="rp-note">Doc No: INV = invoice (livestock and products), FG = farm finished goods sale. ' +
+           'Returned, Refunded and Deposit Used are all returns, refunds and deposit usages of these invoices up to today. ' +
+           'Finished goods sales have no returns, refunds or deposit usage. Net Sales = Total - Returned. Balance = Net Sales - (Paid - Refunded + Deposit Used).</div>';
       h += '</div>';
       $('#dprint').html(h);
     }
@@ -1695,20 +1869,24 @@ $n         = dt_n();
       $('#exportBar').empty();
 
       var t = '<table id="tblExport"><thead><tr>';
-      for (var c = 0; c < COLS.length; c++) { t += '<th>' + esc(COLS[c]) + '</th>'; }
+      for (var c = 0; c < NCOLS; c++) { t += '<th>' + esc(COLS[c]) + '</th>'; }
       t += '</tr></thead><tbody>';
       for (var i = 0; i < res.rows.length; i++) {
         var r = res.rows[i];
         t += '<tr>' +
                '<td>' + esc(i + 1) + '</td>' +
                '<td>' + esc(r.date) + '</td>' +
-               '<td>' + esc(r.invoiceid) + '</td>' +
+               '<td>' + esc(r.docno) + '</td>' +
+               '<td>' + esc(r.source) + '</td>' +
                '<td>' + esc(r.customer) + '</td>' +
+               '<td>' + esc(moneyS(r.discount)) + '</td>' +
+               '<td>' + esc(moneyS(r.vat)) + '</td>' +
                '<td>' + esc(moneyS(r.total)) + '</td>' +
                '<td>' + esc(moneyS(r.returned)) + '</td>' +
                '<td>' + esc(moneyS(r.net)) + '</td>' +
                '<td>' + esc(moneyS(r.paid)) + '</td>' +
                '<td>' + esc(moneyS(r.refunded)) + '</td>' +
+               '<td>' + esc(moneyS(r.deposit)) + '</td>' +
                '<td>' + esc(moneyS(r.balance)) + '</td>' +
                '<td>' + esc(r.status) + '</td>' +
              '</tr>';
@@ -1721,17 +1899,19 @@ $n         = dt_n();
       var safe = function (s) { return String(s).replace(/[\\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim(); };
       var fname = 'Sales Report ' + fromRaw + ' to ' + toRaw +
         (res.filters.customer !== 'All customers' ? ' - ' + safe(res.filters.customer) : '') +
+        (res.filters.source !== 'All' ? ' - ' + safe(res.filters.source) : '') +
         (res.filters.status !== 'All' ? ' - ' + res.filters.status : '');
       var top = rangeLine(res) + '\n' + filterLine(res);
 
-      // Final Total row appended to the exported body: "Total" in the Customer column, totals in the six money columns
+      // Final Total row appended to the exported body: "Total" in the Customer column, totals in the nine money columns (5 to 13)
       var exportOptions = {
         customizeData: function (data) {
           var row = [], q;
           for (q = 0; q < data.header.length; q++) { row.push(''); }
-          row[3] = 'Total';
-          row[4] = moneyS(tt.total);    row[5] = moneyS(tt.returned); row[6] = moneyS(tt.net);
-          row[7] = moneyS(tt.paid);     row[8] = moneyS(tt.refunded); row[9] = moneyS(tt.balance);
+          row[4]  = 'Total';
+          row[5]  = moneyS(tt.discount); row[6]  = moneyS(tt.vat);      row[7]  = moneyS(tt.total);
+          row[8]  = moneyS(tt.returned); row[9]  = moneyS(tt.net);      row[10] = moneyS(tt.paid);
+          row[11] = moneyS(tt.refunded); row[12] = moneyS(tt.deposit);  row[13] = moneyS(tt.balance);
           data.body.push(row);
         }
       };
@@ -1749,15 +1929,16 @@ $n         = dt_n();
             orientation: 'landscape', pageSize: 'A4',
             messageTop: top,
             customize: function (doc) {
-              doc.defaultStyle.fontSize = 7;
+              doc.defaultStyle.fontSize = 6.5;
               doc.pageMargins = [20, 20, 20, 20];
-              if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 7; }
+              if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 6.5; }
               var tbl = null;
               $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
               if (!tbl) { return; }
-              tbl.widths = [16, 50, 34, '*', 56, 52, 56, 52, 52, 56, 46];
+              //          #   Date Doc  Source Customer Disc VAT  Total Ret  Net  Paid Ref  Dep  Bal  Status
+              tbl.widths = [14, 42, 32, 50,    '*',     38,  36,  50,   44,  50,  48,  44,  48,  50,  36];
               $.each(tbl.body, function (ri, row) {
-                for (var ci = 4; ci <= 9; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
+                for (var ci = 5; ci <= 13; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
                 if (ri === tbl.body.length - 1) {
                   $.each(row, function (_, cell) { if (cell) { cell.bold = true; } });
                 }
@@ -1816,6 +1997,7 @@ $n         = dt_n();
         From: fromRaw,
         To: toRaw,
         CustomerId: $('#CustomerId').val() || '',
+        Source: $('#Source').val() || '',
         Status: $('#Status').val() || ''
       }).done(function (res) {
         if (seq !== repSeq) { return; }
