@@ -1251,8 +1251,8 @@ function dt_act_receipt(PDO $pdo): array
             'amount'  => dt_minor_to_decimal(dt_sum_to_minor((string)$row['amount'])),
             'date'    => substr((string)$row['receiptdate'], 0, 10),
             'method'  => trim((string)($row['accountname'] ?? '')),
-            'balance' => ($type === 'Customer' && $partyId > 0)
-                ? dt_minor_to_decimal(max(0, dt_party_balance($pdo, 'Customer', $partyId)))
+            'balance' => (($type === 'Customer' || $type === 'Lender') && $partyId > 0)
+                ? dt_minor_to_decimal(max(0, dt_party_balance($pdo, $type, $partyId)))
                 : null,
             'note'    => (string)($row['note'] ?? ''),
         ],
@@ -1340,14 +1340,16 @@ function dt_act_email(PDO $pdo): array
     if ($pdf === false || !str_starts_with($pdf, '%PDF-')) {
         return dt_fail('The receipt PDF is not valid. Try again.');
     }
-    $rec = dt_q($pdo, 'SELECT amount, receivedfrom, customerid FROM receipts WHERE receiptid = :id', ['id' => $id])->fetch();
+    $rec = dt_q($pdo, 'SELECT amount, receivedfrom, customerid, lenderid FROM receipts WHERE receiptid = :id', ['id' => $id])->fetch();
     if (!is_array($rec)) {
         return dt_fail('Receipt not found.');
     }
     $amt  = dt_format_minor(dt_sum_to_minor((string)$rec['amount']));
     $left = '';
-    if ((string)$rec['receivedfrom'] === 'Customer' && (int)$rec['customerid'] > 0) {
-        $left = 'Remaining balance: ' . dt_format_minor(max(0, dt_party_balance($pdo, 'Customer', (int)$rec['customerid']))) . "\r\n";
+    $type = (string)$rec['receivedfrom'];
+    $pid  = (int)($type === 'Lender' ? $rec['lenderid'] : $rec['customerid']);
+    if (($type === 'Customer' || $type === 'Lender') && $pid > 0) {
+        $left = 'Remaining balance: ' . dt_format_minor(max(0, dt_party_balance($pdo, $type, $pid))) . "\r\n";
     }
 
     $co   = dt_company_profile($pdo);

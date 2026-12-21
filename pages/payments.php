@@ -1560,7 +1560,7 @@ function dt_act_email(PDO $pdo): array
         $headers[] = 'Reply-To: ' . $from;
     }
     $subject = '=?UTF-8?B?' . base64_encode('Payment Voucher #' . $id . ' - ' . $name) . '?=';
-    $text    = "Hello,\r\n\r\nThank you.\r\nAmount paid: " . $amt . "\r\n" . $left . "Your payment voucher #{$id} is attached as a PDF.\r\n\r\n" . $name . "\r\n";
+    $text    = "Hello,\r\n\r\nThank you.\r\n" . ($type === 'Lender' ? 'Amount Given' : 'Amount paid') . ": " . $amt . "\r\n" . "Your payment voucher #{$id} is attached as a PDF.\r\n\r\n" . $name . "\r\n";
     $msg     = "--{$bnd}\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n" . chunk_split(base64_encode($text))
              . "--{$bnd}\r\nContent-Type: application/pdf; name=\"Voucher-{$id}.pdf\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"Voucher-{$id}.pdf\"\r\n\r\n"
              . chunk_split(base64_encode($pdf)) . "--{$bnd}--\r\n";
@@ -3201,8 +3201,7 @@ $n         = dt_n();
 
       var body = [row(r.to + ' Name', r.party), row('Phone', r.phone), row('Payment Method', r.method)];
       if (r.purchase) { body.push(row('Purchase', r.purchase)); }
-      body.push([{ text: 'Amount Paid', bold: true, color: RED, fontSize: 12 }, { text: '$' + fmt(r.amount), bold: true, color: RED, fontSize: 12 }]);
-      body.push([{ text: r.balancelabel, bold: true, fontSize: 12 }, { text: '$' + fmt(r.balance), bold: true, fontSize: 12 }]);
+      body.push([{ text: r.to === 'Lender' ? 'Amount Given' : 'Amount Paid', bold: true, color: RED, fontSize: 12 }, { text: '$' + fmt(r.amount), bold: true, color: RED, fontSize: 12 }]);
 
       return {
         pageSize: 'A4',
@@ -3254,8 +3253,8 @@ $n         = dt_n();
       if (!sendData) { return; }
       var num = waNumber($('#sPhone').val());
       if (num.length < 8 || num.length > 15) { $('#sPhone').addClass('is-invalid').trigger('focus'); return; }
-      var r = sendData, caption = 'Payment voucher #' + r.no + ' from ' + r.company + '. Amount paid: $' + fmt(r.amount) +
-        '. ' + r.balancelabel + ': $' + fmt(r.balance) + '. Thank you.';
+      var r = sendData, caption = 'Payment voucher #' + r.no + ' from ' + r.company + (r.to === 'Lender' ? '. Amount Given: $' : '. Amount paid: $') + fmt(r.amount) +
+        '. Thank you.';
       pdfMake.createPdf(voucherDoc(r)).getBlob(function (blob) {
         var file = new File([blob], 'Voucher-' + r.no + '.pdf', { type: 'application/pdf' });
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
