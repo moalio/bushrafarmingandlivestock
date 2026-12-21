@@ -3166,7 +3166,7 @@ $n         = dt_n();
                 [{ text: 'Payment Method', color: GREY }, { text: r.method || '-', bold: true }],
                 [{ text: 'Amount Received', bold: true, color: RED, fontSize: 12 }, { text: '$' + fmt(r.amount), bold: true, color: RED, fontSize: 12 }]
               ].concat(r.balance == null ? [] : [[
-                { text: 'Remaining Balance', bold: true, fontSize: 12 },
+                { text: 'Outstanding Balance', bold: true, fontSize: 12 },
                 { text: '$' + fmt(r.balance), bold: true, fontSize: 12 }
               ]])
             },
