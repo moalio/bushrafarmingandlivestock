@@ -3222,7 +3222,7 @@ $n         = dt_n();
         content: [
           { columns: head, columnGap: 8 },
           { canvas: [{ type: 'line', x1: 0, y1: 6, x2: 523, y2: 6, lineWidth: 2, lineColor: RED }], margin: [0, 0, 0, 12] },
-          { table: { widths: [160, '*'], body: body.concat([[{ text: 'Remaining Balance', bold: true, color: RED, fontSize: 12 }, { text: usd(r.outstanding), bold: true, color: RED, fontSize: 12 }]]) }, layout: grid },
+          { table: { widths: [160, '*'], body: body.concat([[{ text: (r.to === 'Lender' ? 'Outstanding Balance' : 'Remaining Balance'), bold: true, color: RED, fontSize: 12 }, { text: usd(r.outstanding), bold: true, color: RED, fontSize: 12 }]]) }, layout: grid },
           { text: 'Thank you.', alignment: 'center', color: GREEN, bold: true, margin: [0, 28, 0, 0] }
         ]
       };
