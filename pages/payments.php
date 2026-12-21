@@ -1490,6 +1490,11 @@ function dt_act_voucher(PDO $pdo): array
     $co    = dt_company_profile($pdo);
     [$balance, $balanceLabel] = dt_voucher_balance($pdo, $type, $partyId);
 
+    // Lender: what the lender owes us. Supplier / Customer: what we owe them.
+    $sign        = $type === 'Lender' ? -1 : 1;
+    $previous    = $partyId > 0 ? $sign * dt_we_owe($pdo, $type, $partyId, $id) : 0; // without this payment
+    $outstanding = $partyId > 0 ? $sign * dt_we_owe($pdo, $type, $partyId) : 0;      // with all payments
+
     return [
         'success' => true,
         'voucher' => [
@@ -1508,6 +1513,8 @@ function dt_act_voucher(PDO $pdo): array
             'purchase'     => $row['purchaseid'] !== null ? '#' . (int)$row['purchaseid'] : '',
             'balance'      => $balance,
             'balancelabel' => $balanceLabel,
+            'previous'     => dt_money_minor($previous),
+            'outstanding'  => dt_money_minor($outstanding),
         ],
     ];
 }
@@ -3201,6 +3208,8 @@ $n         = dt_n();
 
       var body = [row(r.to + ' Name', r.party), row('Phone', r.phone), row('Payment Method', r.method)];
       if (r.purchase) { body.push(row('Purchase', r.purchase)); }
+      var usd = function (v) { v = String(v); return v.charAt(0) === '-' ? '-$' + v.slice(1) : '$' + v; };
+      body.push(row('Previous Balance', usd(r.previous)));
       body.push([{ text: r.to === 'Lender' ? 'Amount Given' : 'Amount Paid', bold: true, color: RED, fontSize: 12 }, { text: '$' + fmt(r.amount), bold: true, color: RED, fontSize: 12 }]);
 
       return {
@@ -3214,7 +3223,7 @@ $n         = dt_n();
         content: [
           { columns: head, columnGap: 8 },
           { canvas: [{ type: 'line', x1: 0, y1: 6, x2: 523, y2: 6, lineWidth: 2, lineColor: RED }], margin: [0, 0, 0, 12] },
-          { table: { widths: [160, '*'], body: body }, layout: grid },
+          { table: { widths: [160, '*'], body: body.concat([[{ text: 'Total Outstanding Balance', bold: true, color: RED, fontSize: 12 }, { text: usd(r.outstanding), bold: true, color: RED, fontSize: 12 }]]) }, layout: grid },
           { text: 'Thank you.', alignment: 'center', color: GREEN, bold: true, margin: [0, 28, 0, 0] }
         ]
       };

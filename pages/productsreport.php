@@ -13,21 +13,28 @@ declare(strict_types=1);
  * REMINDER: 8-23 must exist in DT_ROUTES of db.php and in the catalog of pages/users.php.
  *
  * READ-ONLY page: no INSERT, UPDATE or DELETE, no activitylogs row, no table or column is created.
- * One row per product for a date range: bought, sold, returned, sales result, stock on hand today, expire date.
+ * One row per product for a date range: bought, sold, returned, adjusted, moved, sales result, stock on hand today, expire date.
  * One AJAX action (POST, JSON): report.
  *
- * Every sum comes from a derived table grouped by productid (purchases, sales, returns), joined with LEFT JOIN
- * to products, so a detail row is never multiplied by another join. All money and quantities are integer
+ * Every sum comes from a derived table grouped by productid (purchases, sales, returns, adjustments, moves), joined with
+ * LEFT JOIN to products, so a detail row is never multiplied by another join. All money and quantities are integer
  * minor units / integers: no float is used anywhere.
  *   boughtqty  = SUM(purchaseitems.stockadded)            (SALES units, product lines only)
  *   boughtcost = SUM(purchaseitems.totalcost)             (column "totalcost" in the database)
  *   soldqty    = SUM(invoiceitems.quantity)               (sales units, product lines only)
  *   soldamount = SUM(invoiceitems.linetotal)              (quantity x price of the lines, before invoice discount and VAT)
  *   retamount  = SUM(salereturnitems.quantity x priceeach) (same basis as soldamount: price of the original line)
+ *   adjinc     = SUM(productadjustments.quantity) where adjustmenttype = 'Increase'   (adjustmentdate in the range)
+ *   adjdec     = SUM(productadjustments.quantity) where adjustmenttype = 'Decrease'   (adjustmentdate in the range)
+ *   movein     = SUM(itemmoves.quantity) where direction = 'ToProduct'    (farm item moved INTO the product, moveddate in the range)
+ *   moveout    = SUM(itemmoves.quantity) where direction = 'FromProduct'  (product moved BACK to the farm, moveddate in the range)
  *   netsales   = sold amount - returned amount
  *   netcost    = sold cost (invoiceitems.costeach snapshot) - cost of returned units (same snapshot)
  *   profit     = netsales - netcost
  *   stockvalue = products.quantity x products.unitcost    (as of today)
+ * Stock on hand (products.quantity) is the live balance. Product adjustments and item moves already change
+ * products.quantity when they are saved (pages/products.php and pages/farms.php), so they are INCLUDED in the Stock
+ * column and are never added a second time. The four new columns only show how much moved in the selected period.
  * Quantities of different products have different units, so the Total row sums money columns only.
  *
  * Single tenant: no agency id in any query.
@@ -564,7 +571,7 @@ function dt_act_report(PDO $pdo): array
     $today = date('Y-m-d');
     $limit = date('Y-m-d', strtotime('+' . DT_EXPIRE_DAYS . ' days'));
 
-    $params = ['f1' => $f, 't1' => $t, 'f2' => $f, 't2' => $t, 'f3' => $f, 't3' => $t];
+    $params = ['f1' => $f, 't1' => $t, 'f2' => $f, 't2' => $t, 'f3' => $f, 't3' => $t, 'f4' => $f, 't4' => $t, 'f5' => $f, 't5' => $t];
     $where  = [];
     if ($pid > 0) {
         $where[]       = 'pr.productid = :pid';
@@ -586,20 +593,24 @@ function dt_act_report(PDO $pdo): array
         $where[] = 'pr.quantity = 0';
     }
     if ($active) {
-        $where[] = '(p.productid IS NOT NULL OR s.productid IS NOT NULL OR r.productid IS NOT NULL)';
+        $where[] = '(p.productid IS NOT NULL OR s.productid IS NOT NULL OR r.productid IS NOT NULL OR a.productid IS NOT NULL OR mv.productid IS NOT NULL)';
     }
 
     /*
      * Bought cost: purchaseitems.totalcost (the database column; "purchasecost" is only the PHP constant name in products.php).
      * Returned amount: quantity x priceeach of the return line, so it uses the same basis as invoiceitems.linetotal
      * (salereturnitems.linetotal is scaled by the invoice discount and VAT, so it must not be subtracted from the gross line total).
+     * Adjustments (derived table a) and item moves (derived table mv) are quantities only, grouped by productid like the others.
+     * products.quantity already contains them (they update it when saved), so the Stock column is NOT changed by these sums.
      */
     $list = dt_q(
         $pdo,
         "SELECT pr.productid, pr.productname, pr.salesunit, pr.quantity, pr.unitcost, pr.expiredate,
                 COALESCE(p.boughtqty, 0) AS boughtqty, COALESCE(p.boughtcost, 0) AS boughtcost,
                 COALESCE(s.soldqty, 0) AS soldqty, COALESCE(s.soldamount, 0) AS soldamount, COALESCE(s.soldcost, 0) AS soldcost,
-                COALESCE(r.retqty, 0) AS retqty, COALESCE(r.retamount, 0) AS retamount, COALESCE(r.retcost, 0) AS retcost
+                COALESCE(r.retqty, 0) AS retqty, COALESCE(r.retamount, 0) AS retamount, COALESCE(r.retcost, 0) AS retcost,
+                COALESCE(a.adjinc, 0) AS adjinc, COALESCE(a.adjdec, 0) AS adjdec,
+                COALESCE(mv.movein, 0) AS movein, COALESCE(mv.moveout, 0) AS moveout
            FROM products pr
       LEFT JOIN (SELECT x.productid AS productid, SUM(x.stockadded) AS boughtqty, SUM(x.totalcost) AS boughtcost
                    FROM purchaseitems x
@@ -616,7 +627,19 @@ function dt_act_report(PDO $pdo): array
              INNER JOIN salereturns h ON h.returnid = q.returnid
              INNER JOIN invoiceitems x ON x.invoiceitemid = q.invoiceitemid
                   WHERE q.productid IS NOT NULL AND h.returndate >= :f3 AND h.returndate < :t3
-               GROUP BY q.productid) r ON r.productid = pr.productid"
+               GROUP BY q.productid) r ON r.productid = pr.productid
+      LEFT JOIN (SELECT x.productid AS productid,
+                        SUM(CASE WHEN x.adjustmenttype = 'Increase' THEN x.quantity ELSE 0 END) AS adjinc,
+                        SUM(CASE WHEN x.adjustmenttype = 'Decrease' THEN x.quantity ELSE 0 END) AS adjdec
+                   FROM productadjustments x
+                  WHERE x.adjustmentdate >= :f4 AND x.adjustmentdate < :t4
+               GROUP BY x.productid) a ON a.productid = pr.productid
+      LEFT JOIN (SELECT x.productid AS productid,
+                        SUM(CASE WHEN x.direction = 'ToProduct' THEN x.quantity ELSE 0 END) AS movein,
+                        SUM(CASE WHEN x.direction = 'FromProduct' THEN x.quantity ELSE 0 END) AS moveout
+                   FROM itemmoves x
+                  WHERE x.moveddate >= :f5 AND x.moveddate < :t5
+               GROUP BY x.productid) mv ON mv.productid = pr.productid"
         . ($where ? ' WHERE ' . implode(' AND ', $where) : '') .
         ' ORDER BY pr.productname ASC, pr.productid ASC LIMIT ' . (DT_MAX_ROWS + 1),
         $params
@@ -633,10 +656,14 @@ function dt_act_report(PDO $pdo): array
         $boughtCost = dt_sum_to_minor((string)$r['boughtcost']);
         $soldQty    = dt_qty_int((string)$r['soldqty']);
         $retQty     = dt_qty_int((string)$r['retqty']);
+        $adjInc     = dt_qty_int((string)$r['adjinc']);
+        $adjDec     = dt_qty_int((string)$r['adjdec']);
+        $moveIn     = dt_qty_int((string)$r['movein']);
+        $moveOut    = dt_qty_int((string)$r['moveout']);
         $netSales   = dt_sum_to_minor((string)$r['soldamount']) - dt_sum_to_minor((string)$r['retamount']);
         $netCost    = dt_sum_to_minor((string)$r['soldcost']) - dt_sum_to_minor((string)$r['retcost']);
         $profit     = $netSales - $netCost;
-        $stock      = (int)$r['quantity'];
+        $stock      = (int)$r['quantity']; // live balance: already includes adjustments and item moves
         $stockValue = $stock * dt_sum_to_minor((string)$r['unitcost']);
 
         $expire = ($r['expiredate'] === null || $r['expiredate'] === '') ? '' : substr((string)$r['expiredate'], 0, 10);
@@ -659,6 +686,10 @@ function dt_act_report(PDO $pdo): array
             'boughtcost'   => dt_signed_decimal($boughtCost),
             'soldqty'      => $soldQty,
             'retqty'       => $retQty,
+            'adjinc'       => $adjInc,
+            'adjdec'       => $adjDec,
+            'movein'       => $moveIn,
+            'moveout'      => $moveOut,
             'netsales'     => dt_signed_decimal($netSales),
             'netcost'      => dt_signed_decimal($netCost),
             'profit'       => dt_signed_decimal($profit),
@@ -972,7 +1003,7 @@ function dt_report_css(): string
     return <<<'CSS'
 /* ===== Products report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 13px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 1000px; }
+#dprint .rp-wrap { min-width: 1250px; }
 #dprint .rp-head {
     display: flex; justify-content: space-between; align-items: flex-end; gap: 12px;
     border: 1px solid var(--line); padding: 8px 10px;
@@ -994,20 +1025,24 @@ function dt_report_css(): string
 #dprint table.rp-table thead th { background: var(--surface); color: var(--heading); font-weight: 600; text-align: left; }
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.rp-total td { font-weight: 700; color: var(--heading); background: var(--surface); }
-#dprint table.rp-table th:nth-child(1) { width: 3%; }
-#dprint table.rp-table th:nth-child(2) { width: 14%; }
-#dprint table.rp-table th:nth-child(3) { width: 7%; }
-#dprint table.rp-table th:nth-child(4) { width: 7%; }
-#dprint table.rp-table th:nth-child(5) { width: 9%; }
-#dprint table.rp-table th:nth-child(6) { width: 6%; }
-#dprint table.rp-table th:nth-child(7) { width: 7%; }
-#dprint table.rp-table th:nth-child(8) { width: 8%; }
-#dprint table.rp-table th:nth-child(9) { width: 8%; }
-#dprint table.rp-table th:nth-child(10) { width: 8%; }
-#dprint table.rp-table th:nth-child(11) { width: 6%; }
-#dprint table.rp-table th:nth-child(12) { width: 8%; }
-#dprint table.rp-table th:nth-child(13) { width: 9%; }
-#dprint table.rp-table th:nth-child(n+4):nth-child(-n+12), #dprint table.rp-table td.rp-num { text-align: right; }
+#dprint table.rp-table th:nth-child(1) { width: 2.5%; }
+#dprint table.rp-table th:nth-child(2) { width: 10%; }
+#dprint table.rp-table th:nth-child(3) { width: 4.5%; }
+#dprint table.rp-table th:nth-child(4) { width: 5.5%; }
+#dprint table.rp-table th:nth-child(5) { width: 6.5%; }
+#dprint table.rp-table th:nth-child(6) { width: 5%; }
+#dprint table.rp-table th:nth-child(7) { width: 5.5%; }
+#dprint table.rp-table th:nth-child(8) { width: 5%; }
+#dprint table.rp-table th:nth-child(9) { width: 5%; }
+#dprint table.rp-table th:nth-child(10) { width: 5%; }
+#dprint table.rp-table th:nth-child(11) { width: 5%; }
+#dprint table.rp-table th:nth-child(12) { width: 6.5%; }
+#dprint table.rp-table th:nth-child(13) { width: 6.5%; }
+#dprint table.rp-table th:nth-child(14) { width: 6.5%; }
+#dprint table.rp-table th:nth-child(15) { width: 5%; }
+#dprint table.rp-table th:nth-child(16) { width: 6.5%; }
+#dprint table.rp-table th:nth-child(17) { width: 7%; }
+#dprint table.rp-table th:nth-child(n+4):nth-child(-n+16), #dprint table.rp-table td.rp-num { text-align: right; }
 #dprint .rp-pos { color: #0f7a37; font-weight: 600; }
 #dprint .rp-neg { color: #9d1d22; font-weight: 600; }
 #dprint .rp-warn { color: #9a5b00; font-weight: 600; }
@@ -1041,7 +1076,7 @@ function dt_report_css(): string
     .content { padding: 0 !important; }
     #reportCard { box-shadow: none !important; background: #ffffff !important; }
     #reportCard .card-body { padding: 0 !important; }
-    #dprint { font-size: 9px; overflow: visible; width: 100%; }
+    #dprint { font-size: 8px; overflow: visible; width: 100%; }
     #dprint .rp-wrap { min-width: 0; }
     #dprint thead { display: table-header-group; }
     #dprint tr, #dprint table.rp-totals { break-inside: avoid; page-break-inside: avoid; }
@@ -1410,7 +1445,7 @@ $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Products Report', 'heading' => 'Products Report',
-    'sub' => 'Review products bought, sold, returned, in stock and their expire dates for a date range.',
+    'sub' => 'Review products bought, sold, returned, adjusted, moved, in stock and their expire dates for a date range.',
 ];
 
 /* ---------- Render ---------- */
@@ -1648,7 +1683,8 @@ $n         = dt_n();
     });
 
     /* ---------- Report (printable block) ---------- */
-    var COLS = ['#', 'Product', 'Unit', 'Bought Qty', 'Bought Cost', 'Sold Qty', 'Returned Qty', 'Net Sales', 'Cost of Sales', 'Profit', 'Stock', 'Stock Value', 'Expire Date'];
+    var COLS = ['#', 'Product', 'Unit', 'Bought Qty', 'Bought Cost', 'Sold Qty', 'Returned Qty', 'Adj. Increase', 'Adj. Decrease', 'Moved In', 'Moved Out', 'Net Sales', 'Cost of Sales', 'Profit', 'Stock', 'Stock Value', 'Expire Date'];
+    var NCOLS = COLS.length;
 
     function numCell(v) { return '<td class="rp-num">' + esc(fmtInt(v)) + '</td>'; }
     function moneyCell(s) { return '<td class="rp-num">' + esc(moneyS(s)) + '</td>'; }
@@ -1687,7 +1723,7 @@ $n         = dt_n();
       h += '</tr></thead><tbody>';
 
       if (!res.rows.length) {
-        h += '<tr><td class="rp-empty" colspan="13">No products found for this period.</td></tr>';
+        h += '<tr><td class="rp-empty" colspan="' + NCOLS + '">No products found for this period.</td></tr>';
       }
       for (var i = 0; i < res.rows.length; i++) {
         var r = res.rows[i];
@@ -1697,6 +1733,7 @@ $n         = dt_n();
                '<td>' + esc(r.unit) + '</td>' +
                numCell(r.boughtqty) + moneyCell(r.boughtcost) +
                numCell(r.soldqty) + numCell(r.retqty) +
+               numCell(r.adjinc) + numCell(r.adjdec) + numCell(r.movein) + numCell(r.moveout) +
                moneyCell(r.netsales) + moneyCell(r.netcost) + profitCell(r.profit) +
                numCell(r.currentstock) + moneyCell(r.stockvalue) +
                expireCell(r) +
@@ -1707,6 +1744,7 @@ $n         = dt_n();
              '<td colspan="3">Total</td>' +
              '<td></td>' + moneyCell(t.boughtcost) +
              '<td></td><td></td>' +
+             '<td></td><td></td><td></td><td></td>' +
              moneyCell(t.netsales) + moneyCell(t.netcost) + profitCell(t.profit) +
              '<td></td>' + moneyCell(t.stockvalue) +
              '<td></td>' +
@@ -1721,6 +1759,9 @@ $n         = dt_n();
              '<tr><th>Total Profit:</th><td class="' + profitClass(pm) + '">' + esc(minorMoney(pm)) + '</td></tr>' +
              '<tr><th>Total Stock Value:</th><td>' + esc(moneyS(t.stockvalue)) + '</td></tr>' +
            '</tbody></table>';
+
+      h += '<div class="rp-note">Stock is the quantity on hand today. It already includes product adjustments and item moves; ' +
+           'Adj. Increase / Adj. Decrease and Moved In (farm item to product) / Moved Out (product back to farm) show only what moved in the selected period.</div>';
 
       h += '</div>';
       $('#dprint').html(h);
@@ -1744,6 +1785,10 @@ $n         = dt_n();
                '<td>' + esc(moneyS(r.boughtcost)) + '</td>' +
                '<td>' + esc(fmtInt(r.soldqty)) + '</td>' +
                '<td>' + esc(fmtInt(r.retqty)) + '</td>' +
+               '<td>' + esc(fmtInt(r.adjinc)) + '</td>' +
+               '<td>' + esc(fmtInt(r.adjdec)) + '</td>' +
+               '<td>' + esc(fmtInt(r.movein)) + '</td>' +
+               '<td>' + esc(fmtInt(r.moveout)) + '</td>' +
                '<td>' + esc(moneyS(r.netsales)) + '</td>' +
                '<td>' + esc(moneyS(r.netcost)) + '</td>' +
                '<td>' + esc(moneyS(r.profit)) + '</td>' +
@@ -1767,10 +1812,10 @@ $n         = dt_n();
           for (q = 0; q < data.header.length; q++) { row.push(''); }
           row[1] = 'Total';
           row[4] = moneyS(tt.boughtcost);
-          row[7] = moneyS(tt.netsales);
-          row[8] = moneyS(tt.netcost);
-          row[9] = moneyS(tt.profit);
-          row[11] = moneyS(tt.stockvalue);
+          row[11] = moneyS(tt.netsales);
+          row[12] = moneyS(tt.netcost);
+          row[13] = moneyS(tt.profit);
+          row[15] = moneyS(tt.stockvalue);
           data.body.push(row);
         }
       };
@@ -1788,15 +1833,15 @@ $n         = dt_n();
             orientation: 'landscape', pageSize: 'A4',
             messageTop: top,
             customize: function (doc) {
-              doc.defaultStyle.fontSize = 7;
-              doc.pageMargins = [20, 20, 20, 20];
-              if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 7; }
+              doc.defaultStyle.fontSize = 6;
+              doc.pageMargins = [14, 20, 14, 20];
+              if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 6; }
               var tbl = null;
               $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
               if (!tbl) { return; }
-              tbl.widths = [16, '*', 36, 36, 54, 34, 40, 54, 54, 54, 32, 56, 70];
+              tbl.widths = [14, '*', 28, 30, 46, 28, 34, 32, 32, 28, 28, 46, 46, 46, 28, 48, 60];
               $.each(tbl.body, function (ri, row) {
-                for (var ci = 3; ci <= 11; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
+                for (var ci = 3; ci <= 15; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
                 if (ri === tbl.body.length - 1) {
                   $.each(row, function (_, cell) { if (cell) { cell.bold = true; } });
                 }

@@ -10,22 +10,36 @@ declare(strict_types=1);
  * LOGIN REQUIRED (same as livestock.php / products.php): dt_require_login() and dt_require_permission(8, 2).
  *
  * READ-ONLY page: no INSERT, UPDATE or DELETE, no activitylogs row, no table or column is created.
- * One row per purchase dated in the chosen range (livestock and product purchases): reference, supplier, item count,
- * total, paid now, paid later, total paid, balance, status. One AJAX action (POST, JSON): report.
+ * One row per purchase dated in the chosen range, for ALL FOUR kinds of purchase. Each row has a Type label:
  *
- * Later payments and item counts come from derived tables grouped by purchaseid and joined with LEFT JOIN, so a
- * purchase row is never multiplied by another join. All money is handled in integer minor units (no float anywhere):
- *   paidnow   = purchases.paidamount                (paid AT PURCHASE TIME only)
- *   paidlater = SUM(payments.amount) of the purchase, EXCEPT the automatic row written with the purchase
- *               (note = 'Paid with purchase'), because that money is already inside purchases.paidamount
+ *   Type               header table              items table (item count)         key
+ *   Livestock/Product  purchases                 purchaseitems (purchaseid)       purchaseid             -> P-<id>
+ *   Raw Material       rawmaterialpurchases      rawmaterialpurchaseitems         rawmaterialpurchaseid  -> RM-<id>
+ *                                                (rawmaterialpurchaseid)
+ *   Finished Goods     fgpurchases               fgpurchaseitems (fgpurchaseid)   fgpurchaseid           -> FG-<id>
+ *   Livestock Store    livestockstorepurchases   livestockstorepurchaseitems      purchaseid             -> LS-<id>
+ *                                                (purchaseid)
+ *
+ * Columns: date, purchase code, reference, type, supplier, item count, total, paid now, paid later, total paid,
+ * balance, status. One AJAX action (POST, JSON): report.
+ *
+ * ONE query (UNION ALL) with the same columns in every branch: ptype, pid, purchasedate, reference, totalamount,
+ * paidamount, supplierid, paidlater, itemcount. Item counts (and the later payments of purchases) come from derived
+ * tables grouped by the purchase key and joined with LEFT JOIN, so a purchase row is never multiplied by another join.
+ * Suppliers are joined with LEFT JOIN. Rows are ordered by date ascending, then type, then id; DT_MAX_ROWS applies
+ * to the combined result. All money is handled in integer minor units (no float anywhere):
+ *   paidnow   = paidamount of the header                (paid AT PURCHASE TIME only)
+ *   paidlater = Livestock/Product only: SUM(payments.amount) of the purchase, EXCEPT the automatic row written with
+ *               the purchase (note = 'Paid with purchase'), because that money is already inside purchases.paidamount.
+ *               The other three types have no later-payment link in the schema, so their paidlater is 0.
  *   totalpaid = paidnow + paidlater
- *   balance   = totalamount - totalpaid              (SIGNED: negative = overpaid to the supplier, never clamped here)
+ *   balance   = totalamount - totalpaid                 (SIGNED: negative = overpaid to the supplier, never clamped here)
  *   status    = Paid when balance <= 0; Partial when balance > 0 and totalpaid > 0; otherwise Unpaid.
  * Payments with purchaseid NULL (advance payments to a supplier) are NOT in this report.
  * There are no purchase return or refund tables, so the report has no Returned or Refunded columns.
  *
- * UPDATE: the printed report and the exports now show the same 12 columns (Total Paid is on screen too).
- * The report page shows the "None" supplier purchases under the name "None".
+ * Filters: From, To, Supplier (any supplier that has a purchase in any of the four tables), Type, Status.
+ * The printed report and the exports show the same 13 columns.
  *
  * Single tenant: no agency id.
  * ---------------------------------------------------------------
@@ -53,6 +67,24 @@ const BF_PAYMENT_NOTE = 'Paid with purchase';
 
 /** Statuses accepted by the Status filter (case-sensitive whitelist). */
 const DT_STATUSES = ['Paid', 'Partial', 'Unpaid'];
+
+/** Types accepted by the Type filter (case-sensitive whitelist); same order as BF_SOURCES. */
+const DT_TYPES = ['Livestock/Product', 'Raw Material', 'Finished Goods', 'Livestock Store'];
+
+/**
+ * The four kinds of purchase. Table and column names here are constants of this file (never user input), so they are
+ * safe to put into the SQL text.
+ *   prefix  = prefix of the code shown in the Purchase column (P-1, RM-1, FG-1, LS-1)
+ *   header  = header table, key = its primary key
+ *   items   = items table, itemkey = its column that points to the header
+ *   later   = true only when payments.purchaseid links to this header (only the purchases table has that link)
+ */
+const BF_SOURCES = [
+    'Livestock/Product' => ['prefix' => 'P',  'header' => 'purchases',               'key' => 'purchaseid',            'items' => 'purchaseitems',               'itemkey' => 'purchaseid',            'later' => true],
+    'Raw Material'      => ['prefix' => 'RM', 'header' => 'rawmaterialpurchases',    'key' => 'rawmaterialpurchaseid', 'items' => 'rawmaterialpurchaseitems',    'itemkey' => 'rawmaterialpurchaseid', 'later' => false],
+    'Finished Goods'    => ['prefix' => 'FG', 'header' => 'fgpurchases',             'key' => 'fgpurchaseid',          'items' => 'fgpurchaseitems',             'itemkey' => 'fgpurchaseid',          'later' => false],
+    'Livestock Store'   => ['prefix' => 'LS', 'header' => 'livestockstorepurchases', 'key' => 'purchaseid',            'items' => 'livestockstorepurchaseitems', 'itemkey' => 'purchaseid',            'later' => false],
+];
 
 /** Business-rule failure: message is shown to the user. */
 final class DtFail extends RuntimeException
@@ -441,7 +473,7 @@ function dt_supplier_label(string $name, string $contact, int $id): string
  * ============================================================== */
 
 /**
- * Purchases report for a date range: one row per purchase, with totals.
+ * Purchases report for a date range: one row per purchase of any of the four kinds, with totals.
  *
  * @param PDO $pdo Connection.
  *
@@ -454,6 +486,7 @@ function dt_act_report(PDO $pdo): array
     $fromRaw   = trim((string)($_POST['From'] ?? ''));
     $toRaw     = trim((string)($_POST['To'] ?? ''));
     $sidRaw    = trim((string)($_POST['SupplierId'] ?? ''));
+    $typeRaw   = trim((string)($_POST['Type'] ?? ''));
     $statusRaw = trim((string)($_POST['Status'] ?? ''));
 
     if ($fromRaw === '' || $toRaw === '') {
@@ -483,6 +516,14 @@ function dt_act_report(PDO $pdo): array
         $labelSupplier = dt_supplier_label((string)$row['name'], (string)($row['contact'] ?? ''), $sid);
     }
 
+    $labelType = 'All';
+    if ($typeRaw !== '') {
+        if (!in_array($typeRaw, DT_TYPES, true)) {
+            throw new DtFail('Select a valid type.', false, 'Type');
+        }
+        $labelType = $typeRaw;
+    }
+
     $labelStatus = 'All';
     if ($statusRaw !== '') {
         if (!in_array($statusRaw, DT_STATUSES, true)) {
@@ -495,26 +536,63 @@ function dt_act_report(PDO $pdo): array
     $to   = new DateTimeImmutable($toRaw);
     $t    = $to->modify('+1 day')->format('Y-m-d'); // purchasedate >= From AND purchasedate < To + 1 day: the whole To day
 
-    $params = ['f' => $from->format('Y-m-d'), 't' => $t, 'm' => BF_PAYMENT_NOTE];
-    $extra  = '';
-    if ($sid > 0) {
-        $extra         = ' AND pu.supplierid = :sid';
-        $params['sid'] = $sid;
+    /* One SELECT per chosen type, glued with UNION ALL. Every branch returns the same columns:
+     * ptype, pid, purchasedate, reference, totalamount, paidamount, supplierid, paidlater, itemcount.
+     * Placeholder names are unique per branch (each name is used once in the statement). */
+    $branches = [];
+    $params   = [];
+    $n        = 0;
+    foreach (BF_SOURCES as $label => $src) {
+        if ($typeRaw !== '' && $typeRaw !== $label) {
+            continue;
+        }
+        $n++;
+        $params['pt' . $n] = $label;
+        $params['f' . $n]  = $from->format('Y-m-d');
+        $params['t' . $n]  = $t;
+
+        $h   = $src['header'];
+        $key = $src['key'];
+        $ik  = $src['itemkey'];
+
+        /* paidlater: only purchases can have later payments (payments.purchaseid links to purchases only). Every payment of
+         * the purchase EXCEPT the automatic row written with the purchase (already in paidamount). The other three types
+         * (Raw Material, Finished Goods, Livestock Store) have no later-payment link in the schema, so their paidlater is 0. */
+        if ($src['later'] === true) {
+            $params['m'] = BF_PAYMENT_NOTE;
+            $laterJoin   = " LEFT JOIN (SELECT purchaseid, SUM(amount) AS paidlater FROM payments
+                                         WHERE purchaseid IS NOT NULL AND (note IS NULL OR note <> :m) GROUP BY purchaseid) pl ON pl.purchaseid = h.{$key}";
+            $laterExpr   = 'COALESCE(pl.paidlater, 0)';
+        } else {
+            $laterJoin = '';
+            $laterExpr = 'CAST(0 AS DECIMAL(14,2))';
+        }
+
+        $where = "h.purchasedate >= :f{$n} AND h.purchasedate < :t{$n}";
+        if ($sid > 0) {
+            $params['sid' . $n] = $sid;
+            $where             .= " AND h.supplierid = :sid{$n}";
+        }
+
+        /* reference gets an explicit collation: the four header tables do not share one (general_ci and unicode_ci),
+         * and a UNION of columns with different collations can fail with "Illegal mix of collations". */
+        $branches[] = "(SELECT :pt{$n} AS ptype, h.{$key} AS pid, h.purchasedate AS purchasedate,
+                               h.reference COLLATE utf8mb4_unicode_ci AS reference, h.totalamount AS totalamount,
+                               h.paidamount AS paidamount, h.supplierid AS supplierid,
+                               {$laterExpr} AS paidlater, COALESCE(it.itemcount, 0) AS itemcount
+                          FROM {$h} h
+                     LEFT JOIN (SELECT {$ik} AS k, COUNT(*) AS itemcount FROM {$src['items']} GROUP BY {$ik}) it ON it.k = h.{$key}"
+                     . $laterJoin . "
+                         WHERE {$where})";
     }
 
-    /* paidlater: every payment of the purchase EXCEPT the automatic row written with the purchase (already in paidamount). */
     $list = dt_q(
         $pdo,
-        "SELECT pu.purchaseid, pu.purchasedate, pu.reference, pu.totalamount, pu.paidamount,
-                COALESCE(s.name, '(supplier deleted)') AS suppliername,
-                COALESCE(p.paidlater, 0) AS paidlater, COALESCE(it.itemcount, 0) AS itemcount
-           FROM purchases pu
-      LEFT JOIN suppliers s ON s.supplierid = pu.supplierid
-      LEFT JOIN (SELECT purchaseid, SUM(amount) AS paidlater FROM payments
-                  WHERE purchaseid IS NOT NULL AND (note IS NULL OR note <> :m) GROUP BY purchaseid) p ON p.purchaseid = pu.purchaseid
-      LEFT JOIN (SELECT purchaseid, COUNT(*) AS itemcount FROM purchaseitems GROUP BY purchaseid) it ON it.purchaseid = pu.purchaseid
-          WHERE pu.purchasedate >= :f AND pu.purchasedate < :t" . $extra . '
-          ORDER BY pu.purchasedate ASC, pu.purchaseid ASC LIMIT ' . (DT_MAX_ROWS + 1),
+        'SELECT u.ptype, u.pid, u.purchasedate, u.reference, u.totalamount, u.paidamount, u.paidlater, u.itemcount,
+                COALESCE(s.name, \'(supplier deleted)\') AS suppliername
+           FROM (' . implode(' UNION ALL ', $branches) . ') u
+      LEFT JOIN suppliers s ON s.supplierid = u.supplierid
+          ORDER BY u.purchasedate ASC, u.ptype ASC, u.pid ASC LIMIT ' . (DT_MAX_ROWS + 1),
         $params
     )->fetchAll();
 
@@ -538,6 +616,8 @@ function dt_act_report(PDO $pdo): array
 
         $reference = trim((string)($r['reference'] ?? ''));
         $time      = strtotime((string)$r['purchasedate']);
+        $ptype     = (string)$r['ptype'];
+        $prefix    = BF_SOURCES[$ptype]['prefix'] ?? '?';
 
         $tot['total']     += $total;
         $tot['paidnow']   += $paidNow;
@@ -546,17 +626,18 @@ function dt_act_report(PDO $pdo): array
         $tot['balance']   += $balance;
 
         $rows[] = [
-            'purchaseid' => (int)$r['purchaseid'],
-            'date'       => $time !== false ? date('M d, Y', $time) : '-',
-            'reference'  => $reference !== '' ? $reference : '-',
-            'supplier'   => (string)$r['suppliername'],
-            'items'      => (int)$r['itemcount'],
-            'total'      => dt_signed_decimal($total),
-            'paidnow'    => dt_signed_decimal($paidNow),
-            'paidlater'  => dt_signed_decimal($paidLater),
-            'totalpaid'  => dt_signed_decimal($totalPaid),
-            'balance'    => dt_signed_decimal($balance),
-            'status'     => $status,
+            'code'      => $prefix . '-' . (int)$r['pid'],
+            'date'      => $time !== false ? date('M d, Y', $time) : '-',
+            'reference' => $reference !== '' ? $reference : '-',
+            'type'      => $ptype,
+            'supplier'  => (string)$r['suppliername'],
+            'items'     => (int)$r['itemcount'],
+            'total'     => dt_signed_decimal($total),
+            'paidnow'   => dt_signed_decimal($paidNow),
+            'paidlater' => dt_signed_decimal($paidLater),
+            'totalpaid' => dt_signed_decimal($totalPaid),
+            'balance'   => dt_signed_decimal($balance),
+            'status'    => $status,
         ];
     }
 
@@ -572,7 +653,7 @@ function dt_act_report(PDO $pdo): array
             'totalpaid' => dt_signed_decimal($tot['totalpaid']),
             'balance'   => dt_signed_decimal($tot['balance']),
         ],
-        'filters' => ['supplier' => $labelSupplier, 'status' => $labelStatus],
+        'filters' => ['supplier' => $labelSupplier, 'type' => $labelType, 'status' => $labelStatus],
     ];
 }
 
@@ -860,7 +941,7 @@ function dt_report_css(): string
     return <<<'CSS'
 /* ===== Purchases report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 13px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 980px; }
+#dprint .rp-wrap { min-width: 1080px; }
 #dprint .rp-head {
     display: flex; justify-content: space-between; align-items: flex-end; gap: 12px;
     border: 1px solid var(--line); padding: 8px 10px;
@@ -882,20 +963,22 @@ function dt_report_css(): string
 #dprint table.rp-table thead th { background: var(--surface); color: var(--heading); font-weight: 600; text-align: left; }
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.rp-total td { font-weight: 700; color: var(--heading); background: var(--surface); }
-/* 12 columns, widths sum to 100% */
+/* 13 columns, widths sum to 100% (3+7+5+8+9+14+4+8+8+8+8+8+10) */
 #dprint table.rp-table th:nth-child(1) { width: 3%; }
-#dprint table.rp-table th:nth-child(2) { width: 8%; }
-#dprint table.rp-table th:nth-child(3) { width: 6%; }
-#dprint table.rp-table th:nth-child(4) { width: 10%; }
-#dprint table.rp-table th:nth-child(5) { width: 16%; }
-#dprint table.rp-table th:nth-child(6) { width: 5%; }
-#dprint table.rp-table th:nth-child(7) { width: 9%; }
-#dprint table.rp-table th:nth-child(8) { width: 9%; }
-#dprint table.rp-table th:nth-child(9) { width: 9%; }
-#dprint table.rp-table th:nth-child(10) { width: 9%; }
-#dprint table.rp-table th:nth-child(11) { width: 9%; }
-#dprint table.rp-table th:nth-child(12) { width: 7%; }
-#dprint table.rp-table th:nth-child(n+6):nth-child(-n+11), #dprint table.rp-table td.rp-num { text-align: right; }
+#dprint table.rp-table th:nth-child(2) { width: 7%; }
+#dprint table.rp-table th:nth-child(3) { width: 5%; }
+#dprint table.rp-table th:nth-child(4) { width: 8%; }
+#dprint table.rp-table th:nth-child(5) { width: 9%; }
+#dprint table.rp-table th:nth-child(6) { width: 14%; }
+#dprint table.rp-table th:nth-child(7) { width: 4%; }
+#dprint table.rp-table th:nth-child(8) { width: 8%; }
+#dprint table.rp-table th:nth-child(9) { width: 8%; }
+#dprint table.rp-table th:nth-child(10) { width: 8%; }
+#dprint table.rp-table th:nth-child(11) { width: 8%; }
+#dprint table.rp-table th:nth-child(12) { width: 8%; }
+#dprint table.rp-table th:nth-child(13) { width: 10%; }
+/* Items (7) and the five money columns (8 to 12) are right aligned */
+#dprint table.rp-table th:nth-child(n+7):nth-child(-n+12), #dprint table.rp-table td.rp-num { text-align: right; }
 #dprint .rp-owe { color: var(--danger); font-weight: 600; }
 #dprint .rp-credit { color: var(--brand-accent-dark); font-weight: 600; }
 
@@ -1073,7 +1156,7 @@ function dt_render_close(): void
  *
  * @param string                           $from      Default From (Y-m-d).
  * @param string                           $to        Default To (Y-m-d).
- * @param list<array{id:int,label:string}> $suppliers Suppliers that have at least one purchase.
+ * @param list<array{id:int,label:string}> $suppliers Suppliers that have at least one purchase of any type.
  *
  * @return void
  */
@@ -1113,6 +1196,16 @@ function dt_view_report(string $from, string $to, array $suppliers): void
                   </div>
                   <div class="form-row">
                     <div class="form-group col-12 col-md-4">
+                      <label for="Type">Type</label>
+                      <select class="form-control" id="Type" name="Type">
+                        <option value="">All</option>
+<?php foreach (DT_TYPES as $ty): ?>
+                        <option value="<?= dt_e($ty) ?>"><?= dt_e($ty) ?></option>
+<?php endforeach; ?>
+                      </select>
+                      <div class="invalid-feedback" id="TypeFb">Select a valid type.</div>
+                    </div>
+                    <div class="form-group col-12 col-md-3">
                       <label for="Status">Status</label>
                       <select class="form-control" id="Status" name="Status">
                         <option value="">All</option>
@@ -1268,10 +1361,14 @@ if (dt_has_permission(10, 2)) {
 try {
     $pdo       = dt_pdo();
     $suppliers = [];
+    /* Suppliers that have a purchase in ANY of the four purchase tables. */
     foreach (dt_q(
         $pdo,
         'SELECT s.supplierid, s.name, s.contact FROM suppliers s
           WHERE EXISTS (SELECT 1 FROM purchases pu WHERE pu.supplierid = s.supplierid)
+             OR EXISTS (SELECT 1 FROM rawmaterialpurchases rp WHERE rp.supplierid = s.supplierid)
+             OR EXISTS (SELECT 1 FROM fgpurchases fp WHERE fp.supplierid = s.supplierid)
+             OR EXISTS (SELECT 1 FROM livestockstorepurchases lp WHERE lp.supplierid = s.supplierid)
           ORDER BY s.name ASC, s.supplierid ASC'
     )->fetchAll() as $row) {
         $suppliers[] = [
@@ -1294,7 +1391,7 @@ $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Purchase Report', 'heading' => 'Purchase Report',
-    'sub' => 'Review the purchases of a period: what was bought, paid and what you still owe each supplier. Choose a date range and, if you want, one supplier or status.',
+    'sub' => 'Review the purchases of a period (livestock and products, raw materials, finished goods and livestock store): what was bought, paid and what you still owe each supplier. Choose a date range and, if you want, one supplier, type or status.',
 ];
 
 /* ---------- Render ---------- */
@@ -1491,6 +1588,7 @@ $n         = dt_n();
       From:       ['#From',       '#FromFb'],
       To:         ['#To',         '#ToFb'],
       SupplierId: ['#SupplierId', '#SupplierIdFb'],
+      Type:       ['#Type',       '#TypeFb'],
       Status:     ['#Status',     '#StatusFb']
     };
     var FB_DEFAULTS = {};
@@ -1521,16 +1619,19 @@ $n         = dt_n();
 
     /* ---------- Select2 setup ---------- */
     $('#SupplierId').select2({ theme: 'bootstrap4', width: '100%', placeholder: 'All suppliers', allowClear: true });
+    $('#Type').select2({ theme: 'bootstrap4', width: '100%', minimumResultsForSearch: Infinity });
     $('#Status').select2({ theme: 'bootstrap4', width: '100%', minimumResultsForSearch: Infinity });
-    $('#From, #To, #SupplierId, #Status').on('input change', function () {
+    $('#From, #To, #SupplierId, #Type, #Status').on('input change', function () {
       var id = '#' + this.id;
       $.each(FIELDS, function (key, pair) {
         if (pair[0] === id) { $(pair[0]).removeClass('is-invalid'); $(pair[1]).text(FB_DEFAULTS[key]); }
       });
     });
 
-    /* ---------- Report (printable block): 12 columns, same as the exports ---------- */
-    var COLS = ['#', 'Date', 'Purchase', 'Reference', 'Supplier', 'Items', 'Total', 'Paid Now', 'Paid Later', 'Total Paid', 'Balance', 'Status'];
+    /* ---------- Report (printable block): 13 columns, same as the exports ----------
+     * Index: 0 #, 1 Date, 2 Purchase, 3 Reference, 4 Type, 5 Supplier, 6 Items,
+     *        7 Total, 8 Paid Now, 9 Paid Later, 10 Total Paid, 11 Balance, 12 Status */
+    var COLS = ['#', 'Date', 'Purchase', 'Reference', 'Type', 'Supplier', 'Items', 'Total', 'Paid Now', 'Paid Later', 'Total Paid', 'Balance', 'Status'];
 
     function moneyCell(s) { return '<td class="rp-num">' + esc(moneyS(s)) + '</td>'; }
     function balanceCell(s) {
@@ -1539,7 +1640,7 @@ $n         = dt_n();
       return '<td class="rp-num ' + cls + '">' + esc(minorMoney(m)) + '</td>';
     }
 
-    function filterLine(res) { return 'Supplier: ' + res.filters.supplier + ' | Status: ' + res.filters.status; }
+    function filterLine(res) { return 'Supplier: ' + res.filters.supplier + ' | Type: ' + res.filters.type + ' | Status: ' + res.filters.status; }
     function rangeLine(res) { return 'Print Date: ' + res.from + ' UP ' + res.to; }
 
     function buildReport(res) {
@@ -1550,7 +1651,7 @@ $n         = dt_n();
              '<div class="rp-right">' +
                '<div class="rp-title">Purchase Report</div>' +
                '<div class="rp-dates"><b>Print Date:</b> ' + esc(res.from) + ' <b>UP</b> ' + esc(res.to) + '</div>' +
-               '<div class="rp-filters"><b>Supplier:</b> ' + esc(res.filters.supplier) + ' | <b>Status:</b> ' + esc(res.filters.status) + '</div>' +
+               '<div class="rp-filters"><b>Supplier:</b> ' + esc(res.filters.supplier) + ' | <b>Type:</b> ' + esc(res.filters.type) + ' | <b>Status:</b> ' + esc(res.filters.status) + '</div>' +
              '</div>' +
            '</div>';
 
@@ -1566,8 +1667,9 @@ $n         = dt_n();
         h += '<tr>' +
                '<td>' + esc(i + 1) + '</td>' +
                '<td>' + esc(r.date) + '</td>' +
-               '<td>' + esc(r.purchaseid) + '</td>' +
+               '<td>' + esc(r.code) + '</td>' +
                '<td>' + esc(r.reference) + '</td>' +
+               '<td>' + esc(r.type) + '</td>' +
                '<td>' + esc(r.supplier) + '</td>' +
                '<td class="rp-num">' + esc(r.items) + '</td>' +
                moneyCell(r.total) + moneyCell(r.paidnow) + moneyCell(r.paidlater) + moneyCell(r.totalpaid) +
@@ -1576,8 +1678,9 @@ $n         = dt_n();
              '</tr>';
       }
       var t = res.totals;
+      // Total row: label over columns 1 to 6, empty Items cell, five money cells, empty Status cell (6 + 1 + 5 + 1 = 13)
       h += '<tr class="rp-total">' +
-             '<td colspan="5">Total</td>' +
+             '<td colspan="6">Total</td>' +
              '<td></td>' +
              moneyCell(t.total) + moneyCell(t.paidnow) + moneyCell(t.paidlater) + moneyCell(t.totalpaid) +
              balanceCell(t.balance) +
@@ -1601,8 +1704,9 @@ $n         = dt_n();
         t += '<tr>' +
                '<td>' + esc(i + 1) + '</td>' +
                '<td>' + esc(r.date) + '</td>' +
-               '<td>' + esc(r.purchaseid) + '</td>' +
+               '<td>' + esc(r.code) + '</td>' +
                '<td>' + esc(r.reference) + '</td>' +
+               '<td>' + esc(r.type) + '</td>' +
                '<td>' + esc(r.supplier) + '</td>' +
                '<td>' + esc(r.items) + '</td>' +
                '<td>' + esc(moneyS(r.total)) + '</td>' +
@@ -1621,17 +1725,18 @@ $n         = dt_n();
       var safe = function (s) { return String(s).replace(/[\\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim(); };
       var fname = 'Purchase Report ' + fromRaw + ' to ' + toRaw +
         (res.filters.supplier !== 'All suppliers' ? ' - ' + safe(res.filters.supplier) : '') +
+        (res.filters.type !== 'All' ? ' - ' + safe(res.filters.type) : '') +
         (res.filters.status !== 'All' ? ' - ' + res.filters.status : '');
       var top = rangeLine(res) + '\n' + filterLine(res);
 
-      // Final Total row appended to the exported body: "Total" in the Supplier column, totals in the money columns
+      // Final Total row appended to the exported body: "Total" in the Supplier column (5), totals in the money columns (7 to 11)
       var exportOptions = {
         customizeData: function (data) {
           var row = [], q;
           for (q = 0; q < data.header.length; q++) { row.push(''); }
-          row[4] = 'Total';
-          row[6] = moneyS(tt.total);     row[7] = moneyS(tt.paidnow);  row[8] = moneyS(tt.paidlater);
-          row[9] = moneyS(tt.totalpaid); row[10] = moneyS(tt.balance);
+          row[5] = 'Total';
+          row[7] = moneyS(tt.total);     row[8] = moneyS(tt.paidnow);  row[9] = moneyS(tt.paidlater);
+          row[10] = moneyS(tt.totalpaid); row[11] = moneyS(tt.balance);
           data.body.push(row);
         }
       };
@@ -1655,9 +1760,11 @@ $n         = dt_n();
               var tbl = null;
               $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
               if (!tbl) { return; }
-              tbl.widths = [16, 50, 36, 60, '*', 30, 54, 54, 54, 54, 54, 44];
+              // 13 columns: #, Date, Purchase, Reference, Type, Supplier (flexible), Items, 5 money columns, Status
+              tbl.widths = [16, 46, 34, 52, 56, '*', 28, 50, 50, 50, 50, 50, 40];
               $.each(tbl.body, function (ri, row) {
-                for (var ci = 5; ci <= 10; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
+                // right align Items (6) and the money columns (7 to 11)
+                for (var ci = 6; ci <= 11; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
                 if (ri === tbl.body.length - 1) {
                   $.each(row, function (_, cell) { if (cell) { cell.bold = true; } });
                 }
@@ -1716,6 +1823,7 @@ $n         = dt_n();
         From: fromRaw,
         To: toRaw,
         SupplierId: $('#SupplierId').val() || '',
+        Type: $('#Type').val() || '',
         Status: $('#Status').val() || ''
       }).done(function (res) {
         if (seq !== repSeq) { return; }
