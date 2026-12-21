@@ -8,22 +8,29 @@ declare(strict_types=1);
  * Bushra Farming and Livestock: Livestock Report (sidebar > Reports > Livestock).
  *
  * READ-ONLY page: no INSERT, UPDATE or DELETE, no activitylogs row, no table or column is created.
- * One row per livestock item for a date range: bought, sold, returned, sales result, stock on hand today.
+ * One row per livestock item for a date range: bought, born, other in, out, sold, sales result, expenses, stock on hand today.
  * One AJAX action (POST, JSON): report.
  *
- * Every sum comes from a derived table grouped by livestockid (purchases, sales, returns), joined with LEFT JOIN
- * to livestock, so a detail row is never multiplied by another join. All money and quantities are integer
- * minor units / integers: no float is used anywhere.
+ * Every sum comes from a derived table grouped by livestockid (purchases, sales, returns, adjustments, livestock
+ * expenses, store issues), joined with LEFT JOIN to livestock, so a detail row is never multiplied by another join.
+ * (The helper table "inv" inside sales and returns is grouped by invoiceid only to get each invoice subtotal.)
+ * All money and quantities are integer minor units / integers: no float is used anywhere.
  *   boughtqty  = SUM(purchaseitems.stockadded)             (head count)
- *   boughtcost = SUM(purchaseitems.totalcost)              (column "totalcost" in the database)
- *   soldqty    = SUM(invoiceitems.quantity)
- *   soldamount = SUM(invoiceitems.linetotal)               (quantity x price of the lines, before invoice discount and VAT)
- *   retamount  = SUM(salereturnitems.quantity x priceeach) (same basis as soldamount: price of the original line)
- *   netqty     = soldqty - retqty
+ *   boughtcost = SUM(purchaseitems.totalcost)
+ *   born       = SUM(livestockadjustments.quantity) with adjustmenttype 'Increase' and reason 'Born on the farm'
+ *   otherin    = other 'Increase' adjustments + livestock.openingqty when openingdate is in the range
+ *   outqty     = SUM(quantity) of 'Decrease' adjustments;  outcost = SUM(totalcost) of 'Decrease' adjustments
+ *   soldqty    = SUM(invoiceitems.quantity);  netqty = soldqty - returned quantity
+ *   sold line  = invoiceitems.linetotal x (invoice subtotal - invoices.discountamount) / invoice subtotal
+ *                (subtotal = SUM(linetotal) of all lines of that invoice; 0 when the subtotal is 0; VAT is not included)
+ *   returned   = salereturnitems.quantity x priceeach x the same invoice ratio
  *   netsales   = sold amount - returned amount
  *   netcost    = sold cost (invoiceitems.costeach snapshot) - cost of returned animals (same snapshot)
- *   profit     = netsales - netcost
- *   stockvalue = currentstock x livestock.costeach
+ *   expenses   = livestockexpenses.amount + livestockstoreissues.totalcost with treatment 'Expense'
+ *   capitalized= the same two tables with treatment 'Capitalize' (shown separately, never deducted)
+ *   gross      = netsales - netcost
+ *   netprofit  = gross - expenses - outcost
+ *   stockvalue = currentstock x (costeach + addedeach), NULL addedeach = 0
  *
  * LOGIN REQUIRED: anonymous = login.php; needs Reports > Livestock permission (8-3), also for the report action.
  * Single tenant: no agency id.
@@ -324,6 +331,8 @@ function dt_icon(string $name): string
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -569,7 +578,12 @@ function dt_act_report(PDO $pdo): array
     $f    = $from->format('Y-m-d');
     $t    = $to->modify('+1 day')->format('Y-m-d'); // column >= From AND column < To + 1 day: the whole To day
 
-    $params = ['f1' => $f, 't1' => $t, 'f2' => $f, 't2' => $t, 'f3' => $f, 't3' => $t];
+    // Each derived table has its own pair of placeholders (a named placeholder is used once per statement).
+    $params = [
+        'f1' => $f, 't1' => $t, 'f2' => $f, 't2' => $t, 'f3' => $f, 't3' => $t,
+        'f4' => $f, 't4' => $t, 'f5' => $f, 't5' => $t, 'f6' => $f, 't6' => $t,
+        'fo1' => $f, 'to1' => $t,
+    ];
     $where  = [];
     if ($lid > 0) {
         $where[]          = 'l.livestockid = :lid';
@@ -584,37 +598,78 @@ function dt_act_report(PDO $pdo): array
         $params['st']     = $labelStage;
     }
     if ($active) {
-        $where[] = '(p.livestockid IS NOT NULL OR s.livestockid IS NOT NULL OR r.livestockid IS NOT NULL)';
+        // Any purchase, sale, return, adjustment, expense, store issue, or an opening stock dated in the period.
+        $where[]       = '(p.livestockid IS NOT NULL OR s.livestockid IS NOT NULL OR r.livestockid IS NOT NULL'
+            . ' OR a.livestockid IS NOT NULL OR e.livestockid IS NOT NULL OR si.livestockid IS NOT NULL'
+            . ' OR (l.openingdate >= :fo2 AND l.openingdate < :to2))';
+        $params['fo2'] = $f;
+        $params['to2'] = $t;
     }
 
     /*
-     * Bought cost: purchaseitems.totalcost (the database column; "purchasecost" is only a PHP name in the other pages).
-     * Returned amount: quantity x priceeach of the return line, so it uses the same basis as invoiceitems.linetotal
-     * (salereturnitems.linetotal is scaled by the invoice discount and VAT, so it must not be subtracted from the gross line total).
+     * Bought cost: purchaseitems.totalcost.
+     * Invoice ratio: helper table "inv" gives SUM(linetotal) of ALL lines of each invoice. A sold line is
+     * linetotal x (subtotal - discountamount) / subtotal, rounded to cents (0 when the subtotal is 0). A returned
+     * line is quantity x priceeach x the same ratio. VAT is not part of linetotal, so it is never included.
+     * Decimal arithmetic stays in the database (no float).
      */
     $list = dt_q(
         $pdo,
-        "SELECT l.livestockid, l.name, l.type, l.stage, l.currentstock, l.costeach,
+        "SELECT l.livestockid, l.name, l.type, l.stage, l.currentstock, l.costeach, l.addedeach,
+                CASE WHEN l.openingdate >= :fo1 AND l.openingdate < :to1 THEN COALESCE(l.openingqty, 0) ELSE 0 END AS openingin,
                 COALESCE(p.boughtqty, 0) AS boughtqty, COALESCE(p.boughtcost, 0) AS boughtcost,
                 COALESCE(s.soldqty, 0) AS soldqty, COALESCE(s.soldamount, 0) AS soldamount, COALESCE(s.soldcost, 0) AS soldcost,
-                COALESCE(r.retqty, 0) AS retqty, COALESCE(r.retamount, 0) AS retamount, COALESCE(r.retcost, 0) AS retcost
+                COALESCE(r.retqty, 0) AS retqty, COALESCE(r.retamount, 0) AS retamount, COALESCE(r.retcost, 0) AS retcost,
+                COALESCE(a.bornqty, 0) AS bornqty, COALESCE(a.otherinqty, 0) AS otherinqty,
+                COALESCE(a.outqty, 0) AS outqty, COALESCE(a.outcost, 0) AS outcost,
+                COALESCE(e.expamt, 0) AS lexp, COALESCE(e.capamt, 0) AS lcap,
+                COALESCE(si.expamt, 0) AS sexp, COALESCE(si.capamt, 0) AS scap
            FROM livestock l
       LEFT JOIN (SELECT x.livestockid AS livestockid, SUM(x.stockadded) AS boughtqty, SUM(x.totalcost) AS boughtcost
                    FROM purchaseitems x
              INNER JOIN purchases h ON h.purchaseid = x.purchaseid
                   WHERE x.itemtype = 'Livestock' AND h.purchasedate >= :f1 AND h.purchasedate < :t1
                GROUP BY x.livestockid) p ON p.livestockid = l.livestockid
-      LEFT JOIN (SELECT x.livestockid AS livestockid, SUM(x.quantity) AS soldqty, SUM(x.linetotal) AS soldamount, SUM(x.quantity * x.costeach) AS soldcost
+      LEFT JOIN (SELECT x.livestockid AS livestockid, SUM(x.quantity) AS soldqty,
+                        SUM(IF(inv.invsub > 0, ROUND(x.linetotal * (inv.invsub - h.discountamount) / inv.invsub, 2), 0)) AS soldamount,
+                        SUM(x.quantity * x.costeach) AS soldcost
                    FROM invoiceitems x
              INNER JOIN invoices h ON h.invoiceid = x.invoiceid
+             INNER JOIN (SELECT y.invoiceid AS invoiceid, SUM(y.linetotal) AS invsub FROM invoiceitems y GROUP BY y.invoiceid) inv
+                     ON inv.invoiceid = x.invoiceid
                   WHERE x.itemtype = 'Livestock' AND h.invoicedate >= :f2 AND h.invoicedate < :t2
                GROUP BY x.livestockid) s ON s.livestockid = l.livestockid
-      LEFT JOIN (SELECT q.livestockid AS livestockid, SUM(q.quantity) AS retqty, SUM(q.quantity * q.priceeach) AS retamount, SUM(q.quantity * x.costeach) AS retcost
+      LEFT JOIN (SELECT q.livestockid AS livestockid, SUM(q.quantity) AS retqty,
+                        SUM(IF(inv.invsub > 0, ROUND(q.quantity * q.priceeach * (inv.invsub - i.discountamount) / inv.invsub, 2), 0)) AS retamount,
+                        SUM(q.quantity * x.costeach) AS retcost
                    FROM salereturnitems q
              INNER JOIN salereturns h ON h.returnid = q.returnid
              INNER JOIN invoiceitems x ON x.invoiceitemid = q.invoiceitemid
+             INNER JOIN invoices i ON i.invoiceid = x.invoiceid
+             INNER JOIN (SELECT y.invoiceid AS invoiceid, SUM(y.linetotal) AS invsub FROM invoiceitems y GROUP BY y.invoiceid) inv
+                     ON inv.invoiceid = x.invoiceid
                   WHERE q.livestockid IS NOT NULL AND h.returndate >= :f3 AND h.returndate < :t3
-               GROUP BY q.livestockid) r ON r.livestockid = l.livestockid"
+               GROUP BY q.livestockid) r ON r.livestockid = l.livestockid
+      LEFT JOIN (SELECT x.livestockid AS livestockid,
+                        SUM(CASE WHEN x.adjustmenttype = 'Increase' AND x.reason = 'Born on the farm' THEN x.quantity ELSE 0 END) AS bornqty,
+                        SUM(CASE WHEN x.adjustmenttype = 'Increase' AND x.reason <> 'Born on the farm' THEN x.quantity ELSE 0 END) AS otherinqty,
+                        SUM(CASE WHEN x.adjustmenttype = 'Decrease' THEN x.quantity ELSE 0 END) AS outqty,
+                        SUM(CASE WHEN x.adjustmenttype = 'Decrease' THEN x.totalcost ELSE 0 END) AS outcost
+                   FROM livestockadjustments x
+                  WHERE x.adjustmentdate >= :f4 AND x.adjustmentdate < :t4
+               GROUP BY x.livestockid) a ON a.livestockid = l.livestockid
+      LEFT JOIN (SELECT x.livestockid AS livestockid,
+                        SUM(CASE WHEN x.treatment = 'Expense' THEN x.amount ELSE 0 END) AS expamt,
+                        SUM(CASE WHEN x.treatment = 'Capitalize' THEN x.amount ELSE 0 END) AS capamt
+                   FROM livestockexpenses x
+                  WHERE x.expensedate >= :f5 AND x.expensedate < :t5
+               GROUP BY x.livestockid) e ON e.livestockid = l.livestockid
+      LEFT JOIN (SELECT x.livestockid AS livestockid,
+                        SUM(CASE WHEN x.treatment = 'Expense' THEN x.totalcost ELSE 0 END) AS expamt,
+                        SUM(CASE WHEN x.treatment = 'Capitalize' THEN x.totalcost ELSE 0 END) AS capamt
+                   FROM livestockstoreissues x
+                  WHERE x.issuedate >= :f6 AND x.issuedate < :t6
+               GROUP BY x.livestockid) si ON si.livestockid = l.livestockid"
         . ($where ? ' WHERE ' . implode(' AND ', $where) : '') .
         ' ORDER BY l.name ASC, l.livestockid ASC LIMIT ' . (DT_MAX_ROWS + 1),
         $params
@@ -625,30 +680,45 @@ function dt_act_report(PDO $pdo): array
     }
 
     $tot = [
-        'boughtqty' => 0, 'boughtcost' => 0, 'soldqty' => 0, 'retqty' => 0, 'netqty' => 0,
-        'netsales' => 0, 'netcost' => 0, 'profit' => 0, 'currentstock' => 0, 'stockvalue' => 0,
+        'boughtqty' => 0, 'boughtcost' => 0, 'bornqty' => 0, 'otherinqty' => 0, 'outqty' => 0, 'outcost' => 0,
+        'soldqty' => 0, 'retqty' => 0, 'netqty' => 0, 'netsales' => 0, 'netcost' => 0, 'gross' => 0,
+        'expenses' => 0, 'capitalized' => 0, 'profit' => 0, 'currentstock' => 0, 'stockvalue' => 0,
     ];
     $rows = [];
     foreach ($list as $r) {
         $boughtQty  = dt_qty_int((string)$r['boughtqty']);
         $boughtCost = dt_sum_to_minor((string)$r['boughtcost']);
+        $bornQty    = dt_qty_int((string)$r['bornqty']);
+        $otherIn    = dt_qty_int((string)$r['otherinqty']) + dt_qty_int((string)$r['openingin']);
+        $outQty     = dt_qty_int((string)$r['outqty']);
+        $outCost    = dt_sum_to_minor((string)$r['outcost']);
         $soldQty    = dt_qty_int((string)$r['soldqty']);
         $retQty     = dt_qty_int((string)$r['retqty']);
         $netQty     = max(0, $soldQty - $retQty); // display only; inconsistent data never blocks
         $netSales   = dt_sum_to_minor((string)$r['soldamount']) - dt_sum_to_minor((string)$r['retamount']);
         $netCost    = dt_sum_to_minor((string)$r['soldcost']) - dt_sum_to_minor((string)$r['retcost']);
-        $profit     = $netSales - $netCost;
+        $gross      = $netSales - $netCost;
+        $expenses   = dt_sum_to_minor((string)$r['lexp']) + dt_sum_to_minor((string)$r['sexp']);
+        $capital    = dt_sum_to_minor((string)$r['lcap']) + dt_sum_to_minor((string)$r['scap']);
+        $profit     = $gross - $expenses - $outCost; // capitalized amounts are not deducted
         $stock      = (int)$r['currentstock'];
-        $costEach   = dt_sum_to_minor((string)$r['costeach']);
-        $stockValue = $stock * $costEach;
+        $unitCost   = dt_sum_to_minor((string)$r['costeach']) + dt_sum_to_minor((string)($r['addedeach'] ?? '')); // NULL addedeach = 0
+        $stockValue = $stock * $unitCost;
 
         $tot['boughtqty']    += $boughtQty;
         $tot['boughtcost']   += $boughtCost;
+        $tot['bornqty']      += $bornQty;
+        $tot['otherinqty']   += $otherIn;
+        $tot['outqty']       += $outQty;
+        $tot['outcost']      += $outCost;
         $tot['soldqty']      += $soldQty;
         $tot['retqty']       += $retQty;
         $tot['netqty']       += $netQty;
         $tot['netsales']     += $netSales;
         $tot['netcost']      += $netCost;
+        $tot['gross']        += $gross;
+        $tot['expenses']     += $expenses;
+        $tot['capitalized']  += $capital;
         $tot['profit']       += $profit;
         $tot['currentstock'] += $stock;
         $tot['stockvalue']   += $stockValue;
@@ -660,14 +730,15 @@ function dt_act_report(PDO $pdo): array
             'stage'        => (string)($r['stage'] ?? ''),
             'boughtqty'    => $boughtQty,
             'boughtcost'   => dt_signed_decimal($boughtCost),
-            'soldqty'      => $soldQty,
-            'retqty'       => $retQty,
+            'bornqty'      => $bornQty,
+            'otherinqty'   => $otherIn,
+            'outqty'       => $outQty,
             'netqty'       => $netQty,
             'netsales'     => dt_signed_decimal($netSales),
             'netcost'      => dt_signed_decimal($netCost),
+            'expenses'     => dt_signed_decimal($expenses),
             'profit'       => dt_signed_decimal($profit),
             'currentstock' => $stock,
-            'costeach'     => dt_signed_decimal($costEach),
             'stockvalue'   => dt_signed_decimal($stockValue),
         ];
     }
@@ -680,11 +751,18 @@ function dt_act_report(PDO $pdo): array
         'totals'  => [
             'boughtqty'    => $tot['boughtqty'],
             'boughtcost'   => dt_signed_decimal($tot['boughtcost']),
+            'bornqty'      => $tot['bornqty'],
+            'otherinqty'   => $tot['otherinqty'],
+            'outqty'       => $tot['outqty'],
+            'outcost'      => dt_signed_decimal($tot['outcost']),
             'soldqty'      => $tot['soldqty'],
             'retqty'       => $tot['retqty'],
             'netqty'       => $tot['netqty'],
             'netsales'     => dt_signed_decimal($tot['netsales']),
             'netcost'      => dt_signed_decimal($tot['netcost']),
+            'gross'        => dt_signed_decimal($tot['gross']),
+            'expenses'     => dt_signed_decimal($tot['expenses']),
+            'capitalized'  => dt_signed_decimal($tot['capitalized']),
             'profit'       => dt_signed_decimal($tot['profit']),
             'currentstock' => $tot['currentstock'],
             'stockvalue'   => dt_signed_decimal($tot['stockvalue']),
@@ -980,7 +1058,7 @@ function dt_report_css(): string
     return <<<'CSS'
 /* ===== Livestock report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 13px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 1000px; }
+#dprint .rp-wrap { min-width: 1100px; }
 #dprint .rp-head {
     display: flex; justify-content: space-between; align-items: flex-end; gap: 12px;
     border: 1px solid var(--line); padding: 8px 10px;
@@ -1003,28 +1081,31 @@ function dt_report_css(): string
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.rp-total td { font-weight: 700; color: var(--heading); background: var(--surface); }
 #dprint table.rp-table th:nth-child(1) { width: 3%; }
-#dprint table.rp-table th:nth-child(2) { width: 14%; }
-#dprint table.rp-table th:nth-child(3) { width: 8%; }
-#dprint table.rp-table th:nth-child(4) { width: 7%; }
-#dprint table.rp-table th:nth-child(5) { width: 6%; }
-#dprint table.rp-table th:nth-child(6) { width: 9%; }
-#dprint table.rp-table th:nth-child(7) { width: 6%; }
-#dprint table.rp-table th:nth-child(8) { width: 7%; }
+#dprint table.rp-table th:nth-child(2) { width: 18%; }
+#dprint table.rp-table th:nth-child(3) { width: 5%; }
+#dprint table.rp-table th:nth-child(4) { width: 8%; }
+#dprint table.rp-table th:nth-child(5) { width: 4%; }
+#dprint table.rp-table th:nth-child(6) { width: 5%; }
+#dprint table.rp-table th:nth-child(7) { width: 4%; }
+#dprint table.rp-table th:nth-child(8) { width: 5%; }
 #dprint table.rp-table th:nth-child(9) { width: 9%; }
-#dprint table.rp-table th:nth-child(10) { width: 9%; }
+#dprint table.rp-table th:nth-child(10) { width: 8%; }
 #dprint table.rp-table th:nth-child(11) { width: 8%; }
-#dprint table.rp-table th:nth-child(12) { width: 5%; }
-#dprint table.rp-table th:nth-child(13) { width: 9%; }
-#dprint table.rp-table th:nth-child(n+5), #dprint table.rp-table td.rp-num { text-align: right; }
+#dprint table.rp-table th:nth-child(12) { width: 9%; }
+#dprint table.rp-table th:nth-child(13) { width: 5%; }
+#dprint table.rp-table th:nth-child(14) { width: 9%; }
+#dprint table.rp-table th:nth-child(n+3), #dprint table.rp-table td.rp-num { text-align: right; }
+#dprint .rp-item { font-weight: 600; color: var(--heading); }
+#dprint .rp-sub { display: block; font-size: 11px; color: var(--muted); }
 #dprint .rp-pos { color: #16a04a; font-weight: 600; }
 #dprint .rp-neg { color: #9d1d22; font-weight: 600; }
 
 #dprint table.rp-totals {
-    width: 30%; min-width: 17em; margin: 8px 0 0 auto; border-collapse: collapse;
+    width: 34%; min-width: 22em; margin: 8px 0 0 auto; border-collapse: collapse;
     background: transparent; color: inherit; border: 1px solid var(--line);
 }
 #dprint table.rp-totals th, #dprint table.rp-totals td { padding: 4px 8px; border: 1px solid var(--line); }
-#dprint table.rp-totals th { width: 55%; text-align: left; font-weight: 600; color: var(--heading); }
+#dprint table.rp-totals th { width: 62%; text-align: left; font-weight: 600; color: var(--heading); }
 #dprint table.rp-totals td { text-align: right; }
 #dprint .rp-note { margin-top: 6px; font-size: 11px; color: var(--muted); }
 
@@ -1047,8 +1128,10 @@ function dt_report_css(): string
     .content { padding: 0 !important; }
     #reportCard { box-shadow: none !important; background: #ffffff !important; }
     #reportCard .card-body { padding: 0 !important; }
-    #dprint { font-size: 9px; overflow: visible; width: 100%; }
+    #dprint { font-size: 8px; overflow: visible; width: 100%; }
     #dprint .rp-wrap { min-width: 0; }
+    #dprint .rp-sub { font-size: 7px; }
+    #dprint table.rp-table th, #dprint table.rp-table td { padding: 2px 3px; }
     #dprint thead { display: table-header-group; }
     #dprint tr, #dprint table.rp-totals { break-inside: avoid; page-break-inside: avoid; }
 }
@@ -1365,6 +1448,7 @@ if (!function_exists('dt_filter_navigation')) {
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',    'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
@@ -1372,7 +1456,9 @@ $allNavigation = [
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -1384,6 +1470,7 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
@@ -1404,6 +1491,8 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php', 'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',       'submenu' => 25],
         ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
@@ -1698,7 +1787,13 @@ $n         = dt_n();
       return '<td class="rp-num ' + cls + '">' + esc(minorMoney(m)) + '</td>';
     }
 
-    var COLS = ['#', 'Livestock', 'Type', 'Stage', 'Bought Qty', 'Bought Cost', 'Sold Qty', 'Returned Qty', 'Net Sales', 'Cost of Sales', 'Profit', 'Stock', 'Stock Value'];
+    function profitClass(s) {
+      var m = toMinorSigned(s);
+      return m > 0n ? 'rp-pos' : (m < 0n ? 'rp-neg' : '');
+    }
+
+    var COLS = ['#', 'Livestock', 'Bought Qty', 'Bought Cost', 'Born', 'Other In', 'Out', 'Sold (net)', 'Net Sales', 'Cost of Sales', 'Expenses', 'Net Profit', 'Stock', 'Stock Value'];
+    var NOTE = 'Stock and Stock Value are as of today. Expenses show on the livestock row where they were recorded.';
 
     function filterLine(res) {
       return 'Livestock: ' + res.filters.livestock + ' | Type: ' + res.filters.type + ' | Stage: ' + res.filters.stage;
@@ -1723,41 +1818,45 @@ $n         = dt_n();
       h += '</tr></thead><tbody>';
 
       if (!res.rows.length) {
-        h += '<tr><td class="rp-empty" colspan="13">No livestock found for this period.</td></tr>';
+        h += '<tr><td class="rp-empty" colspan="14">No livestock found for this period.</td></tr>';
       }
       for (var i = 0; i < res.rows.length; i++) {
         var r = res.rows[i];
         h += '<tr>' +
                '<td>' + esc(i + 1) + '</td>' +
-               '<td>' + esc(r.name) + '</td>' +
-               '<td>' + esc(r.type) + '</td>' +
-               '<td>' + esc(r.stage) + '</td>' +
+               '<td><span class="rp-item">' + esc(r.name) + '</span><span class="rp-sub">' + esc(r.type) + ' | ' + esc(r.stage) + '</span></td>' +
                numCell(r.boughtqty) + moneyCell(r.boughtcost) +
-               numCell(r.soldqty) + numCell(r.retqty) +
-               moneyCell(r.netsales) + moneyCell(r.netcost) + profitCell(r.profit) +
+               numCell(r.bornqty) + numCell(r.otherinqty) + numCell(r.outqty) +
+               numCell(r.netqty) +
+               moneyCell(r.netsales) + moneyCell(r.netcost) + moneyCell(r.expenses) + profitCell(r.profit) +
                numCell(r.currentstock) + moneyCell(r.stockvalue) +
              '</tr>';
       }
       var t = res.totals;
       h += '<tr class="rp-total">' +
-             '<td colspan="4">Total</td>' +
+             '<td colspan="2">Total</td>' +
              numCell(t.boughtqty) + moneyCell(t.boughtcost) +
-             numCell(t.soldqty) + numCell(t.retqty) +
-             moneyCell(t.netsales) + moneyCell(t.netcost) + profitCell(t.profit) +
+             numCell(t.bornqty) + numCell(t.otherinqty) + numCell(t.outqty) +
+             numCell(t.netqty) +
+             moneyCell(t.netsales) + moneyCell(t.netcost) + moneyCell(t.expenses) + profitCell(t.profit) +
              numCell(t.currentstock) + moneyCell(t.stockvalue) +
            '</tr>';
       h += '</tbody></table>';
 
-      var pm = toMinorSigned(t.profit);
       h += '<table class="rp-totals"><tbody>' +
              '<tr><th>Total Bought Cost:</th><td>' + esc(moneyS(t.boughtcost)) + '</td></tr>' +
              '<tr><th>Total Net Sales:</th><td>' + esc(moneyS(t.netsales)) + '</td></tr>' +
              '<tr><th>Total Cost of Sales:</th><td>' + esc(moneyS(t.netcost)) + '</td></tr>' +
-             '<tr><th>Total Profit:</th><td class="' + (pm > 0n ? 'rp-pos' : (pm < 0n ? 'rp-neg' : '')) + '">' + esc(minorMoney(pm)) + '</td></tr>' +
+             '<tr><th>Gross Profit:</th><td class="' + profitClass(t.gross) + '">' + esc(moneyS(t.gross)) + '</td></tr>' +
+             '<tr><th>Total Expenses (Expense):</th><td>' + esc(moneyS(t.expenses)) + '</td></tr>' +
+             '<tr><th>Cost of Out Animals:</th><td>' + esc(moneyS(t.outcost)) + '</td></tr>' +
+             '<tr><th>Net Profit:</th><td class="' + profitClass(t.profit) + '">' + esc(moneyS(t.profit)) + '</td></tr>' +
+             '<tr><th>Capitalized Costs (not deducted):</th><td>' + esc(moneyS(t.capitalized)) + '</td></tr>' +
              '<tr><th>Total Stock Value:</th><td>' + esc(moneyS(t.stockvalue)) + '</td></tr>' +
            '</tbody></table>';
 
-      h += '<div class="rp-note">Quantities and amounts of Bought, Sold and Returned are for the selected period. Current Stock and Stock Value are as of today.</div>';
+      h += '<div class="rp-note">' + esc(NOTE) + ' Sold (net) is after returns. Net Sales are after the invoice discount and without VAT. ' +
+           'Other In includes opening stock dated in the period. Net Profit = Gross Profit - Expenses - Cost of Out animals; Capitalized costs are not deducted.</div>';
       h += '</div>';
       $('#dprint').html(h);
     }
@@ -1774,15 +1873,16 @@ $n         = dt_n();
         var r = res.rows[i];
         t += '<tr>' +
                '<td>' + esc(i + 1) + '</td>' +
-               '<td>' + esc(r.name) + '</td>' +
-               '<td>' + esc(r.type) + '</td>' +
-               '<td>' + esc(r.stage) + '</td>' +
+               '<td>' + esc(r.name + ' (' + r.type + ', ' + r.stage + ')') + '</td>' +
                '<td>' + esc(fmtInt(r.boughtqty)) + '</td>' +
                '<td>' + esc(moneyS(r.boughtcost)) + '</td>' +
-               '<td>' + esc(fmtInt(r.soldqty)) + '</td>' +
-               '<td>' + esc(fmtInt(r.retqty)) + '</td>' +
+               '<td>' + esc(fmtInt(r.bornqty)) + '</td>' +
+               '<td>' + esc(fmtInt(r.otherinqty)) + '</td>' +
+               '<td>' + esc(fmtInt(r.outqty)) + '</td>' +
+               '<td>' + esc(fmtInt(r.netqty)) + '</td>' +
                '<td>' + esc(moneyS(r.netsales)) + '</td>' +
                '<td>' + esc(moneyS(r.netcost)) + '</td>' +
+               '<td>' + esc(moneyS(r.expenses)) + '</td>' +
                '<td>' + esc(moneyS(r.profit)) + '</td>' +
                '<td>' + esc(fmtInt(r.currentstock)) + '</td>' +
                '<td>' + esc(moneyS(r.stockvalue)) + '</td>' +
@@ -1797,19 +1897,23 @@ $n         = dt_n();
       var title = 'Livestock Report';
       var fname = 'Livestock Report ' + fromRaw + ' to ' + toRaw;
       var top = rangeLine(res) + '\n' + filterLine(res);
+      var bottom = 'Gross Profit: ' + moneyS(tt.gross) + ' | Expenses: ' + moneyS(tt.expenses) +
+        ' | Cost of Out Animals: ' + moneyS(tt.outcost) + ' | Net Profit: ' + moneyS(tt.profit) +
+        ' | Capitalized Costs (not deducted): ' + moneyS(tt.capitalized) + '\n' + NOTE;
 
-      // DataTables Buttons exports one footer row: the Total row goes in the body, the footer carries the profit line
+      // DataTables Buttons exports one footer row: the Total row goes in the body, the footer carries the net profit line
       var exportOptions = {
         customizeData: function (data) {
           var n = data.header.length, r1 = [], r2 = [];
           for (var q = 0; q < n; q++) { r1.push(''); r2.push(''); }
           r1[1] = 'Total';
-          r1[4] = fmtInt(tt.boughtqty);    r1[5] = moneyS(tt.boughtcost);
-          r1[6] = fmtInt(tt.soldqty);      r1[7] = fmtInt(tt.retqty);
+          r1[2] = fmtInt(tt.boughtqty);    r1[3] = moneyS(tt.boughtcost);
+          r1[4] = fmtInt(tt.bornqty);      r1[5] = fmtInt(tt.otherinqty);
+          r1[6] = fmtInt(tt.outqty);       r1[7] = fmtInt(tt.netqty);
           r1[8] = moneyS(tt.netsales);     r1[9] = moneyS(tt.netcost);
-          r1[10] = moneyS(tt.profit);
-          r1[11] = fmtInt(tt.currentstock); r1[12] = moneyS(tt.stockvalue);
-          r2[9] = 'Total Profit:'; r2[10] = moneyS(tt.profit);
+          r1[10] = moneyS(tt.expenses);    r1[11] = moneyS(tt.profit);
+          r1[12] = fmtInt(tt.currentstock); r1[13] = moneyS(tt.stockvalue);
+          r2[10] = 'Net Profit:'; r2[11] = moneyS(tt.profit);
           data.body.push(r1);
           data.footer = r2;
         }
@@ -1820,13 +1924,13 @@ $n         = dt_n();
         paging: false, searching: false, ordering: false, info: false, autoWidth: false,
         dom: 'B',
         buttons: [
-          $.extend({}, base, { extend: 'copyHtml5',  text: '<i class="fas fa-copy"></i> Copy', title: '' }),
-          $.extend({}, base, { extend: 'csvHtml5',   text: '<i class="fas fa-file-csv"></i> CSV', messageTop: top }),
-          $.extend({}, base, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel', messageTop: top }),
+          $.extend({}, base, { extend: 'copyHtml5',  text: '<i class="fas fa-copy"></i> Copy', title: '', messageBottom: bottom }),
+          $.extend({}, base, { extend: 'csvHtml5',   text: '<i class="fas fa-file-csv"></i> CSV', messageTop: top, messageBottom: bottom }),
+          $.extend({}, base, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel"></i> Excel', messageTop: top, messageBottom: bottom }),
           $.extend({}, base, {
             extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf"></i> PDF',
             orientation: 'landscape', pageSize: 'A4',
-            messageTop: top,
+            messageTop: top, messageBottom: bottom,
             customize: function (doc) {
               doc.defaultStyle.fontSize = 7;
               doc.pageMargins = [20, 20, 20, 20];
@@ -1834,9 +1938,10 @@ $n         = dt_n();
               var tbl = null;
               $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
               if (!tbl) { return; }
-              tbl.widths = [16, '*', 52, 42, 36, 56, 36, 40, 56, 56, 56, 34, 58];
+              // A4 landscape = 802 pt usable: 14 columns, Livestock takes the rest
+              tbl.widths = [14, '*', 30, 58, 26, 32, 26, 32, 62, 58, 58, 62, 30, 62];
               $.each(tbl.body, function (ri, row) {
-                for (var ci = 4; ci <= 12; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
+                for (var ci = 2; ci <= 13; ci++) { if (row[ci]) { row[ci].alignment = 'right'; } }
                 if (ri >= tbl.body.length - 2) {
                   $.each(row, function (_, cell) { if (cell) { cell.bold = true; } });
                 }

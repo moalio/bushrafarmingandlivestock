@@ -334,10 +334,10 @@ function dt_icon(string $name): string
     static $paths = [
         'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
         'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
-        'farms'      => '<path d="M3 21h18"/><path d="M5 21V10l7-6 7 6v11"/><path d="M9 21v-6h6v6"/><line x1="9" y1="11" x2="15" y2="11"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
         'products'   => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
         'people'     => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
-        'workspace'  => '<rect x="2" y="7" width="20" height="14" rx="2" ry="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
         'users'      => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
         'accounting' => '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
         'reports'    => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
@@ -1469,10 +1469,12 @@ $allNavigation = [
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
         ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],  // CHECK submenu id
     ]],
-    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'tasks.php', 'subs' => [
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
+    /* OLD Workspace submenu (not used)
         ['label' => 'Tasks',     'page' => 'tasks.php',     'submenu' => 1],        // CHECK page names (menu 14 has submenus 1 and 2 in `permissions`)
         ['label' => 'Documents', 'page' => 'documents.php', 'submenu' => 2],
     ]],
+    */
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -1483,8 +1485,9 @@ $allNavigation = [
         ['label' => "Owner's Equity",    'page' => 'equity.php',          'submenu' => 6],
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
-        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11], // CHECK submenu id
+        // Investments is listed after General Journal
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',       'page' => 'salesreport.php',           'submenu' => 1],
@@ -1505,13 +1508,15 @@ $allNavigation = [
         ['label' => 'Account Transfer',   'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',           'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',             'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php',     'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',           'submenu' => 25],
         ['label' => 'Trial Balance',      'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',   'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',   'page' => 'equitystatement.php',       'submenu' => 18],
         ['label' => 'Balance Sheet',      'page' => 'balancesheet.php',          'submenu' => 19],
         ['label' => 'Cash Flow',          'page' => 'cashflow.php',              'submenu' => 20],
-        ['label' => 'Investments Report', 'page' => 'investmentsreport.php',     'submenu' => 24], // CHECK page name
-        ['label' => 'Farms Report',       'page' => 'farmsreport.php',           'submenu' => 25], // CHECK page name
+        // Investments Report is listed above Trial Balance
+        // Farms Report is listed above Trial Balance
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];

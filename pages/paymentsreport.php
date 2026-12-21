@@ -7,33 +7,36 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Payments Report (sidebar > Reports > Payments).
  *
- * One page, one AJAX action (POST, JSON): report. A filter card holds From, To, Supplier (empty = all),
- * Account (empty = all) and a Find button. The report builds itself on DOM ready with the defaults (first day
- * of the month to today) and again on Find (form submit, Enter works); changing a select alone does not reload.
- * The report is a company header and one row per payment (#, Date, Payment, Supplier, Purchase, Account,
- * Amount) with a Total row at the end of the table, a DataTables Buttons export bar (all rows plus a final
- * Total row) and a Print button. The page is read-only: it performs no INSERT, UPDATE or DELETE and writes
- * no activity row.
+ * Mirror of pages/payments.php. One page, one AJAX action (POST, JSON): report.
+ * Filter card: From, To, Paid To (empty = all: Supplier / Customer / Lender), Name (the person of the chosen
+ * type, empty = all), Paid From account (empty = all) and a Find button. The report builds itself on DOM ready
+ * with the defaults (first day of the month to today) and again on Find (form submit, Enter works).
  *
- * Payments = money paid to SUPPLIERS after the purchase (rows of the payments table), exactly as in
- * pages/payments.php. The money paid at purchase time (purchases.paidamount) is not part of this report and
- * the purchases table is never read. Payments without a purchase (advance payments) are listed too.
- * The joins are many-to-one only (suppliers, accounts), so no row is multiplied; the total is added as
- * integer cents (dt_cents), so there is no float drift.
+ * The report is a company header and one row per payment:
+ *   #, Date, Payment, Paid To, Name, Purchase, Paid From (Credit), Debit Account, Amount
+ * with a Total row at the end of the table, a DataTables Buttons export bar (all rows plus the Total row)
+ * and a Print button. The page is read-only: no INSERT, UPDATE or DELETE and no activity row.
  *
- * LOGIN REQUIRED: anonymous = login.php; needs Reports > Payments permission (8-11), also for the report action.
- * When login returns, call dt_require_permission for Reports > Payments (menu 8, submenu 11, key "8-11")
- * right after the "NO LOGIN" marker in the request flow below, for the page (including the supplier and
- * account lists rendered on GET) and for the report action.
+ * Payments = money going OUT after the purchase (rows of the payments table), exactly as in pages/payments.php:
+ *   Supplier (purchaseid optional), Customer (older rows; refunds of credit balances) and Lender (loan repayments).
+ * The money paid at purchase time (purchases.paidamount) is NOT part of this report; the purchases table is never read.
+ * The Debit Account is the saved one (payments.debitaccountid) or, for old payments, the one read back from the
+ * journal entry (the journal line with skipbalance = 0), the same rule as pages/payments.php.
+ * Joins are many-to-one only, so no row is multiplied; the total is added as integer minor units (no float drift).
+ *
+ * REQUIRES the schema change of pages/payments.php (columns paidto, customerid, lenderid, debitaccountid).
+ * While it is missing, this page tells the user to open Payments and run the shown SQL.
+ *
+ * LOGIN REQUIRED: dt_require_login() and dt_require_permission(8, 11) (Reports > Payments), also for the report action.
  * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
 
-require_once __DIR__ . '/../db.php';
-
 if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
+    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only (before db.php sends headers)
 }
+
+require_once __DIR__ . '/../db.php';
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
@@ -42,10 +45,15 @@ if (!defined('DT_ALLOW_CDN')) {
 /** Maximum number of payment rows one report may return. */
 const DT_MAX_ROWS = 10000;
 
+/** Who a payment can be paid to (same list as the Payments page, Customer kept for older rows). */
+const DT_PARTY_TYPES = ['Supplier', 'Customer', 'Lender'];
+
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
 
-/** Company block of the report header. No source table exists: fill these in (empty hides the line). */
+const DT_JOURNAL_SOURCE = 'payment'; // journalentries.sourcetype used by pages/payments.php
+
+/** Company block fallbacks (used when the companyprofile table has no value; empty hides the line). */
 const DT_COMPANY_ADDRESS = '';
 const DT_COMPANY_PHONE   = '';
 
@@ -310,22 +318,58 @@ function dt_find_logo(string $preferred): string
 function dt_icon(string $name): string
 {
     static $paths = [
-        'home'       => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
-        'livestock'  => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
-        'products'   => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
-        'people'     => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
-        'users'      => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
-        'accounting' => '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
-        'reports'    => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
-        'settings'   => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
-        'activities' => '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
-        'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
-        'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
-        'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'home'        => '<path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/>',
+        'livestock'   => '<circle cx="5" cy="10" r="2"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="5" r="2"/><circle cx="19" cy="10" r="2"/><path d="M12 11c-3 0-6 3.5-6 6.5 0 2 1.5 2.5 3 2s2-.7 3-.7 2 .7 3 .7 3-.5 3-2.5c0-3-3-6-6-6z"/>',
+        'products'    => '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
+        'people'      => '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+        'users'       => '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
+        'accounting'  => '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
+        'reports'     => '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+        'settings'    => '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+        'activities'  => '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+        'menu'        => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
+        'logout'      => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+        'caret'       => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'       => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'   => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+        'investments' => '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
         . ($paths[$name] ?? '') . '</svg>';
+}
+
+/**
+ * Keep only the sidebar entries the signed-in user may open.
+ * A group is kept when at least one of its submenu links is allowed.
+ *
+ * @param list<array<string,mixed>> $menu Sidebar definition.
+ *
+ * @return list<array<string,mixed>> Allowed entries.
+ */
+function dt_filter_navigation(array $menu): array
+{
+    $allowed = [];
+
+    foreach ($menu as $item) {
+        if ($item['subs'] === []) {
+            if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
+                $allowed[] = $item;
+            }
+            continue;
+        }
+
+        $subs = array_values(array_filter(
+            $item['subs'],
+            static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
+        ));
+        if ($subs !== []) {
+            $item['subs'] = $subs;
+            $allowed[]    = $item;
+        }
+    }
+
+    return $allowed;
 }
 
 /**
@@ -364,15 +408,26 @@ function dt_company_html(string $name, string $address, string $phone, string $l
  * ============================================================== */
 
 /**
- * Convert an amount (number or decimal text) to integer cents, so sums are added without float drift.
+ * Convert a database amount text (optional sign, digits, optional dot) to signed minor units (cents). No float involved.
  *
- * @param mixed $value Amount.
+ * @param string $raw Amount text such as "1234.50" or "-3.1".
  *
- * @return int Cents.
+ * @return int Signed minor units.
  */
-function dt_cents(mixed $value): int
+function dt_sum_to_minor(string $raw): int
 {
-    return (int)round((float)$value * 100);
+    $raw = trim($raw);
+    if ($raw === '') {
+        return 0;
+    }
+    $neg   = $raw[0] === '-';
+    $raw   = ltrim($raw, '+-');
+    $parts = explode('.', $raw, 2);
+    $int   = preg_match('/^\d+$/', $parts[0]) === 1 ? (int)$parts[0] : 0;
+    $frac  = substr(str_pad(preg_match('/^\d+$/', $parts[1] ?? '') === 1 ? $parts[1] : '', 2, '0'), 0, 2);
+    $minor = $int * 100 + (int)$frac;
+
+    return $neg ? -$minor : $minor;
 }
 
 /**
@@ -391,25 +446,108 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Suppliers for the filter (preloaded by PHP, no AJAX): those with at least one payment, ordered by name.
+ * Table and key column of a party type.
  *
- * @param PDO $pdo Connection.
+ * @param string $type Supplier | Customer | Lender.
  *
- * @return array<int,array<string,mixed>> Rows with supplierid and name.
+ * @return array{0:string,1:string} [table, id column].
  */
-function dt_suppliers(PDO $pdo): array
+function dt_party_table(string $type): array
 {
-    return dt_q(
-        $pdo,
-        'SELECT s.supplierid, s.name
-           FROM suppliers s
-          WHERE EXISTS (SELECT 1 FROM payments p WHERE p.supplierid = s.supplierid)
-       ORDER BY s.name ASC, s.supplierid ASC'
-    )->fetchAll();
+    return match ($type) {
+        'Customer' => ['customers', 'customerid'],
+        'Lender'   => ['lenders', 'lenderid'],
+        default    => ['suppliers', 'supplierid'],
+    };
 }
 
 /**
- * Accounts for the filter (preloaded by PHP, no AJAX): those with at least one payment, any status
+ * Whether the payments table already has the columns of the new Payments page.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return bool True when ready.
+ */
+function dt_schema_ready(PDO $pdo): bool
+{
+    try {
+        dt_q($pdo, 'SELECT paidto, customerid, lenderid, debitaccountid FROM payments LIMIT 0');
+
+        return true;
+    } catch (PDOException $e) {
+        if ($e->getCode() === '42S22') {
+            return false;
+        }
+        throw $e;
+    }
+}
+
+/**
+ * Company profile for the report header: companyprofile first, the constants as fallback.
+ * A missing table or column falls back to the defaults.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array{name:string,phone:string,address:string} Profile.
+ */
+function dt_company_profile(PDO $pdo): array
+{
+    $co = ['name' => 'Bushra Farming and Livestock', 'phone' => DT_COMPANY_PHONE, 'address' => DT_COMPANY_ADDRESS];
+    try {
+        $r = dt_q($pdo, 'SELECT companyname, phone, address FROM companyprofile ORDER BY companyprofileid ASC LIMIT 1')->fetch();
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[paymentsreport company] ' . dt_describe_throwable($e));
+
+        return $co;
+    }
+    if (is_array($r)) {
+        foreach (['name' => 'companyname', 'phone' => 'phone', 'address' => 'address'] as $key => $col) {
+            $v = trim((string)($r[$col] ?? ''));
+            if ($v !== '') {
+                $co[$key] = $v;
+            }
+        }
+    }
+
+    return $co;
+}
+
+/**
+ * People of each type for the filter (preloaded by PHP, no AJAX): only those with at least one payment, ordered by name.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<string,list<array{id:int,name:string}>> People per type.
+ */
+function dt_parties(PDO $pdo): array
+{
+    $out = [];
+    foreach (DT_PARTY_TYPES as $type) {
+        [$table, $col] = dt_party_table($type);
+        $rows = dt_q(
+            $pdo,
+            "SELECT t.`{$col}` AS id, t.name
+               FROM `{$table}` t
+              WHERE EXISTS (SELECT 1 FROM payments p WHERE p.paidto = :type AND p.`{$col}` = t.`{$col}`)
+           ORDER BY t.name ASC, t.`{$col}` ASC",
+            ['type' => $type]
+        )->fetchAll();
+
+        $list = [];
+        foreach ($rows as $r) {
+            $list[] = ['id' => (int)$r['id'], 'name' => (string)$r['name']];
+        }
+        $out[$type] = $list;
+    }
+
+    return $out;
+}
+
+/**
+ * Paid From accounts for the filter (preloaded by PHP, no AJAX): those with at least one payment, any status
  * (an OFF account still shows its old payments), sorted naturally by code.
  *
  * @param PDO $pdo Connection.
@@ -430,17 +568,17 @@ function dt_accounts(PDO $pdo): array
 }
 
 /**
- * Payments report: the payments of a date range, optionally of one supplier and one account, and the total.
+ * Payments report: the payments of a date range, optionally of one type, one person and one Paid From account, and the total.
  *
- * One query: payments JOINed to suppliers and LEFT JOINed to accounts (many-to-one only), so no row is
- * multiplied and there is no N+1. The optional filters are appended with bound parameters (each name used
- * once per statement). The total is the sum of the integer cent values of the returned rows.
+ * One query: payments LEFT JOINed to suppliers, customers, lenders and accounts (many-to-one only) and to the debit
+ * account (the saved one, or for old payments the journal line with skipbalance = 0), so no row is multiplied and
+ * there is no N+1. Optional filters use bound parameters (each name used once). The total is the sum of integer cents.
  *
  * @param PDO $pdo Connection.
  *
  * @return array<string,mixed> Payload.
  *
- * @throws DtFail On invalid input, an unknown supplier or account, or too many rows.
+ * @throws DtFail On invalid input, an unknown person or account, or too many rows.
  */
 function dt_act_report(PDO $pdo): array
 {
@@ -453,23 +591,33 @@ function dt_act_report(PDO $pdo): array
         throw new DtFail('The start date cannot be after the end date.');
     }
 
-    // Optional filter: one supplier ('' or '0' = all suppliers).
-    $supRaw       = trim((string)($_POST['SupplierId'] ?? ''));
-    $supplierId   = 0;
-    $supplierName = '';
-    if ($supRaw !== '' && $supRaw !== '0') {
-        if (!ctype_digit($supRaw)) {
-            throw new DtFail('The selected supplier does not exist.');
-        }
-        $supplierId = (int)$supRaw;
-        $found      = dt_q($pdo, 'SELECT supplierid, name FROM suppliers WHERE supplierid = :id', ['id' => $supplierId])->fetch();
-        if (!is_array($found)) {
-            throw new DtFail('The selected supplier does not exist.');
-        }
-        $supplierName = (string)($found['name'] ?? '');
+    // Optional filter: who the money was paid to ('' = all types).
+    $type = trim((string)($_POST['PaidTo'] ?? ''));
+    if ($type !== '' && !in_array($type, DT_PARTY_TYPES, true)) {
+        throw new DtFail('Select a valid Paid To value.');
     }
 
-    // Optional filter: one account ('' or '0' = all accounts).
+    // Optional filter: one person of that type ('' or '0' = all).
+    $partyRaw  = trim((string)($_POST['PartyId'] ?? ''));
+    $partyId   = 0;
+    $partyName = '';
+    if ($partyRaw !== '' && $partyRaw !== '0') {
+        if ($type === '') {
+            throw new DtFail('Select Paid To before selecting a name.');
+        }
+        if (!ctype_digit($partyRaw)) {
+            throw new DtFail('The selected ' . strtolower($type) . ' does not exist.');
+        }
+        $partyId       = (int)$partyRaw;
+        [$table, $col] = dt_party_table($type);
+        $found         = dt_q($pdo, "SELECT name FROM `{$table}` WHERE `{$col}` = :id", ['id' => $partyId])->fetch();
+        if (!is_array($found)) {
+            throw new DtFail('The selected ' . strtolower($type) . ' does not exist.');
+        }
+        $partyName = (string)($found['name'] ?? '');
+    }
+
+    // Optional filter: one Paid From account ('' or '0' = all accounts).
     $accRaw       = trim((string)($_POST['AccountId'] ?? ''));
     $accountId    = 0;
     $accountLabel = '';
@@ -485,16 +633,28 @@ function dt_act_report(PDO $pdo): array
         $accountLabel = trim((string)($found['code'] ?? '') . ' ' . (string)($found['accountname'] ?? ''));
     }
 
-    $sql = 'SELECT p.paymentid, p.paymentdate, p.supplierid, s.name AS suppliername, p.purchaseid,
-                   a.code AS accountcode, a.accountname, p.amount
+    $sql = "SELECT p.paymentid, p.paymentdate, p.paidto, p.purchaseid, p.amount,
+                   CASE p.paidto WHEN 'Customer' THEN c.name WHEN 'Lender' THEN l.name ELSE s.name END AS partyname,
+                   a.code AS accountcode, a.accountname,
+                   da.code AS debitcode, da.accountname AS debitaccountname
               FROM payments p
-              JOIN suppliers s ON s.supplierid = p.supplierid
+         LEFT JOIN suppliers s ON s.supplierid = p.supplierid
+         LEFT JOIN customers c ON c.customerid = p.customerid
+         LEFT JOIN lenders l ON l.lenderid = p.lenderid
          LEFT JOIN accounts a ON a.accountid = p.accountid
-             WHERE p.paymentdate >= :df AND p.paymentdate <= :dt';
+         LEFT JOIN journalentries je ON je.sourcetype = '" . DT_JOURNAL_SOURCE . "' AND je.sourceid = p.paymentid
+         LEFT JOIN journallines jl ON jl.journalentryid = je.journalentryid AND jl.skipbalance = 0
+         LEFT JOIN accounts da ON da.accountid = COALESCE(p.debitaccountid, jl.accountid)
+             WHERE p.paymentdate >= :df AND p.paymentdate <= :dt";
     $params = ['df' => $fromRaw, 'dt' => $toRaw];
-    if ($supplierId > 0) {
-        $sql .= ' AND p.supplierid = :sid';
-        $params['sid'] = $supplierId;
+    if ($type !== '') {
+        $sql .= ' AND p.paidto = :pt';
+        $params['pt'] = $type;
+    }
+    if ($partyId > 0) {
+        [, $col] = dt_party_table($type);
+        $sql .= " AND p.`{$col}` = :pid";
+        $params['pid'] = $partyId;
     }
     if ($accountId > 0) {
         $sql .= ' AND p.accountid = :aid';
@@ -505,27 +665,30 @@ function dt_act_report(PDO $pdo): array
     $list = dt_q($pdo, $sql, $params)->fetchAll();
 
     if (count($list) > DT_MAX_ROWS) {
-        throw new DtFail('Too many rows. Please narrow the dates or select a single supplier.');
+        throw new DtFail('Too many rows. Please narrow the dates or select a single person.');
     }
 
     // Each row amount = cents / 100; the total is the sum of the cent values.
     $rows       = [];
     $totalCents = 0;
     foreach ($list as $r) {
-        $cents       = dt_cents($r['amount']);
+        $cents       = dt_sum_to_minor((string)$r['amount']);
         $totalCents += $cents;
 
         $rows[] = [
             'date'     => substr((string)($r['paymentdate'] ?? ''), 0, 10),
             'payment'  => (int)$r['paymentid'],
-            'supplier' => (string)($r['suppliername'] ?? ''),
+            'paidto'   => (string)($r['paidto'] ?? 'Supplier'),
+            'name'     => (string)($r['partyname'] ?? ''),
             'purchase' => $r['purchaseid'] !== null ? (int)$r['purchaseid'] : null,
             'account'  => trim((string)($r['accountcode'] ?? '') . ' ' . (string)($r['accountname'] ?? '')),
+            'debit'    => trim((string)($r['debitcode'] ?? '') . ' ' . (string)($r['debitaccountname'] ?? '')),
             'amount'   => round($cents / 100, 2),
         ];
     }
 
     $today = date('Y-m-d');
+    $co    = dt_company_profile($pdo);
 
     return [
         'success'  => true,
@@ -535,8 +698,9 @@ function dt_act_report(PDO $pdo): array
         'to'       => date('M d, Y', strtotime($toRaw)),
         'fromymd'  => $fromRaw,
         'toymd'    => $toRaw,
-        'company'  => 'Bushra Farming and Livestock',
-        'supplier' => $supplierName,
+        'company'  => $co['name'],
+        'paidto'   => $type,
+        'party'    => $partyName,
         'account'  => $accountLabel,
         'rows'     => $rows,
         'total'    => round($totalCents / 100, 2),
@@ -566,6 +730,9 @@ function dt_handle_post(): never
         dt_json(dt_fail($e->getMessage()));
     } catch (PDOException $e) {
         dt_log_error('[paymentsreport ' . $action . '] ' . dt_describe_throwable($e));
+        if ($e->getCode() === '42S22') {
+            dt_json(dt_fail('The payments table is missing the new columns. Open Payments and run the shown SQL.'));
+        }
         dt_json(dt_fail('Server error. Please try again.'), 500);
     } catch (Throwable $e) {
         dt_log_error('[paymentsreport ' . $action . '] ' . dt_describe_throwable($e));
@@ -574,7 +741,7 @@ function dt_handle_post(): never
 }
 
 /* ================================================================
- * 4. HTML SHELL (same look as employeesreport.php): CSS, head, topbar, sidebar, footer
+ * 4. HTML SHELL (same look as payments.php): CSS, head, topbar, sidebar, footer
  * ============================================================== */
 
 /**
@@ -728,6 +895,7 @@ body.enlarged .brand-text { display: none; }
 .card-body { padding: 20px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .header-title { font-size: 17px; font-weight: 600; color: var(--brand-primary); }
+.setup-sql { background: var(--surface); border: 1px solid var(--line); padding: 12px; font-size: 13px; white-space: pre-wrap; word-break: break-word; margin: 10px 0 0; }
 
 /* ===== Buttons ===== */
 .btn { border-radius: 0; font-size: 14px; font-weight: 500; }
@@ -747,18 +915,20 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
     border: 1px solid var(--line); border-radius: 0;
 }
 .form-control:focus { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); outline: 0; color: var(--text); }
+.form-control:disabled { background: var(--surface); }
 
 /* ===== Export buttons (DataTables Buttons) ===== */
 .dt-buttons .btn { font-size: 13px; padding: 3px 10px; white-space: nowrap; }
 
 /* ===== Select2 ===== */
 .select2-container { width: 100% !important; }
-.select2-container--bootstrap4 .select2-selection { border-radius: 0; border: 1px solid var(--line); min-height: 34px; background: #ffffff; }
-.select2-container--bootstrap4 .select2-selection--single { height: 34px !important; }
-.select2-container--bootstrap4 .select2-selection--single .select2-selection__rendered { line-height: 32px; color: var(--text); font-size: 15px; }
+.select2-container--bootstrap4 .select2-selection { border-radius: 0; border: 1px solid var(--line); min-height: 38px; background: #ffffff; }
+.select2-container--bootstrap4 .select2-selection--single { height: 38px !important; }
+.select2-container--bootstrap4 .select2-selection--single .select2-selection__rendered { line-height: 36px; color: var(--text); font-size: 15px; }
 .select2-container--bootstrap4 .select2-selection--single .select2-selection__placeholder { color: var(--muted); }
-.select2-container--bootstrap4 .select2-selection--single .select2-selection__arrow { height: 32px; }
+.select2-container--bootstrap4 .select2-selection--single .select2-selection__arrow { height: 36px; }
 .select2-container--bootstrap4 .select2-selection--single .select2-selection__clear { color: var(--muted); }
+.select2-container--bootstrap4.select2-container--disabled .select2-selection { background: var(--surface); }
 .select2-container--bootstrap4.select2-container--focus .select2-selection,
 .select2-container--bootstrap4.select2-container--open .select2-selection { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); }
 .select2-container--bootstrap4 .select2-dropdown { border-radius: 0; border-color: var(--brand-accent); font-size: 14px; }
@@ -816,7 +986,7 @@ function dt_report_css(): string
     return <<<'CSS'
 /* ===== Payments report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 14px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 700px; }
+#dprint .rp-wrap { min-width: 960px; }
 
 #dprint .rp-head {
     display: flex; justify-content: space-between; align-items: flex-end;
@@ -841,15 +1011,17 @@ function dt_report_css(): string
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 #dprint table.rp-table thead th { color: var(--heading); font-weight: 600; background: var(--surface); }
-#dprint table.rp-table th:nth-child(1) { width: 5%; }
-#dprint table.rp-table th:nth-child(2) { width: 12%; }
-#dprint table.rp-table th:nth-child(3) { width: 9%; }
-#dprint table.rp-table th:nth-child(4) { width: 25%; }
-#dprint table.rp-table th:nth-child(5) { width: 11%; }
-#dprint table.rp-table th:nth-child(6) { width: 26%; }
-#dprint table.rp-table th:nth-child(7) { width: 12%; }
-#dprint table.rp-table th:nth-child(7),
-#dprint table.rp-table td:nth-child(7) { text-align: right; }
+#dprint table.rp-table th:nth-child(1) { width: 4%; }
+#dprint table.rp-table th:nth-child(2) { width: 9%; }
+#dprint table.rp-table th:nth-child(3) { width: 7%; }
+#dprint table.rp-table th:nth-child(4) { width: 8%; }
+#dprint table.rp-table th:nth-child(5) { width: 17%; }
+#dprint table.rp-table th:nth-child(6) { width: 7%; }
+#dprint table.rp-table th:nth-child(7) { width: 18%; }
+#dprint table.rp-table th:nth-child(8) { width: 18%; }
+#dprint table.rp-table th:nth-child(9) { width: 12%; }
+#dprint table.rp-table th:nth-child(9),
+#dprint table.rp-table td:nth-child(9) { text-align: right; }
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.tot td { color: var(--heading); font-weight: 600; }
 
@@ -858,7 +1030,7 @@ function dt_report_css(): string
 #exportBar .dt-buttons { display: flex; flex-wrap: wrap; justify-content: center; }
 
 /* ===== Print ===== */
-@page { size: A4 portrait; margin: 8mm; }
+@page { size: A4 landscape; margin: 8mm; }
 @media print {
     * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     html, body { background: #ffffff !important; min-height: 0; overflow: visible; }
@@ -1022,16 +1194,36 @@ function dt_render_close(): void
  * ============================================================== */
 
 /**
- * Filter card and report card.
- *
- * @param array<int,array<string,mixed>> $suppliers Rows with supplierid and name.
- * @param array<int,array<string,mixed>> $accounts  Rows with accountid, code and accountname.
- * @param string                         $dateFrom  Default From date (Y-m-d).
- * @param string                         $dateTo    Default To date (Y-m-d).
+ * Setup card shown while the payments table still has the old structure.
  *
  * @return void
  */
-function dt_view_payments_report(array $suppliers, array $accounts, string $dateFrom, string $dateTo): void
+function dt_view_setup(): void
+{
+    ?>
+        <div class="row">
+          <div class="col-12 mb-4">
+            <div class="card">
+              <div class="card-body">
+                <h2 class="header-title mb-2">Database update needed</h2>
+                <p class="mb-0">This report reads the new payment columns (<b>paidto</b>, <b>customerid</b>, <b>lenderid</b>, <b>debitaccountid</b>). Open <a href="payments.php"><b>Accounting &gt; Payments</b></a>, run the SQL shown there once in phpMyAdmin, then refresh this page.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+<?php
+}
+
+/**
+ * Filter card and report card.
+ *
+ * @param array<int,array<string,mixed>> $accounts Rows with accountid, code and accountname.
+ * @param string                         $dateFrom Default From date (Y-m-d).
+ * @param string                         $dateTo   Default To date (Y-m-d).
+ *
+ * @return void
+ */
+function dt_view_payments_report(array $accounts, string $dateFrom, string $dateTo): void
 {
     ?>
         <div class="row">
@@ -1052,17 +1244,23 @@ function dt_view_payments_report(array $suppliers, array $accounts, string $date
                       <label for="DateTo">To</label>
                       <input type="date" class="form-control" id="DateTo" name="DateTo" value="<?= dt_e($dateTo) ?>" required>
                     </div>
-                    <div class="form-group col-12 col-md-3">
-                      <label for="SupplierId">Supplier</label>
-                      <select class="form-control" id="SupplierId" name="SupplierId">
-                        <option></option>
-<?php foreach ($suppliers as $sup): ?>
-                        <option value="<?= (int)$sup['supplierid'] ?>"><?= dt_e($sup['name']) ?></option>
+                    <div class="form-group col-12 col-md-2">
+                      <label for="PaidTo">Paid To</label>
+                      <select class="form-control" id="PaidTo" name="PaidTo">
+                        <option value="">All</option>
+<?php foreach (DT_PARTY_TYPES as $t): ?>
+                        <option value="<?= dt_e($t) ?>"><?= dt_e($t) ?></option>
 <?php endforeach; ?>
                       </select>
                     </div>
                     <div class="form-group col-12 col-md-3">
-                      <label for="AccountId">Account</label>
+                      <label for="PartyId">Name</label>
+                      <select class="form-control" id="PartyId" name="PartyId" disabled>
+                        <option></option>
+                      </select>
+                    </div>
+                    <div class="form-group col-12 col-md-3">
+                      <label for="AccountId">Paid From Account</label>
                       <select class="form-control" id="AccountId" name="AccountId">
                         <option></option>
 <?php foreach ($accounts as $acc): ?>
@@ -1070,7 +1268,9 @@ function dt_view_payments_report(array $suppliers, array $accounts, string $date
 <?php endforeach; ?>
                       </select>
                     </div>
-                    <div class="form-group col-12 col-md-2">
+                  </div>
+                  <div class="form-row">
+                    <div class="form-group col-12 col-md-2 mb-0">
                       <button type="submit" class="btn btn-primary btn-block" id="btnFind"><i class="fas fa-search mr-1" aria-hidden="true"></i> Find</button>
                     </div>
                   </div>
@@ -1102,10 +1302,9 @@ function dt_view_payments_report(array $suppliers, array $accounts, string $date
  * ============================================================== */
 
 /* ================================================================
- * NO LOGIN: nothing is checked here for now (no session, no permission).
- * When login returns, call dt_require_permission for Reports > Payments
- * (menu 8, submenu 11, key "8-11") right here: it covers the page (GET, including
- * the supplier and account lists below) and the report action (POST).
+ * LOGIN REQUIRED: anonymous = redirect to login.php (POST = JSON 401);
+ * no permission (Reports > Payments = menu 8, submenu 11) = 403 page (POST = JSON 403).
+ * It covers the page (including the lists rendered on GET) and the report action.
  * ============================================================== */
 
 dt_security_headers();
@@ -1126,11 +1325,23 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 
 /* ---------- GET: collect everything the page needs, then release the session ---------- */
 
+$ready    = false;
+$parties  = ['Supplier' => [], 'Customer' => [], 'Lender' => []];
+$accounts = [];
+$company  = ['name' => 'Bushra Farming and Livestock', 'phone' => DT_COMPANY_PHONE, 'address' => DT_COMPANY_ADDRESS];
 try {
-    $suppliers = dt_suppliers(dt_pdo()); // the GET queries: the suppliers and the accounts of the filter
-    $accounts  = dt_accounts(dt_pdo());
+    $pdo   = dt_pdo();
+    $ready = dt_schema_ready($pdo);
+    if ($ready) {
+        $parties  = dt_parties($pdo);
+        $accounts = dt_accounts($pdo);
+    }
+    $company = dt_company_profile($pdo);
 } catch (Throwable $e) {
     dt_log_error('[paymentsreport view] ' . dt_describe_throwable($e));
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
     http_response_code(500);
     header('Content-Type: text/plain; charset=utf-8');
     echo 'Server error. Please try again.';
@@ -1148,53 +1359,18 @@ $initial     = mb_strtoupper(mb_substr($userName, 0, 1)) ?: 'U';
 $agencyName  = 'Bushra Farming and Livestock';
 $logoutUrl   = '../index.php';
 $logoUrl     = dt_find_logo(DT_LOGO_FILE);
-$companyHtml = dt_company_html($agencyName, DT_COMPANY_ADDRESS, DT_COMPANY_PHONE, $logoUrl);
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
+$companyHtml = dt_company_html($company['name'], $company['address'], $company['phone'], $logoUrl);
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/usersreport.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
+ * Sidebar (same definition and permission ids as pages/payments.php).
+ * ALL pages live flat in pages/, so every link is just a file name.
  *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * @var list<array<string,mixed>> $allNavigation
  */
-if (!function_exists('dt_filter_navigation')) {
-    /**
-     * Keep only the sidebar entries the signed-in user may open (a group stays when one submenu link is allowed).
-     *
-     * @param list<array<string,mixed>> $menu Sidebar definition.
-     *
-     * @return list<array<string,mixed>> Allowed entries.
-     */
-    function dt_filter_navigation(array $menu): array
-    {
-        $allowed = [];
-        foreach ($menu as $item) {
-            if ($item['subs'] === []) {
-                if (dt_has_permission((int)$item['menu'], (int)$item['submenu'])) {
-                    $allowed[] = $item;
-                }
-                continue;
-            }
-            $subs = array_values(array_filter(
-                $item['subs'],
-                static fn (array $sub): bool => dt_has_permission((int)$item['menu'], (int)$sub['submenu'])
-            ));
-            if ($subs !== []) {
-                $item['subs'] = $subs;
-                $allowed[]    = $item;
-            }
-        }
-
-        return $allowed;
-    }
-}
-
-/** Same menu and permission ids as pages/dashboard.php. */
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',    'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
@@ -1202,7 +1378,9 @@ $allNavigation = [
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -1214,31 +1392,34 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
-        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
-        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
-        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
-        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
-        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
-        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
-        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
-        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
-        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
-        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
-        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
-        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
-        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
-        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
-        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
-        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
-        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
-        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
-        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
-        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
-        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
-        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
-        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+        ['label' => 'Sales Report',       'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',    'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',    'page' => 'productsreport.php',        'submenu' => 23],
+        ['label' => 'Livestock',          'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',          'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',          'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',          'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',       'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',              'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts',  'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',           'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',     'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',           'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',        'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',           'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',   'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',           'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',             'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php',     'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',           'submenu' => 25],
+        ['label' => 'Trial Balance',      'page' => 'trialbalance.php',          'submenu' => 22],
+        ['label' => 'Income Statement',   'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',   'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',      'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',          'page' => 'cashflow.php',              'submenu' => 20],
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
@@ -1252,83 +1433,44 @@ $navigation = array_map(
     dt_filter_navigation($allNavigation)
 );
 
-/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
+/** @var list<array{0:string,1:string,2:string,3:int,4:int}> $allUserMenu label, page, icon, menu id, submenu id (top-right menu) */
+$allUserMenu = [
+    ['Users',      'users.php',      'users',      10, 1],
+    ['Activities', 'activities.php', 'activities', 10, 2],
 ];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
-$userMenuAll = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
-
-$userMenuIds = ['users.php' => 1, 'activities.php' => 2];
-$userMenu    = array_values(array_filter(
-    $userMenuAll,
-    static fn (array $m): bool => dt_has_permission(10, $userMenuIds[$m[1]] ?? 0)
+$userMenu = array_values(array_map(
+    static fn (array $m): array => [$m[0], $m[1], $m[2]],
+    array_filter(
+        $allUserMenu,
+        static fn (array $m): bool => dt_has_permission($m[3], $m[4])
+    )
 ));
+
+// Everything that needs the session has been read: release the session lock before rendering.
+if (session_status() === PHP_SESSION_ACTIVE) {
+    session_write_close();
+}
 
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Payments Report', 'heading' => 'Payments Report',
-    'sub' => 'Review the money paid to suppliers after the purchase, by date, supplier and paying account.',
+    'sub' => 'Review the money paid to suppliers, lenders and customers after the purchase, by date, person and paying account.',
 ];
 
 /* ---------- Render ---------- */
 
-if (session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
-
 dt_render_open($page);
-dt_view_payments_report($suppliers, $accounts, $dateFrom, $dateTo);
+if (!$ready) {
+    dt_view_setup();
+    dt_render_close();
+    echo "</body>\n</html>";
+    exit;
+}
+dt_view_payments_report($accounts, $dateFrom, $dateTo);
 dt_render_close();
 
-$cfg       = ['csrf' => $csrf, 'self' => 'paymentsreport.php', 'company' => $companyHtml];
+$cfg       = ['csrf' => $csrf, 'self' => 'paymentsreport.php', 'company' => $companyHtml, 'parties' => $parties];
 $jsonFlags = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
 $n         = dt_n();
 
@@ -1448,6 +1590,7 @@ $n         = dt_n();
     var CFG = <?= json_encode($cfg, $jsonFlags) ?>;
     var CSRF = CFG.csrf;
     var URL_SELF = CFG.self;
+    var PARTIES = CFG.parties;
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
@@ -1465,11 +1608,12 @@ $n         = dt_n();
       return $('<div>').text(s == null ? '' : s).html();
     }
 
-    // POST helper: always sends CSRF, expects JSON
+    // POST helper: always sends CSRF, expects JSON. A 401 means the session ended: go back to the login page.
     function api(data) {
       data.csrf_token = CSRF;
       return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
         .fail(function (xhr) {
+          if (xhr && xhr.status === 401) { window.location.href = '../login.php'; return; }
           var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
           toastr.error(msg);
         });
@@ -1479,6 +1623,8 @@ $n         = dt_n();
 <!-- ===================== Page JavaScript ===================== -->
 <script nonce="<?= $n ?>">
     var reqSeq = 0;
+    var COLS = 9;
+    var HEADERS = '<th>#</th><th>Date</th><th>Payment</th><th>Paid To</th><th>Name</th><th>Purchase</th><th>Paid From (Credit)</th><th>Debit Account</th><th>Amount</th>';
 
     /* ---------- Helpers ---------- */
     // "$1,200.00", "-$25.00" (never "-$0.00")
@@ -1488,40 +1634,74 @@ $n         = dt_n();
       return ((n < 0 && Number(s.replace(/,/g, '')) !== 0) ? '-$' : '$') + s;
     }
 
-    // One data row of the report and of the export table (same 7 columns)
+    // One data row of the report and of the export table (same 9 columns)
     function rowCells(r, i) {
       return '<td>' + (i + 1) + '</td>' +
              '<td>' + esc(r.date) + '</td>' +
              '<td>' + esc('#' + r.payment) + '</td>' +
-             '<td>' + esc(r.supplier) + '</td>' +
+             '<td>' + esc(r.paidto) + '</td>' +
+             '<td>' + esc(r.name) + '</td>' +
              '<td>' + (r.purchase ? esc('#' + r.purchase) : '-') + '</td>' +
              '<td>' + esc(r.account) + '</td>' +
+             '<td>' + (r.debit ? esc(r.debit) : '-') + '</td>' +
              '<td>' + esc(money(r.amount)) + '</td>';
     }
 
-    // Cells of the Total row: "Total" in Supplier, the total in Amount
+    // Cells of the Total row: "Total" in Name, the total in Amount
     function totalCells(total) {
-      return '<td></td><td></td><td></td>' +
+      return '<td></td><td></td><td></td><td></td>' +
              '<td>Total</td>' +
-             '<td></td><td></td>' +
+             '<td></td><td></td><td></td>' +
              '<td>' + esc(money(total)) + '</td>';
     }
 
-    /* ---------- Selects (Select2, options preloaded by PHP, search enabled) ---------- */
-    $('#SupplierId').select2({
+    /* ---------- Selects ---------- */
+    $('#AccountId').select2({
       theme: 'bootstrap4',
       width: '100%',
-      placeholder: 'Select Supplier',
+      placeholder: 'All accounts',
       allowClear: true,
       minimumResultsForSearch: 0
     });
 
-    $('#AccountId').select2({
+    $('#PartyId').select2({
       theme: 'bootstrap4',
       width: '100%',
-      placeholder: 'Select Account',
+      placeholder: 'Select Paid To first',
       allowClear: true,
       minimumResultsForSearch: 0
+    });
+
+    // The Name list follows Paid To (people with at least one payment of that type); "All" disables it.
+    function fillParties() {
+      var type = $('#PaidTo').val();
+      var $p   = $('#PartyId');
+      $p.empty().append('<option></option>');
+      if (!type) {
+        $p.prop('disabled', true).val(null).trigger('change');
+        $p.data('select2').selection.$selection.find('.select2-selection__placeholder').text('Select Paid To first');
+        return;
+      }
+      $.each(PARTIES[type] || [], function (i, r) { $p.append($('<option>').val(String(r.id)).text(r.name)); });
+      $p.prop('disabled', false).val(null).trigger('change');
+      $p.select2('destroy').select2({
+        theme: 'bootstrap4', width: '100%', placeholder: 'All ' + type.toLowerCase() + 's', allowClear: true, minimumResultsForSearch: 0
+      });
+    }
+
+    $('#PaidTo').on('change', function () {
+      var type = $(this).val();
+      var $p   = $('#PartyId');
+      $p.select2('destroy');
+      $p.empty().append('<option></option>');
+      if (type) {
+        $.each(PARTIES[type] || [], function (i, r) { $p.append($('<option>').val(String(r.id)).text(r.name)); });
+      }
+      $p.prop('disabled', !type).select2({
+        theme: 'bootstrap4', width: '100%', allowClear: true, minimumResultsForSearch: 0,
+        placeholder: type ? 'All ' + type.toLowerCase() + 's' : 'Select Paid To first'
+      });
+      $p.val(null).trigger('change');
     });
 
     /* ---------- Report (printable block) ---------- */
@@ -1535,17 +1715,15 @@ $n         = dt_n();
                '<div class="rp-title">Payments Report</div>' +
                '<div class="rp-dates"><b>Print Date:</b> ' + esc(res.date) + '</div>' +
                '<div class="rp-dates"><b>From:</b> ' + esc(res.from) + ' <b>To:</b> ' + esc(res.to) + '</div>' +
-               (res.supplier ? '<div class="rp-dates"><b>Supplier:</b> ' + esc(res.supplier) + '</div>' : '') +
-               (res.account ? '<div class="rp-dates"><b>Account:</b> ' + esc(res.account) + '</div>' : '') +
+               (res.paidto ? '<div class="rp-dates"><b>Paid To:</b> ' + esc(res.paidto) + (res.party ? ' - ' + esc(res.party) : '') + '</div>' : '') +
+               (res.account ? '<div class="rp-dates"><b>Paid From:</b> ' + esc(res.account) + '</div>' : '') +
              '</div>' +
            '</div>';
 
-      h += '<table class="rp-table"><thead><tr>' +
-             '<th>#</th><th>Date</th><th>Payment</th><th>Supplier</th><th>Purchase</th><th>Account</th><th>Amount</th>' +
-           '</tr></thead><tbody>';
+      h += '<table class="rp-table"><thead><tr>' + HEADERS + '</tr></thead><tbody>';
 
       if (res.rows.length === 0) {
-        h += '<tr><td colspan="7" class="rp-empty">No payments found.</td></tr>';
+        h += '<tr><td colspan="' + COLS + '" class="rp-empty">No payments found.</td></tr>';
       }
       for (var i = 0; i < res.rows.length; i++) {
         h += '<tr>' + rowCells(res.rows[i], i) + '</tr>';
@@ -1560,9 +1738,7 @@ $n         = dt_n();
       if ($.fn.DataTable.isDataTable('#tblExport')) { $('#tblExport').DataTable().destroy(); }
       $('#exportBar').empty();
 
-      var t = '<table id="tblExport"><thead><tr>' +
-                '<th>#</th><th>Date</th><th>Payment</th><th>Supplier</th><th>Purchase</th><th>Account</th><th>Amount</th>' +
-              '</tr></thead><tbody>';
+      var t = '<table id="tblExport"><thead><tr>' + HEADERS + '</tr></thead><tbody>';
       for (var i = 0; i < res.rows.length; i++) {
         t += '<tr>' + rowCells(res.rows[i], i) + '</tr>';
       }
@@ -1572,7 +1748,8 @@ $n         = dt_n();
 
       var title = 'Payments Report';
       var fname = ('Payments Report ' + res.fromymd + ' to ' + res.toymd +
-                   (res.supplier ? ' ' + res.supplier : '') + (res.account ? ' ' + res.account : '')).replace(/[\\\/:*?"<>|]/g, '-');
+                   (res.paidto ? ' ' + res.paidto : '') + (res.party ? ' ' + res.party : '') +
+                   (res.account ? ' ' + res.account : '')).replace(/[\\\/:*?"<>|]/g, '-');
       var base  = { className: 'btn btn-secondary btn-sm', title: title, filename: fname, footer: false };
 
       var dt = $('#tblExport').DataTable({
@@ -1584,18 +1761,19 @@ $n         = dt_n();
           $.extend({}, base, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel" aria-hidden="true"></i> Excel' }),
           $.extend({}, base, {
             extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf" aria-hidden="true"></i> PDF',
-            orientation: 'portrait', pageSize: 'A4',
+            orientation: 'landscape', pageSize: 'A4',
             messageTop: res.company + ' | Print Date: ' + res.date + ' | From: ' + res.from + ' To: ' + res.to +
-                        (res.supplier ? ' | Supplier: ' + res.supplier : '') + (res.account ? ' | Account: ' + res.account : ''),
+                        (res.paidto ? ' | Paid To: ' + res.paidto + (res.party ? ' - ' + res.party : '') : '') +
+                        (res.account ? ' | Paid From: ' + res.account : ''),
             customize: function (doc) {
               doc.defaultStyle.fontSize = 9;
               if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 9; }
               var tbl = null;
               $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
               if (!tbl) { return; }
-              tbl.widths = [20, 55, 45, '*', 50, 100, 65];
+              tbl.widths = [22, 52, 44, 50, '*', 44, 110, 110, 62];
               $.each(tbl.body, function (_, row) {
-                if (row[6]) { row[6].alignment = 'right'; } // Amount column: header, rows and Total row
+                if (row[8]) { row[8].alignment = 'right'; } // Amount column: header, rows and Total row
               });
             }
           }),
@@ -1635,7 +1813,8 @@ $n         = dt_n();
         action: 'report',
         DateFrom: from,
         DateTo: to,
-        SupplierId: $('#SupplierId').val() || '',
+        PaidTo: $('#PaidTo').val() || '',
+        PartyId: $('#PartyId').val() || '',
         AccountId: $('#AccountId').val() || ''
       }).done(function (res) {
         if (seq !== reqSeq) { return; } // a newer request is running

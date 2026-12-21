@@ -80,6 +80,8 @@ const DT_BALANCE_SOURCES = [
     ['accounttransfers', 'fromaccountid', -1],
     ['expenses', 'paidfromaccountid', -1],
     ['salerefunds', 'accountid', -1],
+    ['customerdeposits', 'accountid', 1],
+    ['customerdepositrefunds', 'accountid', -1],
 ];
 
 /** Business-rule failure: message is shown to the user (the transaction is rolled back by the caller). */
@@ -1001,6 +1003,58 @@ function dt_build_balances_v3(PDO $pdo): array
  * @throws PDOException On a database error other than a missing table or column.
  */
 function dt_build_journal(PDO $pdo): array
+{
+    $out   = [];
+    $blank = ['debit' => 0.0, 'credit' => 0.0, 'net' => 0.0];
+
+    try {
+        $rows = dt_q(
+            $pdo,
+            "SELECT l.accountid, SUM(l.debit) AS d, SUM(l.credit) AS c
+               FROM journallines l
+               JOIN journalentries e ON e.journalentryid = l.journalentryid
+              WHERE l.skipbalance = 0 OR e.sourcetype = 'livestockexpense'
+           GROUP BY l.accountid"
+        )->fetchAll();
+        foreach ($rows as $r) {
+            $out[(int)$r['accountid']] = ['debit' => round((float)$r['d'], 2), 'credit' => round((float)$r['c'], 2), 'net' => 0.0];
+        }
+    } catch (PDOException $e) {
+        if (!in_array($e->getCode(), ['42S02', '42S22'], true)) {
+            throw $e;
+        }
+        dt_log_error('[accounts journal] skipped journallines: ' . dt_describe_throwable($e));
+    }
+
+    foreach (DT_BALANCE_SOURCES as [$table, $column, $sign]) {
+        try {
+            $rows = dt_q(
+                $pdo,
+                "SELECT `{$column}` AS accountid, SUM(amount) AS total FROM `{$table}` WHERE `{$column}` IS NOT NULL GROUP BY `{$column}`"
+            )->fetchAll();
+        } catch (PDOException $e) {
+            if (in_array($e->getCode(), ['42S02', '42S22'], true)) {
+                dt_log_error('[accounts movements] skipped ' . $table . '.' . $column . ': ' . dt_describe_throwable($e));
+                continue;
+            }
+            throw $e;
+        }
+        $side = $sign > 0 ? 'debit' : 'credit';
+        foreach ($rows as $r) {
+            $id              = (int)$r['accountid'];
+            $out[$id]      ??= $blank;
+            $out[$id][$side] = round($out[$id][$side] + (float)$r['total'], 2);
+        }
+    }
+
+    foreach ($out as $id => $j) {
+        $out[$id]['net'] = round($j['debit'] - $j['credit'], 2);
+    }
+
+    return $out;
+}
+
+function dt_build_journal_prev(PDO $pdo): array
 {
     $out   = [];
     $blank = ['debit' => 0.0, 'credit' => 0.0, 'net' => 0.0];

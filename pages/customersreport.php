@@ -20,12 +20,16 @@ declare(strict_types=1);
  *
  * Balance of a customer (positive = the customer owes us), as of today:
  *   + invoices.totalamount            (invoicedate <= today)
+ *   + fgsales unpaid part             (saledate <= today)     finished goods sales:
+ *                                     totalamount - discountamount + vatamount - paidamount
  *   - receipts.amount                 (receiptdate <= today, receivedfrom = 'Customer')
  *   - salereturns.totalamount         (returndate <= today)   value of animals returned
  *   + salerefunds.amount              (refunddate <= today)   cash paid back to the customer
  *   - customerdepositusages.amount    (usagedate <= today)    deposit applied to invoices
  * Deposits (customerdeposits) and deposit refunds (customerdepositrefunds) are a separate liability and are
- * NOT part of the balance. Quotations never move money or stock and are not read.
+ * NOT part of the balance. Quotations (quotations, fgquotations) never move money or stock and are not read.
+ * The money paid at the time of a finished goods sale is stored on the sale itself (fgsales.paidamount, no
+ * receipt row), so only the unpaid part of each fgsale is added to the balance.
  *
  * LOGIN REQUIRED: anonymous = redirect to login.php (a POST gets a JSON 401); a signed-in user needs the
  * Reports > Customers permission (menu 8, submenu 4), for the page and for the report action.
@@ -329,6 +333,8 @@ function dt_icon(string $name): string
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -412,8 +418,12 @@ function dt_company_html(string $name, string $address, string $phone, string $l
  * Telephone = customers.companycontact (the main contact of the customer; for a Corporate customer it is the
  * company contact, the representative's own contact is not shown here).
  *
- * Added Date = the earliest of MIN(invoicedate), MIN(receiptdate) and MIN(depositdate) of the customer
- * (customers has no date column). The sentinel 9999-12-31 stands for "no transaction" (sorted last, shown empty).
+ * Added Date = the earliest of MIN(invoicedate), MIN(fgsales.saledate), MIN(receiptdate) and MIN(depositdate)
+ * of the customer (customers has no date column). The sentinel 9999-12-31 stands for "no transaction"
+ * (sorted last, shown empty).
+ *
+ * Finished goods sales (fgsales) are included: only the unpaid part is added to the balance, because the money
+ * paid at sale time is stored on the sale itself and has no receipt row.
  *
  * @param PDO $pdo Connection.
  *
@@ -427,11 +437,13 @@ function dt_act_report(PDO $pdo): array
 
     $sql = "SELECT c.customerid, c.name, c.companycontact, c.address,
                    COALESCE(i.total, 0)  AS inv,
+                   COALESCE(fs.total, 0) AS fgdue,
                    COALESCE(r.total, 0)  AS rec,
                    COALESCE(sr.total, 0) AS ret,
                    COALESCE(rf.total, 0) AS refd,
                    COALESCE(u.total, 0)  AS dep,
                    LEAST(COALESCE(i.firstdate, '9999-12-31'),
+                         COALESCE(fs.firstdate, '9999-12-31'),
                          COALESCE(r.firstdate, '9999-12-31'),
                          COALESCE(d.firstdate, '9999-12-31')) AS sortdate
               FROM customers c
@@ -439,6 +451,12 @@ function dt_act_report(PDO $pdo): array
                       FROM invoices
                      WHERE invoicedate <= :d1
                      GROUP BY customerid) i ON i.customerid = c.customerid
+         LEFT JOIN (SELECT customerid,
+                           SUM(totalamount - discountamount + vatamount - paidamount) AS total,
+                           MIN(saledate) AS firstdate
+                      FROM fgsales
+                     WHERE saledate <= :d7
+                     GROUP BY customerid) fs ON fs.customerid = c.customerid
          LEFT JOIN (SELECT customerid, SUM(amount) AS total, MIN(receiptdate) AS firstdate
                       FROM receipts
                      WHERE receiptdate <= :d2 AND receivedfrom = 'Customer' AND customerid IS NOT NULL
@@ -465,19 +483,23 @@ function dt_act_report(PDO $pdo): array
     $list = dt_q(
         $pdo,
         $sql,
-        ['d1' => $today, 'd2' => $today, 'd3' => $today, 'd4' => $today, 'd5' => $today, 'd6' => $today]
+        ['d1' => $today, 'd2' => $today, 'd3' => $today, 'd4' => $today, 'd5' => $today, 'd6' => $today, 'd7' => $today]
     )->fetchAll();
 
     if (count($list) > DT_MAX_ROWS) {
         throw new DtFail('Too many rows.');
     }
 
-    // Balance = invoices - receipts - returns + refunds - deposit usages (positive = the customer owes us).
+    // Balance = invoices + finished goods sales (unpaid part) - receipts - returns + refunds - deposit usages
+    // (positive = the customer owes us).
     // Total = the sum of the (rounded) balances of the returned rows, so the footer equals the column.
     $rows  = [];
     $total = 0.0;
     foreach ($list as $r) {
-        $balance = round((float)$r['inv'] - (float)$r['rec'] - (float)$r['ret'] + (float)$r['refd'] - (float)$r['dep'], 2);
+        $balance = round(
+            (float)$r['inv'] + (float)$r['fgdue'] - (float)$r['rec'] - (float)$r['ret'] + (float)$r['refd'] - (float)$r['dep'],
+            2
+        );
         $total  += $balance;
         $added   = substr((string)($r['sortdate'] ?? ''), 0, 10);
         $rows[]  = [
@@ -1045,6 +1067,7 @@ $companyHtml = dt_company_html($agencyName, DT_COMPANY_ADDRESS, DT_COMPANY_PHONE
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',    'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
@@ -1052,7 +1075,9 @@ $allNavigation = [
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -1064,6 +1089,7 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
@@ -1084,6 +1110,8 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php', 'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',       'submenu' => 25],
         ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],

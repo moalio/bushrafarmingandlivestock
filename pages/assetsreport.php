@@ -8,12 +8,16 @@ declare(strict_types=1);
  * Bushra Farming and Livestock: Assets Report (sidebar > Reports > Assets).
  *
  * One page, one AJAX action (POST, JSON): report. A filter card holds From, To, Type (empty = all),
- * Asset (empty = all) and a Find button. The report builds itself on DOM ready with the defaults (first day
- * of the month to today) and again on Find (form submit, Enter works); changing a select alone does not reload.
- * The report is a company header and one row per asset (#, Date, Asset, Name, Type, Amount, Adjusted,
- * Remaining) with a Total row at the end of the table, a DataTables Buttons export bar (all rows plus a final
- * Total row) and a Print button. The page is read-only: it performs no INSERT, UPDATE or DELETE and writes
- * no activity row.
+ * Class (empty = all), Asset (empty = all) and a Find button. The report builds itself on DOM ready with the
+ * defaults (first day of the month to today) and again on Find (form submit, Enter works); changing a select
+ * alone does not reload. The report is a company header and one row per asset
+ * (#, Date, Asset, Name, Type, Class, Amount, Adjusted, Remaining) with a Total row at the end of the table,
+ * a DataTables Buttons export bar (all rows plus a final Total row) and a Print button.
+ * The page is read-only: it performs no INSERT, UPDATE or DELETE and writes no activity row.
+ *
+ * Asset type is free text in assets.php (Equipment, Supply, Guri...), so the Type filter lists the DISTINCT types
+ * found in the assets table and the posted type is validated against them. Asset class (Current | Fixed) is the
+ * accounting class used by the balance sheet and is independent of the type.
  *
  * The date range applies to the asset date (assets.assetdate). Adjusted = the sum of ALL adjustments of the
  * asset, whatever their date, and Remaining = amount - Adjusted, never below 0, as in pages/assets.php.
@@ -21,11 +25,8 @@ declare(strict_types=1);
  * before the join, so no asset is multiplied; amounts are computed and added as integer cents (dt_cents),
  * so there is no float drift.
  *
- * LOGIN REQUIRED: anonymous = login.php; needs Reports > Assets permission (8-16), also for the report action.
- * (The two comment lines below, "When login returns...", are old history: the check now runs in the request flow.)
- * When login returns, call dt_require_permission for Reports > Assets (menu 8, submenu 16, key "8-16")
- * right after the "NO LOGIN" marker in the request flow below, for the page (including the asset list
- * rendered on GET) and for the report action.
+ * LOGIN REQUIRED: anonymous = login.php; needs Reports > Assets permission (menu 8, submenu 16, key "8-16"),
+ * for the page (including the filter lists rendered on GET) and for the report action.
  * Single tenant.
  * ---------------------------------------------------------------
  */
@@ -50,8 +51,8 @@ const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pag
 const DT_COMPANY_ADDRESS = '';
 const DT_COMPANY_PHONE   = '';
 
-/** Asset types: the filter options and the validation. */
-const DT_ASSET_TYPES = ['Equipment', 'Supply'];
+/** Asset classes (accounting class): the filter options and the validation. */
+const DT_ASSET_CLASSES = ['Current', 'Fixed'];
 
 /** Business-rule failure: message is shown to the user. */
 final class DtFail extends RuntimeException
@@ -326,6 +327,8 @@ function dt_icon(string $name): string
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -395,15 +398,16 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Text of an asset, so two assets with the same name can be told apart: "#id name (type)".
+ * Text of an asset, so two assets with the same name can be told apart: "#id name (class type)".
  *
- * @param array<string,mixed> $asset Row with assetid, name and assettype.
+ * @param array<string,mixed> $asset Row with assetid, name, assettype and assetclass.
  *
  * @return string Label.
  */
 function dt_asset_label(array $asset): string
 {
-    return '#' . (int)$asset['assetid'] . ' ' . (string)$asset['name'] . ' (' . (string)$asset['assettype'] . ')';
+    return '#' . (int)$asset['assetid'] . ' ' . (string)$asset['name']
+        . ' (' . (string)$asset['assetclass'] . ' ' . (string)$asset['assettype'] . ')';
 }
 
 /**
@@ -411,16 +415,30 @@ function dt_asset_label(array $asset): string
  *
  * @param PDO $pdo Connection.
  *
- * @return array<int,array<string,mixed>> Rows with assetid, name and assettype.
+ * @return array<int,array<string,mixed>> Rows with assetid, name, assettype and assetclass.
  */
 function dt_assets(PDO $pdo): array
 {
-    return dt_q($pdo, 'SELECT assetid, name, assettype FROM assets ORDER BY name ASC, assetid ASC')->fetchAll();
+    return dt_q($pdo, 'SELECT assetid, name, assettype, assetclass FROM assets ORDER BY name ASC, assetid ASC')->fetchAll();
 }
 
 /**
- * Assets report: the assets acquired in a date range, optionally of one type and one asset, with their
- * adjustments to date, their remaining value and the totals.
+ * Asset types for the filter: the distinct types in use (the type is free text in assets.php).
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return list<string> Types, ordered by name.
+ */
+function dt_asset_types(PDO $pdo): array
+{
+    $rows = dt_q($pdo, "SELECT DISTINCT assettype FROM assets WHERE assettype <> '' ORDER BY assettype ASC")->fetchAll(PDO::FETCH_COLUMN);
+
+    return array_values(array_map('strval', $rows));
+}
+
+/**
+ * Assets report: the assets acquired in a date range, optionally of one type, one class and one asset, with
+ * their adjustments to date, their remaining value and the totals.
  *
  * One query: assets LEFT JOINed to the adjustments grouped per asset, so no row is multiplied and there is no
  * N+1. The optional filters are appended with bound parameters (each name used once per statement). Each total
@@ -430,7 +448,7 @@ function dt_assets(PDO $pdo): array
  *
  * @return array<string,mixed> Payload.
  *
- * @throws DtFail On invalid input, an unknown type or asset, or too many rows.
+ * @throws DtFail On invalid input, an unknown type, class or asset, or too many rows.
  */
 function dt_act_report(PDO $pdo): array
 {
@@ -445,10 +463,20 @@ function dt_act_report(PDO $pdo): array
         throw new DtFail('The start date cannot be after the end date.');
     }
 
-    // Optional filter: one type ('' = all types).
+    // Optional filter: one type ('' = all types). The type is free text, so it must exist in the assets table.
     $type = $_POST['AssetType'] ?? '';
-    if (!is_string($type) || ($type !== '' && !in_array($type, DT_ASSET_TYPES, true))) {
-        throw new DtFail('The selected type is not valid.');
+    $type = is_string($type) ? trim($type) : '';
+    if ($type !== '') {
+        $typeExists = dt_q($pdo, 'SELECT 1 FROM assets WHERE assettype = :t LIMIT 1', ['t' => $type])->fetchColumn();
+        if ($typeExists === false) {
+            throw new DtFail('The selected type is not valid.');
+        }
+    }
+
+    // Optional filter: one class ('' = all classes).
+    $class = $_POST['AssetClass'] ?? '';
+    if (!is_string($class) || ($class !== '' && !in_array($class, DT_ASSET_CLASSES, true))) {
+        throw new DtFail('The selected class is not valid.');
     }
 
     // Optional filter: one asset ('' or '0' = all assets).
@@ -464,14 +492,14 @@ function dt_act_report(PDO $pdo): array
             throw new DtFail('The selected asset does not exist.');
         }
         $assetId = (int)$idRaw;
-        $found   = dt_q($pdo, 'SELECT assetid, name, assettype FROM assets WHERE assetid = :id', ['id' => $assetId])->fetch();
+        $found   = dt_q($pdo, 'SELECT assetid, name, assettype, assetclass FROM assets WHERE assetid = :id', ['id' => $assetId])->fetch();
         if (!is_array($found)) {
             throw new DtFail('The selected asset does not exist.');
         }
         $assetLabel = dt_asset_label($found);
     }
 
-    $sql = 'SELECT a.assetid, a.name, a.assettype, a.assetdate, a.amount, COALESCE(j.s, 0) AS adjusted
+    $sql = 'SELECT a.assetid, a.name, a.assettype, a.assetclass, a.assetdate, a.amount, COALESCE(j.s, 0) AS adjusted
               FROM assets a
          LEFT JOIN (SELECT assetid, SUM(amount) AS s FROM assetadjustments GROUP BY assetid) j ON j.assetid = a.assetid
              WHERE a.assetdate >= :df AND a.assetdate <= :dt';
@@ -479,6 +507,10 @@ function dt_act_report(PDO $pdo): array
     if ($type !== '') {
         $sql .= ' AND a.assettype = :t';
         $params['t'] = $type;
+    }
+    if ($class !== '') {
+        $sql .= ' AND a.assetclass = :c';
+        $params['c'] = $class;
     }
     if ($assetId > 0) {
         $sql .= ' AND a.assetid = :aid';
@@ -511,6 +543,7 @@ function dt_act_report(PDO $pdo): array
             'asset'     => (int)$r['assetid'],
             'name'      => (string)($r['name'] ?? ''),
             'type'      => (string)($r['assettype'] ?? ''),
+            'class'     => (string)($r['assetclass'] ?? ''),
             'amount'    => round($amount / 100, 2),
             'adjusted'  => round($adjusted / 100, 2),
             'remaining' => round($remaining / 100, 2),
@@ -529,6 +562,7 @@ function dt_act_report(PDO $pdo): array
         'toymd'          => $toRaw,
         'company'        => 'Bushra Farming and Livestock',
         'type'           => $type,
+        'class'          => $class,
         'asset'          => $assetLabel,
         'rows'           => $rows,
         'totalamount'    => round($totalAmount / 100, 2),
@@ -568,7 +602,7 @@ function dt_handle_post(): never
 }
 
 /* ================================================================
- * 4. HTML SHELL (same look as employeesreport.php): CSS, head, topbar, sidebar, footer
+ * 4. HTML SHELL (same look as assets.php): CSS, head, topbar, sidebar, footer
  * ============================================================== */
 
 /**
@@ -704,7 +738,7 @@ body.enlarged .brand-text { display: none; }
 .side-menu .nav-btn[aria-expanded="true"] > .ico:last-child { transform: rotate(180deg); }
 .side-menu .sub { display: none; background: var(--surface); }
 .side-menu .sub.show { display: block; }
-.side-menu .sub a { padding: 9px 20px 9px 56px; font-size: 14px; }
+.side-menu .sub a { padding: 11px 20px 11px 56px; font-size: 15px; }
 .backdrop { display: none; }
 
 /* ===== Content ===== */
@@ -810,7 +844,7 @@ function dt_report_css(): string
     return <<<'CSS'
 /* ===== Assets report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 14px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 700px; }
+#dprint .rp-wrap { min-width: 760px; }
 
 #dprint .rp-head {
     display: flex; justify-content: space-between; align-items: flex-end;
@@ -837,18 +871,19 @@ function dt_report_css(): string
 #dprint table.rp-table thead th { color: var(--heading); font-weight: 600; background: var(--surface); }
 #dprint table.rp-table th:nth-child(1) { width: 4%; }
 #dprint table.rp-table th:nth-child(2) { width: 10%; }
-#dprint table.rp-table th:nth-child(3) { width: 7%; }
-#dprint table.rp-table th:nth-child(4) { width: 27%; }
+#dprint table.rp-table th:nth-child(3) { width: 6%; }
+#dprint table.rp-table th:nth-child(4) { width: 22%; }
 #dprint table.rp-table th:nth-child(5) { width: 11%; }
-#dprint table.rp-table th:nth-child(6) { width: 14%; }
-#dprint table.rp-table th:nth-child(7) { width: 14%; }
+#dprint table.rp-table th:nth-child(6) { width: 8%; }
+#dprint table.rp-table th:nth-child(7) { width: 13%; }
 #dprint table.rp-table th:nth-child(8) { width: 13%; }
-#dprint table.rp-table th:nth-child(6),
-#dprint table.rp-table td:nth-child(6),
+#dprint table.rp-table th:nth-child(9) { width: 13%; }
 #dprint table.rp-table th:nth-child(7),
 #dprint table.rp-table td:nth-child(7),
 #dprint table.rp-table th:nth-child(8),
-#dprint table.rp-table td:nth-child(8) { text-align: right; }
+#dprint table.rp-table td:nth-child(8),
+#dprint table.rp-table th:nth-child(9),
+#dprint table.rp-table td:nth-child(9) { text-align: right; }
 #dprint table.rp-table td:nth-child(4) { white-space: normal; overflow-wrap: anywhere; }
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.tot td { color: var(--heading); font-weight: 600; }
@@ -1024,13 +1059,14 @@ function dt_render_close(): void
 /**
  * Filter card and report card.
  *
- * @param array<int,array<string,mixed>> $assets   Rows with assetid, name and assettype.
+ * @param array<int,array<string,mixed>> $assets   Rows with assetid, name, assettype and assetclass.
+ * @param list<string>                   $types    Distinct asset types in use.
  * @param string                         $dateFrom Default From date (Y-m-d).
  * @param string                         $dateTo   Default To date (Y-m-d).
  *
  * @return void
  */
-function dt_view_assets_report(array $assets, string $dateFrom, string $dateTo): void
+function dt_view_assets_report(array $assets, array $types, string $dateFrom, string $dateTo): void
 {
     ?>
         <div class="row">
@@ -1042,25 +1078,36 @@ function dt_view_assets_report(array $assets, string $dateFrom, string $dateTo):
                 </div>
 
                 <form id="filterForm" novalidate autocomplete="off">
-                  <div class="form-row align-items-end">
-                    <div class="form-group col-6 col-md-2">
+                  <div class="form-row">
+                    <div class="form-group col-6 col-md-3">
                       <label for="DateFrom">From</label>
                       <input type="date" class="form-control" id="DateFrom" name="DateFrom" value="<?= dt_e($dateFrom) ?>" required>
                     </div>
-                    <div class="form-group col-6 col-md-2">
+                    <div class="form-group col-6 col-md-3">
                       <label for="DateTo">To</label>
                       <input type="date" class="form-control" id="DateTo" name="DateTo" value="<?= dt_e($dateTo) ?>" required>
                     </div>
-                    <div class="form-group col-12 col-md-2">
+                    <div class="form-group col-12 col-md-3">
                       <label for="AssetType">Type</label>
                       <select class="form-control" id="AssetType" name="AssetType">
                         <option></option>
-<?php foreach (DT_ASSET_TYPES as $typeName): ?>
+<?php foreach ($types as $typeName): ?>
                         <option value="<?= dt_e($typeName) ?>"><?= dt_e($typeName) ?></option>
 <?php endforeach; ?>
                       </select>
                     </div>
-                    <div class="form-group col-12 col-md-4">
+                    <div class="form-group col-12 col-md-3">
+                      <label for="AssetClass">Class</label>
+                      <select class="form-control" id="AssetClass" name="AssetClass">
+                        <option></option>
+<?php foreach (DT_ASSET_CLASSES as $className): ?>
+                        <option value="<?= dt_e($className) ?>"><?= dt_e($className) ?></option>
+<?php endforeach; ?>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="form-row align-items-end">
+                    <div class="form-group col-12 col-md-9">
                       <label for="AssetId">Asset</label>
                       <select class="form-control" id="AssetId" name="AssetId">
                         <option></option>
@@ -1069,7 +1116,7 @@ function dt_view_assets_report(array $assets, string $dateFrom, string $dateTo):
 <?php endforeach; ?>
                       </select>
                     </div>
-                    <div class="form-group col-12 col-md-2">
+                    <div class="form-group col-12 col-md-3">
                       <button type="submit" class="btn btn-primary btn-block" id="btnFind"><i class="fas fa-search mr-1" aria-hidden="true"></i> Find</button>
                     </div>
                   </div>
@@ -1100,17 +1147,10 @@ function dt_view_assets_report(array $assets, string $dateFrom, string $dateTo):
  * 6. REQUEST FLOW
  * ============================================================== */
 
-/* ================================================================
- * LOGIN REQUIRED: dt_require_login() and dt_require_permission(8, 16) now run right below (the old note follows).
- * When login returns, call dt_require_permission for Reports > Assets
- * (menu 8, submenu 16, key "8-16") right here: it covers the page (GET, including
- * the asset list below) and the report action (POST).
- * ============================================================== */
-
 dt_security_headers();
 
 dt_require_login();
-dt_require_permission(8, 16);
+dt_require_permission(8, 16); // Reports > Assets: covers the page (GET) and the report action (POST)
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
@@ -1126,7 +1166,8 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
 /* ---------- GET: collect everything the page needs, then release the session ---------- */
 
 try {
-    $assets = dt_assets(dt_pdo()); // the only GET query: the assets of the filter
+    $assets = dt_assets(dt_pdo());      // the assets of the filter
+    $types  = dt_asset_types(dt_pdo()); // the distinct types of the filter
 } catch (Throwable $e) {
     dt_log_error('[assetsreport view] ' . dt_describe_throwable($e));
     http_response_code(500);
@@ -1147,15 +1188,10 @@ $agencyName  = 'Bushra Farming and Livestock';
 $logoutUrl   = '../index.php';
 $logoUrl     = dt_find_logo(DT_LOGO_FILE);
 $companyHtml = dt_company_html($agencyName, DT_COMPANY_ADDRESS, DT_COMPANY_PHONE, $logoUrl);
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
 /**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/usersreport.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
- *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
+ * Sidebar: key, label, icon, page, submenu links (label, page). Same menu and permission ids as pages/assets.php.
+ * ALL pages live flat in pages/ (no sub-folders), so every link is just a file name.
  */
 if (!function_exists('dt_filter_navigation')) {
     /**
@@ -1189,18 +1225,20 @@ if (!function_exists('dt_filter_navigation')) {
     }
 }
 
-/** Same menu and permission ids as pages/dashboard.php. */
 $allNavigation = [
-    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
-    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
-    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
+    ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1,  'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
+    ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3,  'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',     'subs' => []],
+    ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4,  'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
         ['label' => 'Suppliers',    'page' => 'suppliers.php',    'submenu' => 2],
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -1212,31 +1250,34 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
-        ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
-        ['label' => 'Purchase Report',   'page' => 'purchasesreport.php',       'submenu' => 2],
-        ['label' => 'Products Report',   'page' => 'productsreport.php',        'submenu' => 23],
-        ['label' => 'Livestock',         'page' => 'livestockreport.php',       'submenu' => 3],
-        ['label' => 'Customers',         'page' => 'customersreport.php',       'submenu' => 4],
-        ['label' => 'Suppliers',         'page' => 'suppliersreport.php',       'submenu' => 5],
-        ['label' => 'Employees',         'page' => 'employeesreport.php',       'submenu' => 6],
-        ['label' => 'Shareholders',      'page' => 'shareholdersreport.php',    'submenu' => 7],
-        ['label' => 'Users',             'page' => 'usersreport.php',           'submenu' => 8],
-        ['label' => 'Chart of Accounts', 'page' => 'chartofaccountsreport.php', 'submenu' => 9],
-        ['label' => 'Receipts',          'page' => 'receiptsreport.php',        'submenu' => 10],
-        ['label' => 'Deposit Report',    'page' => 'depositreport.php',         'submenu' => 21],
-        ['label' => 'Payments',          'page' => 'paymentsreport.php',        'submenu' => 11],
-        ['label' => 'Cash Report',       'page' => 'cashreport.php',            'submenu' => 12],
-        ['label' => 'Expenses',          'page' => 'expensesreport.php',        'submenu' => 13],
-        ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
-        ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
-        ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
-        ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
-        ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
-        ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
-        ['label' => 'Balance Sheet',     'page' => 'balancesheet.php',          'submenu' => 19],
-        ['label' => 'Cash Flow',         'page' => 'cashflow.php',              'submenu' => 20],
+        ['label' => 'Sales Report',       'page' => 'salesreport.php',           'submenu' => 1],
+        ['label' => 'Purchase Report',    'page' => 'purchasesreport.php',       'submenu' => 2],
+        ['label' => 'Products Report',    'page' => 'productsreport.php',        'submenu' => 23],
+        ['label' => 'Livestock',          'page' => 'livestockreport.php',       'submenu' => 3],
+        ['label' => 'Customers',          'page' => 'customersreport.php',       'submenu' => 4],
+        ['label' => 'Suppliers',          'page' => 'suppliersreport.php',       'submenu' => 5],
+        ['label' => 'Employees',          'page' => 'employeesreport.php',       'submenu' => 6],
+        ['label' => 'Shareholders',       'page' => 'shareholdersreport.php',    'submenu' => 7],
+        ['label' => 'Users',              'page' => 'usersreport.php',           'submenu' => 8],
+        ['label' => 'Chart of Accounts',  'page' => 'chartofaccountsreport.php', 'submenu' => 9],
+        ['label' => 'Receipts',           'page' => 'receiptsreport.php',        'submenu' => 10],
+        ['label' => 'Deposit Report',     'page' => 'depositreport.php',         'submenu' => 21],
+        ['label' => 'Payments',           'page' => 'paymentsreport.php',        'submenu' => 11],
+        ['label' => 'Cash Report',        'page' => 'cashreport.php',            'submenu' => 12],
+        ['label' => 'Expenses',           'page' => 'expensesreport.php',        'submenu' => 13],
+        ['label' => 'Account Transfer',   'page' => 'accounttransferreport.php', 'submenu' => 14],
+        ['label' => 'Payrolls',           'page' => 'payrollsreport.php',        'submenu' => 15],
+        ['label' => 'Assets',             'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php',     'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',           'submenu' => 25],
+        ['label' => 'Trial Balance',      'page' => 'trialbalance.php',          'submenu' => 22],
+        ['label' => 'Income Statement',   'page' => 'incomestatement.php',       'submenu' => 17],
+        ['label' => 'Equity Statement',   'page' => 'equitystatement.php',       'submenu' => 18],
+        ['label' => 'Balance Sheet',      'page' => 'balancesheet.php',          'submenu' => 19],
+        ['label' => 'Cash Flow',          'page' => 'cashflow.php',              'submenu' => 20],
     ]],
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
@@ -1250,53 +1291,6 @@ $navigation = array_map(
     dt_filter_navigation($allNavigation)
 );
 
-/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
 /** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
 $userMenuAll = [
     ['Users',      'users.php',      'users'],
@@ -1309,27 +1303,21 @@ $userMenu    = array_values(array_filter(
     static fn (array $m): bool => dt_has_permission(10, $userMenuIds[$m[1]] ?? 0)
 ));
 
-/* Old static user menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
-
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Assets Report', 'heading' => 'Assets Report',
-    'sub' => 'Review the equipment and supplies acquired in a period, their adjustments and their remaining value.',
+    'sub' => 'Review the assets acquired in a period, their adjustments and their remaining value.',
 ];
 
-/* ---------- Render ---------- */
+/* ---------- Render (the session is released first: everything that needs it was read above) ---------- */
 
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
 
 dt_render_open($page);
-dt_view_assets_report($assets, $dateFrom, $dateTo);
+dt_view_assets_report($assets, $types, $dateFrom, $dateTo);
 dt_render_close();
 
 $cfg       = ['csrf' => $csrf, 'self' => 'assetsreport.php', 'company' => $companyHtml];
@@ -1492,13 +1480,14 @@ $n         = dt_n();
       return ((n < 0 && Number(s.replace(/,/g, '')) !== 0) ? '-$' : '$') + s;
     }
 
-    // One data row of the report and of the export table (same 8 columns)
+    // One data row of the report and of the export table (same 9 columns)
     function rowCells(r, i) {
       return '<td>' + (i + 1) + '</td>' +
              '<td>' + esc(r.date) + '</td>' +
              '<td>' + esc('#' + r.asset) + '</td>' +
              '<td>' + esc(r.name) + '</td>' +
              '<td>' + esc(r.type) + '</td>' +
+             '<td>' + esc(r.class) + '</td>' +
              '<td>' + esc(money(r.amount)) + '</td>' +
              '<td>' + esc(money(r.adjusted)) + '</td>' +
              '<td>' + esc(money(r.remaining)) + '</td>';
@@ -1508,11 +1497,13 @@ $n         = dt_n();
     function totalCells(res) {
       return '<td></td><td></td><td></td>' +
              '<td>Total</td>' +
-             '<td></td>' +
+             '<td></td><td></td>' +
              '<td>' + esc(money(res.totalamount)) + '</td>' +
              '<td>' + esc(money(res.totaladjusted)) + '</td>' +
              '<td>' + esc(money(res.totalremaining)) + '</td>';
     }
+
+    var HEAD_CELLS = '<th>#</th><th>Date</th><th>Asset</th><th>Name</th><th>Type</th><th>Class</th><th>Amount</th><th>Adjusted</th><th>Remaining</th>';
 
     /* ---------- Selects (Select2, options preloaded by PHP, search enabled) ---------- */
     $('#AssetType').select2({
@@ -1521,6 +1512,14 @@ $n         = dt_n();
       placeholder: 'Select Type',
       allowClear: true,
       minimumResultsForSearch: 0
+    });
+
+    $('#AssetClass').select2({
+      theme: 'bootstrap4',
+      width: '100%',
+      placeholder: 'Select Class',
+      allowClear: true,
+      minimumResultsForSearch: Infinity
     });
 
     $('#AssetId').select2({
@@ -1543,16 +1542,15 @@ $n         = dt_n();
                '<div class="rp-dates"><b>Print Date:</b> ' + esc(res.date) + '</div>' +
                '<div class="rp-dates"><b>From:</b> ' + esc(res.from) + ' <b>To:</b> ' + esc(res.to) + '</div>' +
                (res.type ? '<div class="rp-dates"><b>Type:</b> ' + esc(res.type) + '</div>' : '') +
+               (res.class ? '<div class="rp-dates"><b>Class:</b> ' + esc(res.class) + '</div>' : '') +
                (res.asset ? '<div class="rp-dates"><b>Asset:</b> ' + esc(res.asset) + '</div>' : '') +
              '</div>' +
            '</div>';
 
-      h += '<table class="rp-table"><thead><tr>' +
-             '<th>#</th><th>Date</th><th>Asset</th><th>Name</th><th>Type</th><th>Amount</th><th>Adjusted</th><th>Remaining</th>' +
-           '</tr></thead><tbody>';
+      h += '<table class="rp-table"><thead><tr>' + HEAD_CELLS + '</tr></thead><tbody>';
 
       if (res.rows.length === 0) {
-        h += '<tr><td colspan="8" class="rp-empty">No assets found.</td></tr>';
+        h += '<tr><td colspan="9" class="rp-empty">No assets found.</td></tr>';
       }
       for (var i = 0; i < res.rows.length; i++) {
         h += '<tr>' + rowCells(res.rows[i], i) + '</tr>';
@@ -1567,9 +1565,7 @@ $n         = dt_n();
       if ($.fn.DataTable.isDataTable('#tblExport')) { $('#tblExport').DataTable().destroy(); }
       $('#exportBar').empty();
 
-      var t = '<table id="tblExport"><thead><tr>' +
-                '<th>#</th><th>Date</th><th>Asset</th><th>Name</th><th>Type</th><th>Amount</th><th>Adjusted</th><th>Remaining</th>' +
-              '</tr></thead><tbody>';
+      var t = '<table id="tblExport"><thead><tr>' + HEAD_CELLS + '</tr></thead><tbody>';
       for (var i = 0; i < res.rows.length; i++) {
         t += '<tr>' + rowCells(res.rows[i], i) + '</tr>';
       }
@@ -1579,7 +1575,8 @@ $n         = dt_n();
 
       var title = 'Assets Report';
       var fname = (title + ' ' + res.fromymd + ' to ' + res.toymd +
-                   (res.type ? ' ' + res.type : '') + (res.asset ? ' ' + res.asset : '')).replace(/[\\\/:*?"<>|]/g, '-');
+                   (res.type ? ' ' + res.type : '') + (res.class ? ' ' + res.class : '') +
+                   (res.asset ? ' ' + res.asset : '')).replace(/[\\\/:*?"<>|]/g, '-');
       var base  = { className: 'btn btn-secondary btn-sm', title: title, filename: fname, footer: false };
 
       var dt = $('#tblExport').DataTable({
@@ -1593,16 +1590,17 @@ $n         = dt_n();
             extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf" aria-hidden="true"></i> PDF',
             orientation: 'portrait', pageSize: 'A4',
             messageTop: res.company + ' | Print Date: ' + res.date + ' | From: ' + res.from + ' To: ' + res.to +
-                        (res.type ? ' | Type: ' + res.type : '') + (res.asset ? ' | Asset: ' + res.asset : ''),
+                        (res.type ? ' | Type: ' + res.type : '') + (res.class ? ' | Class: ' + res.class : '') +
+                        (res.asset ? ' | Asset: ' + res.asset : ''),
             customize: function (doc) {
               doc.defaultStyle.fontSize = 9;
               if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 9; }
               var tbl = null;
               $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
               if (!tbl) { return; }
-              tbl.widths = [18, 50, 34, '*', 50, 56, 56, 56];
+              tbl.widths = [16, 46, 30, '*', 46, 40, 52, 52, 52];
               $.each(tbl.body, function (_, row) {
-                $.each([5, 6, 7], function (_, col) { // Amount, Adjusted, Remaining: header, rows and Total row
+                $.each([6, 7, 8], function (_, col) { // Amount, Adjusted, Remaining: header, rows and Total row
                   if (row[col]) { row[col].alignment = 'right'; }
                 });
               });
@@ -1645,6 +1643,7 @@ $n         = dt_n();
         DateFrom: from,
         DateTo: to,
         AssetType: $('#AssetType').val() || '',
+        AssetClass: $('#AssetClass').val() || '',
         AssetId: $('#AssetId').val() || ''
       }).done(function (res) {
         if (seq !== reqSeq) { return; } // a newer request is running

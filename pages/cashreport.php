@@ -320,6 +320,9 @@ function dt_icon(string $name): string
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'       => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'   => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
+        'investments' => '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -387,6 +390,67 @@ function dt_cents(mixed $value): int
  * @return array<string,mixed> Payload.
  */
 function dt_act_report(PDO $pdo): array
+{
+    $today  = date('Y-m-d');
+    $params = [];
+    for ($i = 1; $i <= 7; $i++) {
+        $params['d' . $i] = $today;
+    }
+
+    $list = dt_q(
+        $pdo,
+        "SELECT a.accountid, a.code, a.accountname, a.status, COALESCE(m.s, 0) AS balance
+           FROM accounts a
+      LEFT JOIN (SELECT x.accountid, SUM(x.amount) AS s FROM (
+                     SELECT l.accountid, l.debit - l.credit AS amount
+                       FROM journallines l
+                       JOIN journalentries e ON e.journalentryid = l.journalentryid
+                      WHERE (l.skipbalance = 0 OR e.sourcetype = 'livestockexpense') AND e.entrydate <= :d1
+                     UNION ALL SELECT accountid, amount FROM receipts WHERE receiptdate <= :d2
+                     UNION ALL SELECT accountid, amount FROM customerdeposits WHERE depositdate <= :d3
+                     UNION ALL SELECT accountid, -amount FROM payments WHERE paymentdate <= :d4
+                     UNION ALL SELECT accountid, -amount FROM salerefunds WHERE refunddate <= :d5
+                     UNION ALL SELECT accountid, -amount FROM customerdepositrefunds WHERE refunddate <= :d6
+                     UNION ALL SELECT t.accountid, t.amount FROM (
+                         SELECT toaccountid AS accountid, amount, transferdate AS d FROM accounttransfers
+                         UNION ALL SELECT fromaccountid, -amount, transferdate FROM accounttransfers
+                         UNION ALL SELECT paidfromaccountid, -amount, expensedate FROM expenses
+                     ) t WHERE t.d <= :d7
+                 ) x GROUP BY x.accountid) m ON m.accountid = a.accountid
+          WHERE a.accounttype = 'Assets' AND a.parentaccountid IS NOT NULL",
+        $params
+    )->fetchAll();
+
+    usort($list, static function (array $x, array $y): int {
+        $byCode = strnatcmp((string)$x['code'], (string)$y['code']);
+
+        return $byCode !== 0 ? $byCode : ((int)$x['accountid'] <=> (int)$y['accountid']);
+    });
+
+    $rows       = [];
+    $totalCents = 0;
+    foreach ($list as $r) {
+        $cents       = dt_cents($r['balance']);
+        $totalCents += $cents;
+        $rows[]      = [
+            'code'    => (string)($r['code'] ?? ''),
+            'account' => (string)($r['accountname'] ?? ''),
+            'status'  => strtoupper((string)($r['status'] ?? '')),
+            'balance' => round($cents / 100, 2),
+        ];
+    }
+
+    return [
+        'success' => true,
+        'date'    => date('M d, Y', strtotime($today)),
+        'dateymd' => $today,
+        'company' => 'Bushra Farming and Livestock',
+        'rows'    => $rows,
+        'total'   => round($totalCents / 100, 2),
+    ];
+}
+
+function dt_act_report_old(PDO $pdo): array
 {
     $today = date('Y-m-d'); // everything is "as of today"
 
@@ -1039,6 +1103,7 @@ if (!function_exists('dt_filter_navigation')) {
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',    'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
@@ -1046,7 +1111,9 @@ $allNavigation = [
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -1058,6 +1125,7 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
@@ -1078,6 +1146,8 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php', 'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',       'submenu' => 25],
         ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],

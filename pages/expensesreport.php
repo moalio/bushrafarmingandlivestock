@@ -7,25 +7,16 @@ declare(strict_types=1);
  * ---------------------------------------------------------------
  * Bushra Farming and Livestock: Expenses Report (sidebar > Reports > Expenses).
  *
- * One page, one AJAX action (POST, JSON): report. A filter card holds From, To, Purpose (empty = all),
- * Paid From (empty = all) and a Find button. The report builds itself on DOM ready with the defaults (first
- * day of the month to today) and again on Find (form submit, Enter works); changing a select alone does not
- * reload. The report is a company header and one row per expense (#, Date, Expense, Payee, Purpose,
- * Description, Paid From, Amount) with a Total row at the end of the table, a DataTables Buttons export bar
- * (all rows plus a final Total row) and a Print button. The page is read-only: it performs no INSERT, UPDATE
- * or DELETE and writes no activity row.
+ * One page, one AJAX action (POST, JSON): report. Filters: From, To (bill date), Status (empty = all),
+ * Paid From (empty = all). The report builds itself on DOM ready (first day of the month to today) and
+ * again on Find. Read-only: no INSERT, UPDATE or DELETE.
  *
- * Expenses = every row of the expenses table, exactly as in pages/expenses.php. Purpose = the Expense
- * sub-account the money was spent on (expenseaccountid); Paid From = the Asset sub-account the money left
- * from (paidfromaccountid). Supplier payments, purchases, payroll and sale refunds are not expenses and are
- * never read. The accounts table is joined twice (two aliases) on its primary key, so no row is multiplied;
- * the total is added as integer cents (dt_cents), so there is no float drift.
+ * Data: one row per expense bill line (expensebillitems) with its bill (expensebills). Paid = the line's
+ * amountpaid (all payments to date, even after the To date); Balance = amount - paid. Paid From lists the
+ * accounts of the line's payments (expensepayments). The Paid From filter keeps lines having at least one
+ * payment from that account; their figures stay those of the whole line. Sums are added as integer cents.
  *
- * LOGIN REQUIRED: anonymous = login.php; needs Reports > Expenses permission (8-13), also for the report action.
- * (The two comment lines below, "When login returns...", are old history: the check now runs in the request flow.)
- * When login returns, call dt_require_permission for Reports > Expenses (menu 8, submenu 13, key "8-13")
- * right after the "NO LOGIN" marker in the request flow below, for the page (including the purpose and
- * account lists rendered on GET) and for the report action.
+ * LOGIN REQUIRED: needs Reports > Expenses permission (8-13), also for the report action.
  * Single tenant: no agency id in any query.
  * ---------------------------------------------------------------
  */
@@ -33,20 +24,18 @@ declare(strict_types=1);
 require_once __DIR__ . '/../db.php';
 
 if (!defined('DT_ALLOW_CDN')) {
-    define('DT_ALLOW_CDN', true); // opt-in: allows the vetted CDN hosts in the CSP for this page only
+    define('DT_ALLOW_CDN', true); // allows the vetted CDN hosts in the CSP for this page only
 }
 
 /* ================================================================
  * 1. CONSTANTS AND CONFIG
  * ============================================================== */
 
-/** Maximum number of expense rows one report may return. */
-const DT_MAX_ROWS = 10000;
+const DT_MAX_ROWS  = 10000;
+const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png';
+const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];
 
-const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
-const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
-
-/** Company block of the report header. No source table exists: fill these in (empty hides the line). */
+/** Company block of the report header (empty hides the line). */
 const DT_COMPANY_ADDRESS = '';
 const DT_COMPANY_PHONE   = '';
 
@@ -56,29 +45,16 @@ final class DtFail extends RuntimeException
 }
 
 /* ================================================================
- * 2. HELPERS
+ * 2. HELPERS (fallbacks only when ../db.php does not provide them)
  * ============================================================== */
 
-/* Fallbacks: only defined when ../db.php does not already provide them. */
 if (!function_exists('dt_e')) {
-    /**
-     * Escape a value for HTML output.
-     *
-     * @param mixed $v Value.
-     *
-     * @return string Escaped text.
-     */
     function dt_e(mixed $v): string
     {
         return htmlspecialchars((string)$v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     }
 }
 if (!function_exists('dt_nonce')) {
-    /**
-     * CSP nonce of the request.
-     *
-     * @return string Nonce.
-     */
     function dt_nonce(): string
     {
         static $n = null;
@@ -87,11 +63,6 @@ if (!function_exists('dt_nonce')) {
     }
 }
 if (!function_exists('dt_security_headers')) {
-    /**
-     * Send the security headers (CSP allows the vetted CDN hosts when DT_ALLOW_CDN is true).
-     *
-     * @return void
-     */
     function dt_security_headers(): void
     {
         $n       = dt_nonce();
@@ -106,39 +77,18 @@ if (!function_exists('dt_security_headers')) {
     }
 }
 if (!function_exists('dt_log_error')) {
-    /**
-     * Write a line to the error log.
-     *
-     * @param string $m Message.
-     *
-     * @return void
-     */
     function dt_log_error(string $m): void
     {
         error_log($m);
     }
 }
 if (!function_exists('dt_describe_throwable')) {
-    /**
-     * Short description of a throwable for the log.
-     *
-     * @param Throwable $e Throwable.
-     *
-     * @return string Class and message.
-     */
     function dt_describe_throwable(Throwable $e): string
     {
         return get_class($e) . ': ' . $e->getMessage();
     }
 }
 if (!function_exists('dt_pdo')) {
-    /**
-     * The PDO connection created by ../db.php.
-     *
-     * @return PDO Connection.
-     *
-     * @throws RuntimeException When db.php exposes no PDO.
-     */
     function dt_pdo(): PDO
     {
         foreach (['pdo', 'conn', 'db'] as $k) {
@@ -150,11 +100,6 @@ if (!function_exists('dt_pdo')) {
     }
 }
 if (!function_exists('dt_csrf_token')) {
-    /**
-     * The CSRF token of the session (created on first use).
-     *
-     * @return string Token.
-     */
     function dt_csrf_token(): string
     {
         if (session_status() !== PHP_SESSION_ACTIVE) {
@@ -168,13 +113,6 @@ if (!function_exists('dt_csrf_token')) {
     }
 }
 if (!function_exists('dt_csrf_valid')) {
-    /**
-     * Check a posted CSRF token against the session token.
-     *
-     * @param mixed $token Posted token.
-     *
-     * @return bool True when valid.
-     */
     function dt_csrf_valid(mixed $token): bool
     {
         if (session_status() !== PHP_SESSION_ACTIVE) {
@@ -186,26 +124,13 @@ if (!function_exists('dt_csrf_valid')) {
     }
 }
 if (!function_exists('dt_csrf_field')) {
-    /**
-     * Hidden CSRF input for forms.
-     *
-     * @return string HTML.
-     */
     function dt_csrf_field(): string
     {
         return '<input type="hidden" name="csrf_token" value="' . dt_e(dt_csrf_token()) . '">';
     }
 }
 
-/**
- * Run a prepared query. Placeholders are named, each name used once per statement.
- *
- * @param PDO                 $pdo    Connection.
- * @param string              $sql    SQL with named placeholders (each name used once).
- * @param array<string,mixed> $params Bound values.
- *
- * @return PDOStatement Executed statement.
- */
+/** Run a prepared query (named placeholders, each used once). */
 function dt_q(PDO $pdo, string $sql, array $params = []): PDOStatement
 {
     $stmt = $pdo->prepare($sql);
@@ -214,14 +139,7 @@ function dt_q(PDO $pdo, string $sql, array $params = []): PDOStatement
     return $stmt;
 }
 
-/**
- * Send a JSON answer and stop.
- *
- * @param array<string,mixed> $data Payload.
- * @param int                 $code HTTP status.
- *
- * @return never
- */
+/** Send a JSON answer and stop. */
 function dt_json(array $data, int $code = 200): never
 {
     http_response_code($code);
@@ -230,37 +148,18 @@ function dt_json(array $data, int $code = 200): never
     exit;
 }
 
-/**
- * Standard failure payload.
- *
- * @param string $message User-facing message.
- *
- * @return array<string,mixed> Payload.
- */
 function dt_fail(string $message): array
 {
     return ['success' => false, 'message' => $message];
 }
 
-/**
- * CSP nonce, already escaped for attributes.
- *
- * @return string Nonce.
- */
+/** CSP nonce, escaped for attributes. */
 function dt_n(): string
 {
     return dt_e(dt_nonce());
 }
 
-/**
- * Find the logo and return its URL.
- * Searches each folder of DT_LOGO_DIRS: the preferred file name first (exact,
- * then case-insensitive), then any image whose name contains "logo".
- *
- * @param string $preferred Preferred file name.
- *
- * @return string Relative URL, or an empty string when no logo file exists.
- */
+/** Logo URL: preferred file name first, then any image with "logo" in its name; '' when none. */
 function dt_find_logo(string $preferred): string
 {
     $extensions = ['png', 'jpg', 'jpeg', 'webp', 'svg', 'gif'];
@@ -301,13 +200,7 @@ function dt_find_logo(string $preferred): string
     return '';
 }
 
-/**
- * Inline SVG icon (no icon fonts, CSP safe). Used by the shell.
- *
- * @param string $name Icon key.
- *
- * @return string SVG markup.
- */
+/** Inline SVG icon (CSP safe). */
 function dt_icon(string $name): string
 {
     static $paths = [
@@ -323,33 +216,22 @@ function dt_icon(string $name): string
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
         . ($paths[$name] ?? '') . '</svg>';
 }
 
-/**
- * Company block of the printed report (logo, name, address, phone), every value escaped.
- * The logo is printed only when a URL is given; the address and phone lines only when not empty.
- *
- * @param string $name    Company name.
- * @param string $address Company address ('' hides the line).
- * @param string $phone   Company phone ('' hides the line).
- * @param string $logoUrl Logo URL ('' hides the image).
- *
- * @return string HTML.
- */
+/** Company block of the printed report, every value escaped. */
 function dt_company_html(string $name, string $address, string $phone, string $logoUrl): string
 {
     $html = '';
-
     if ($logoUrl !== '') {
         $html .= '<img class="rp-logo" src="' . dt_e($logoUrl) . '" alt="">';
     }
-
     $html .= '<div class="rp-name">' . dt_e($name) . '</div>';
-
     if ($address !== '') {
         $html .= '<div><b>Address :</b> ' . dt_e($address) . '</div>';
     }
@@ -364,25 +246,12 @@ function dt_company_html(string $name, string $address, string $phone, string $l
  * 3. DATA AND AJAX ACTION
  * ============================================================== */
 
-/**
- * Convert an amount (number or decimal text) to integer cents, so sums are added without float drift.
- *
- * @param mixed $value Amount.
- *
- * @return int Cents.
- */
+/** Amount to integer cents (no float drift in sums). */
 function dt_cents(mixed $value): int
 {
     return (int)round((float)$value * 100);
 }
 
-/**
- * Whether a string is a real Y-m-d date.
- *
- * @param mixed $value Raw value.
- *
- * @return bool True when valid.
- */
 function dt_valid_date(mixed $value): bool
 {
     $value = trim((string)$value);
@@ -391,63 +260,21 @@ function dt_valid_date(mixed $value): bool
     return $date !== false && $date->format('Y-m-d') === $value;
 }
 
-/**
- * Purposes for the filter (preloaded by PHP, no AJAX): Expense sub-accounts used by at least one expense as
- * expenseaccountid, any status, sorted naturally by code.
- *
- * @param PDO $pdo Connection.
- *
- * @return array<int,array<string,mixed>> Rows with accountid, code and accountname.
- */
-function dt_purposes(PDO $pdo): array
-{
-    $rows = dt_q(
-        $pdo,
-        "SELECT a.accountid, a.code, a.accountname
-           FROM accounts a
-          WHERE a.accounttype = 'Expense' AND a.parentaccountid IS NOT NULL
-            AND EXISTS (SELECT 1 FROM expenses e WHERE e.expenseaccountid = a.accountid)"
-    )->fetchAll();
-    usort($rows, static fn (array $x, array $y): int => strnatcmp((string)$x['code'], (string)$y['code']));
-
-    return $rows;
-}
-
-/**
- * Paying accounts for the filter (preloaded by PHP, no AJAX): Asset sub-accounts used by at least one expense
- * as paidfromaccountid, any status, sorted naturally by code.
- *
- * @param PDO $pdo Connection.
- *
- * @return array<int,array<string,mixed>> Rows with accountid, code and accountname.
- */
+/** Accounts used by at least one expense payment, sorted naturally by code. */
 function dt_paid_accounts(PDO $pdo): array
 {
     $rows = dt_q(
         $pdo,
-        "SELECT a.accountid, a.code, a.accountname
+        'SELECT a.accountid, a.code, a.accountname
            FROM accounts a
-          WHERE a.accounttype = 'Assets' AND a.parentaccountid IS NOT NULL
-            AND EXISTS (SELECT 1 FROM expenses e WHERE e.paidfromaccountid = a.accountid)"
+          WHERE EXISTS (SELECT 1 FROM expensepayments p WHERE p.accountid = a.accountid)'
     )->fetchAll();
     usort($rows, static fn (array $x, array $y): int => strnatcmp((string)$x['code'], (string)$y['code']));
 
     return $rows;
 }
 
-/**
- * Expenses report: the expenses of a date range, optionally of one purpose and one paying account, and the total.
- *
- * One query: expenses LEFT JOINed twice to accounts on its primary key (purpose and paying account), so no
- * row is multiplied and there is no N+1. The optional filters are appended with bound parameters (each name
- * used once per statement). The total is the sum of the integer cent values of the returned rows.
- *
- * @param PDO $pdo Connection.
- *
- * @return array<string,mixed> Payload.
- *
- * @throws DtFail On invalid input, an unknown purpose or account, or too many rows.
- */
+/** Expense bill lines of a date range, optionally one status and one paying account, with totals. */
 function dt_act_report(PDO $pdo): array
 {
     $fromRaw = trim((string)($_POST['DateFrom'] ?? ''));
@@ -459,28 +286,13 @@ function dt_act_report(PDO $pdo): array
         throw new DtFail('The start date cannot be after the end date.');
     }
 
-    // Optional filter: one purpose ('' or '0' = all purposes).
-    $purRaw      = trim((string)($_POST['PurposeId'] ?? ''));
-    $purposeId   = 0;
-    $purposeName = '';
-    if ($purRaw !== '' && $purRaw !== '0') {
-        if (!ctype_digit($purRaw)) {
-            throw new DtFail('The selected purpose does not exist.');
-        }
-        $purposeId = (int)$purRaw;
-        $found     = dt_q(
-            $pdo,
-            "SELECT accountid, code, accountname FROM accounts
-              WHERE accountid = :id AND accounttype = 'Expense' AND parentaccountid IS NOT NULL",
-            ['id' => $purposeId]
-        )->fetch();
-        if (!is_array($found)) {
-            throw new DtFail('The selected purpose does not exist.');
-        }
-        $purposeName = (string)($found['accountname'] ?? '');
+    // Optional filter: '' = all, 'PAID' = nothing left to pay, 'UNPAID' = has a balance (includes partial).
+    $status = trim((string)($_POST['Status'] ?? ''));
+    if (!in_array($status, ['', 'PAID', 'UNPAID'], true)) {
+        throw new DtFail('The selected status does not exist.');
     }
 
-    // Optional filter: one paying account ('' or '0' = all accounts).
+    // Optional filter: one paying account ('' or '0' = all).
     $accRaw       = trim((string)($_POST['AccountId'] ?? ''));
     $accountId    = 0;
     $accountLabel = '';
@@ -489,144 +301,125 @@ function dt_act_report(PDO $pdo): array
             throw new DtFail('The selected account does not exist.');
         }
         $accountId = (int)$accRaw;
-        $found     = dt_q(
-            $pdo,
-            "SELECT accountid, code, accountname FROM accounts
-              WHERE accountid = :id AND accounttype = 'Assets' AND parentaccountid IS NOT NULL",
-            ['id' => $accountId]
-        )->fetch();
+        $found     = dt_q($pdo, 'SELECT code, accountname FROM accounts WHERE accountid = :id', ['id' => $accountId])->fetch();
         if (!is_array($found)) {
             throw new DtFail('The selected account does not exist.');
         }
-        $accountLabel = trim((string)($found['code'] ?? '') . ' ' . (string)($found['accountname'] ?? ''));
+        $accountLabel = trim((string)$found['code'] . ' ' . (string)$found['accountname']);
     }
 
-    $sql = 'SELECT e.expenseid, e.expensedate, e.payee, e.description, e.amount,
-                   x.accountname AS purpose, p.code AS paidcode, p.accountname AS paidname
-              FROM expenses e
-         LEFT JOIN accounts x ON x.accountid = e.expenseaccountid
-         LEFT JOIN accounts p ON p.accountid = e.paidfromaccountid
-             WHERE e.expensedate >= :df AND e.expensedate <= :dt';
+    // Payments are grouped per line first, so no bill line is multiplied.
+    $sql = "SELECT b.expensebillid, b.billdate, b.memo, i.payee, i.description, i.amount, i.amountpaid,
+                   pf.paidfrom
+              FROM expensebillitems i
+        INNER JOIN expensebills b ON b.expensebillid = i.expensebillid
+         LEFT JOIN (SELECT p.expensebillitemid,
+                           GROUP_CONCAT(DISTINCT CONCAT(a.code, ' ', a.accountname) ORDER BY a.code SEPARATOR ', ') AS paidfrom
+                      FROM expensepayments p
+                INNER JOIN accounts a ON a.accountid = p.accountid
+                  GROUP BY p.expensebillitemid) pf ON pf.expensebillitemid = i.expensebillitemid
+             WHERE b.billdate >= :df AND b.billdate <= :dt";
     $params = ['df' => $fromRaw, 'dt' => $toRaw];
-    if ($purposeId > 0) {
-        $sql .= ' AND e.expenseaccountid = :pid';
-        $params['pid'] = $purposeId;
+    if ($status === 'PAID') {
+        $sql .= ' AND i.amountpaid >= i.amount';
+    } elseif ($status === 'UNPAID') {
+        $sql .= ' AND i.amountpaid < i.amount';
     }
     if ($accountId > 0) {
-        $sql .= ' AND e.paidfromaccountid = :aid';
+        $sql .= ' AND EXISTS (SELECT 1 FROM expensepayments f
+                               WHERE f.expensebillitemid = i.expensebillitemid AND f.accountid = :aid)';
         $params['aid'] = $accountId;
     }
-    $sql .= ' ORDER BY e.expensedate ASC, e.expenseid ASC LIMIT ' . (DT_MAX_ROWS + 1);
+    $sql .= ' ORDER BY b.billdate ASC, b.expensebillid ASC, i.expensebillitemid ASC LIMIT ' . (DT_MAX_ROWS + 1);
 
     $list = dt_q($pdo, $sql, $params)->fetchAll();
-
     if (count($list) > DT_MAX_ROWS) {
-        throw new DtFail('Too many rows. Please narrow the dates or select a single purpose.');
+        throw new DtFail('Too many rows. Please narrow the dates.');
     }
 
-    // Each row amount = cents / 100; the total is the sum of the cent values.
-    $rows       = [];
-    $totalCents = 0;
+    $rows        = [];
+    $totalAmount = 0;
+    $totalPaid   = 0;
     foreach ($list as $r) {
-        $cents       = dt_cents($r['amount']);
-        $totalCents += $cents;
+        $amount       = dt_cents($r['amount']);
+        $paid         = dt_cents($r['amountpaid']);
+        $totalAmount += $amount;
+        $totalPaid   += $paid;
 
         $rows[] = [
-            'date'        => substr((string)($r['expensedate'] ?? ''), 0, 10),
-            'expense'     => (int)$r['expenseid'],
-            'payee'       => (string)($r['payee'] ?? ''),
-            'purpose'     => (string)($r['purpose'] ?? ''),
-            'description' => (string)($r['description'] ?? ''),
-            'paidfrom'    => trim((string)($r['paidcode'] ?? '') . ' ' . (string)($r['paidname'] ?? '')),
-            'amount'      => round($cents / 100, 2),
+            'date'        => substr((string)$r['billdate'], 0, 10),
+            'bill'        => '#' . (int)$r['expensebillid'] . ' ' . (string)$r['memo'],
+            'payee'       => (string)$r['payee'],
+            'description' => (string)$r['description'],
+            'paidfrom'    => (string)($r['paidfrom'] ?? ''),
+            'amount'      => $amount / 100,
+            'paid'        => $paid / 100,
+            'balance'     => ($amount - $paid) / 100,
+            'status'      => $paid >= $amount ? 'Paid' : ($paid > 0 ? 'Partial' : 'Unpaid'),
         ];
     }
 
-    $today = date('Y-m-d');
-
     return [
         'success' => true,
-        'date'    => date('M d, Y', strtotime($today)),
-        'dateymd' => $today,
+        'date'    => date('M d, Y'),
         'from'    => date('M d, Y', strtotime($fromRaw)),
         'to'      => date('M d, Y', strtotime($toRaw)),
         'fromymd' => $fromRaw,
         'toymd'   => $toRaw,
         'company' => 'Bushra Farming and Livestock',
-        'purpose' => $purposeName,
+        'status'  => $status === '' ? '' : ($status === 'PAID' ? 'Paid' : 'Unpaid'),
         'account' => $accountLabel,
         'rows'    => $rows,
-        'total'   => round($totalCents / 100, 2),
+        'total'   => [
+            'amount'  => $totalAmount / 100,
+            'paid'    => $totalPaid / 100,
+            'balance' => ($totalAmount - $totalPaid) / 100,
+        ],
     ];
 }
 
-/**
- * Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping.
- *
- * @return never
- */
+/** Dispatch a POST (AJAX) request: CSRF check, whitelist, error mapping. */
 function dt_handle_post(): never
 {
     if (!dt_csrf_valid($_POST['csrf_token'] ?? null)) {
         dt_json(dt_fail('Invalid security token. Refresh the page.'), 403);
     }
 
-    $handlers = ['report' => 'dt_act_report'];
-    $action   = (string)($_POST['action'] ?? '');
-    if (!isset($handlers[$action])) {
+    $action = (string)($_POST['action'] ?? '');
+    if ($action !== 'report') {
         dt_json(dt_fail('Unknown action.'), 400);
     }
 
     try {
-        dt_json($handlers[$action](dt_pdo()));
+        dt_json(dt_act_report(dt_pdo()));
     } catch (DtFail $e) {
         dt_json(dt_fail($e->getMessage()));
-    } catch (PDOException $e) {
-        dt_log_error('[expensesreport ' . $action . '] ' . dt_describe_throwable($e));
-        dt_json(dt_fail('Server error. Please try again.'), 500);
     } catch (Throwable $e) {
-        dt_log_error('[expensesreport ' . $action . '] ' . dt_describe_throwable($e));
+        dt_log_error('[expensesreport report] ' . dt_describe_throwable($e));
         dt_json(dt_fail('Server error. Please try again.'), 500);
     }
 }
 
 /* ================================================================
- * 4. HTML SHELL (same look as employeesreport.php): CSS, head, topbar, sidebar, footer
+ * 4. HTML SHELL: CSS, head, topbar, sidebar, footer
  * ============================================================== */
 
-/**
- * Application stylesheet (dashboard tokens and components, loaded after the CDN styles so the brand wins).
- *
- * @return string CSS rules.
- */
 function dt_app_css(): string
 {
     return <<<'CSS'
 /* ===== Tokens ===== */
 :root {
-    --brand-primary: #9d1d22;
-    --brand-primary-dark: #7a1519;
-    --brand-accent: #16a04a;
-    --brand-accent-dark: #0f7a37;   /* text on white: AA contrast */
-    --text: #4a4f57;
-    --heading: #2a1213;
-    --muted: #6b727b;
-    --line: #e9ecef;
-    --surface: #f6f4f4;
-    --warning: #9a5b00;
-    --info: #1f5f99;
-    --danger: #9d1d22;
-    --topbar-h: 70px;
+    --brand-primary: #9d1d22; --brand-primary-dark: #7a1519; --brand-accent: #16a04a; --brand-accent-dark: #0f7a37;
+    --text: #4a4f57; --heading: #2a1213; --muted: #6b727b; --line: #e9ecef; --surface: #f6f4f4;
+    --warning: #9a5b00; --info: #1f5f99; --danger: #9d1d22; --topbar-h: 70px;
 }
-
 /* ===== Base ===== */
 *, *::before, *::after { box-sizing: border-box; }
 html { overflow-x: hidden; min-height: 100%; }
 body {
     --side-w: 240px; --left-w: 240px;
     margin: 0; background: var(--surface); color: var(--text);
-    font-family: 'Poppins', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-    font-size: 15px; line-height: 1.5;
+    font-family: 'Poppins', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 15px; line-height: 1.5;
 }
 body.enlarged { --side-w: 70px; --left-w: 70px; }
 h1, h2, h3, h4, h5, h6 { margin: 0; font-weight: 500; color: var(--heading); }
@@ -637,116 +430,65 @@ button, select, input { font-family: inherit; }
 [hidden] { display: none !important; }
 .ico { width: 18px; height: 18px; flex: none; display: inline-block; vertical-align: middle; }
 :focus-visible { outline: 3px solid var(--brand-accent); outline-offset: 2px; }
-.skip-link {
-    position: fixed; top: 8px; left: 8px; z-index: 2000; padding: 10px 16px;
-    background: var(--brand-accent-dark); color: #ffffff; font-weight: 500; transform: translateY(-200%);
-}
+.skip-link { position: fixed; top: 8px; left: 8px; z-index: 2000; padding: 10px 16px; background: var(--brand-accent-dark); color: #ffffff; font-weight: 500; transform: translateY(-200%); }
 .skip-link:focus { transform: translateY(0); color: #ffffff; }
-
 /* ===== Topbar ===== */
 .topbar { position: fixed; top: 0; left: 0; right: 0; height: var(--topbar-h); z-index: 999; display: flex; }
-.topbar-left {
-    flex: none; width: var(--left-w); height: var(--topbar-h); background: #ffffff;
-    border-right: 1px solid var(--line);
-    display: flex; align-items: center; justify-content: center; transition: width .2s ease;
-}
+.topbar-left { flex: none; width: var(--left-w); height: var(--topbar-h); background: #ffffff; border-right: 1px solid var(--line); display: flex; align-items: center; justify-content: center; transition: width .2s ease; }
 .topbar-left a { display: flex; align-items: center; justify-content: center; height: 100%; width: 100%; padding: 0 8px; }
 .topbar-left img { height: 46px; width: auto; max-width: 100%; object-fit: contain; display: block; }
 .brand-text { font-weight: 600; font-size: 14px; line-height: 1.2; color: var(--brand-primary); text-align: center; }
 body.enlarged .brand-text { display: none; }
-.navbar-custom {
-    flex: 1; min-width: 0; height: var(--topbar-h); display: flex; align-items: center; justify-content: space-between;
-    background: #ffffff; padding: 0 12px 0 0;
-    box-shadow: 0 2px 3px -2px rgba(0, 0, 0, 0.18);
-}
-.menu-btn {
-    border: 0; background: #ffffff; color: var(--brand-primary); cursor: pointer; height: 100%; width: 60px;
-    display: grid; place-items: center; transition: color .15s ease, background-color .15s ease;
-}
+.navbar-custom { flex: 1; min-width: 0; height: var(--topbar-h); display: flex; align-items: center; justify-content: space-between; background: #ffffff; padding: 0 12px 0 0; box-shadow: 0 2px 3px -2px rgba(0, 0, 0, 0.18); }
+.menu-btn { border: 0; background: #ffffff; color: var(--brand-primary); cursor: pointer; height: 100%; width: 60px; display: grid; place-items: center; transition: color .15s ease, background-color .15s ease; }
 .menu-btn .ico { width: 24px; height: 24px; }
 .menu-btn:hover { color: var(--brand-accent-dark); background: var(--surface); }
-
 .nav-user { position: relative; }
-.nav-user-btn {
-    display: flex; align-items: center; gap: 10px; border: 1px solid transparent; background: none;
-    padding: 4px 8px; cursor: pointer; color: inherit; text-align: left;
-    transition: background-color .15s ease, border-color .15s ease;
-}
+.nav-user-btn { display: flex; align-items: center; gap: 10px; border: 1px solid transparent; background: none; padding: 4px 8px; cursor: pointer; color: inherit; text-align: left; transition: background-color .15s ease, border-color .15s ease; }
 .nav-user-btn:hover { background: var(--surface); border-color: var(--line); }
-.avatar {
-    width: 36px; height: 36px; background: var(--brand-primary); color: #ffffff;
-    display: grid; place-items: center; font-weight: 600; font-size: 14px; flex: none;
-}
+.avatar { width: 36px; height: 36px; background: var(--brand-primary); color: #ffffff; display: grid; place-items: center; font-weight: 600; font-size: 14px; flex: none; }
 .user-name { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--heading); }
 .chev { width: 14px; height: 14px; color: var(--muted); transition: transform .15s ease; }
 .nav-user-btn[aria-expanded="true"] .chev { transform: rotate(180deg); }
-.user-dropdown {
-    display: none; position: absolute; right: 0; top: calc(100% + 10px); min-width: 230px; background: #ffffff;
-    border: 1px solid rgba(0, 0, 0, 0.08); border-top: 3px solid var(--brand-accent);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14); padding: 6px 0; z-index: 1000;
-}
+.user-dropdown { display: none; position: absolute; right: 0; top: calc(100% + 10px); min-width: 230px; background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.08); border-top: 3px solid var(--brand-accent); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14); padding: 6px 0; z-index: 1000; }
 .user-dropdown.show { display: block; }
 .user-head { padding: 8px 20px 10px; font-weight: 500; color: var(--heading); }
 .dropdown-agency { font-size: 13.5px; font-weight: 400; color: var(--muted); }
 .user-sep { height: 1px; background: var(--line); margin: 6px 0; }
-.user-item {
-    display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 20px; color: var(--text);
-    background: none; border: 0; text-align: left; cursor: pointer; font-size: 15px;
-}
+.user-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 20px; color: var(--text); background: none; border: 0; text-align: left; cursor: pointer; font-size: 15px; }
 .user-item:hover { background: var(--surface); color: var(--brand-primary); }
 .user-item.danger { color: var(--brand-primary); }
 .user-item:disabled { opacity: .7; cursor: wait; }
 .dropdown-form { margin: 0; }
-
 /* ===== Sidebar ===== */
-.side-menu {
-    position: fixed; top: var(--topbar-h); bottom: 0; left: 0; width: 240px; background: #ffffff;
-    border-right: 1px solid var(--line);
-    overflow-y: auto; overflow-x: hidden; padding: 10px 0 30px; z-index: 10;
-    transition: width .2s ease, transform .25s ease;
-}
+.side-menu { position: fixed; top: var(--topbar-h); bottom: 0; left: 0; width: 240px; background: #ffffff; border-right: 1px solid var(--line); overflow-y: auto; overflow-x: hidden; padding: 10px 0 30px; z-index: 10; transition: width .2s ease, transform .25s ease; }
 .side-menu ul { list-style: none; margin: 0; padding: 0; }
-.side-menu a {
-    display: flex; align-items: center; gap: 12px; padding: 13px 20px; font-size: 15px;
-    color: var(--text); border-left: 4px solid transparent;
-    transition: color .15s ease, background-color .15s ease;
-}
+.side-menu a { display: flex; align-items: center; gap: 12px; padding: 13px 20px; font-size: 15px; color: var(--text); border-left: 4px solid transparent; transition: color .15s ease, background-color .15s ease; }
 .side-menu .ico { color: var(--brand-primary); }
 .side-menu a:hover { color: var(--brand-primary); background: var(--surface); }
 .side-menu a:focus-visible { outline: none; background: var(--surface); }
 .side-menu a.active { color: var(--brand-primary); background: rgba(157, 29, 34, 0.08); font-weight: 600; }
 .side-menu a span, .side-menu .nav-btn span { white-space: nowrap; }
-.side-menu .nav-btn {
-    display: flex; align-items: center; gap: 12px; width: 100%; padding: 13px 20px; font-size: 15px; text-align: left;
-    color: var(--text); background: none; border: 0; border-left: 4px solid transparent; cursor: pointer;
-    transition: color .15s ease, background-color .15s ease;
-}
+.side-menu .nav-btn { display: flex; align-items: center; gap: 12px; width: 100%; padding: 13px 20px; font-size: 15px; text-align: left; color: var(--text); background: none; border: 0; border-left: 4px solid transparent; cursor: pointer; transition: color .15s ease, background-color .15s ease; }
 .side-menu .nav-btn:hover, .side-menu .nav-btn[aria-expanded="true"] { color: var(--brand-primary); background: var(--surface); }
 .side-menu .nav-btn:focus-visible { outline: none; background: var(--surface); }
 .side-menu .nav-btn > .ico:last-child { margin-left: auto; width: 14px; height: 14px; color: var(--muted); transition: transform .15s ease; }
 .side-menu .nav-btn[aria-expanded="true"] > .ico:last-child { transform: rotate(180deg); }
 .side-menu .sub { display: none; background: var(--surface); }
 .side-menu .sub.show { display: block; }
-.side-menu .sub a { padding: 9px 20px 9px 56px; font-size: 14px; }
+.side-menu .sub a { padding: 11px 20px 11px 56px; font-size: 15px; }
 .backdrop { display: none; }
-
-/* ===== Content ===== */
+/* ===== Content, cards ===== */
 .content-page { margin-left: var(--side-w); min-height: 100vh; display: flex; flex-direction: column; transition: margin-left .2s ease; }
 .content { flex: 1; min-width: 0; padding: var(--topbar-h) 20px 10px; }
 .page-title-box { padding: 22px 0 18px; }
 .page-title { font-size: 24px; line-height: 34px; }
 .page-sub { color: var(--muted); }
-
-/* ===== Cards ===== */
-.card {
-    background: #ffffff; min-width: 0; border: 0; border-radius: 0;
-    box-shadow: 0 -3px 31px 0 rgba(0, 0, 0, 0.04), 0 6px 20px 0 rgba(0, 0, 0, 0.03);
-}
+.card { background: #ffffff; min-width: 0; border: 0; border-radius: 0; box-shadow: 0 -3px 31px 0 rgba(0, 0, 0, 0.04), 0 6px 20px 0 rgba(0, 0, 0, 0.03); }
 .card-body { padding: 20px; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .header-title { font-size: 17px; font-weight: 600; color: var(--brand-primary); }
-
-/* ===== Buttons ===== */
+/* ===== Buttons and forms ===== */
 .btn { border-radius: 0; font-size: 14px; font-weight: 500; }
 .btn-sm { font-size: 13px; }
 .btn-primary { background: var(--brand-primary); border-color: var(--brand-primary); color: #ffffff; }
@@ -756,18 +498,10 @@ body.enlarged .brand-text { display: none; }
 .btn-secondary { background: #545b64; border-color: #545b64; color: #ffffff; }
 .btn-secondary:hover, .btn-secondary:focus { background: #3f454c; border-color: #3f454c; color: #ffffff; box-shadow: none; }
 .btn:focus-visible { outline: 3px solid var(--brand-accent); outline-offset: 2px; box-shadow: none; }
-
-/* ===== Forms ===== */
 label { color: var(--heading); font-weight: 500; font-size: 14px; }
-.form-control {
-    padding: 6px 10px; font-size: 15px; color: var(--text); background: #ffffff;
-    border: 1px solid var(--line); border-radius: 0;
-}
+.form-control { padding: 6px 10px; font-size: 15px; color: var(--text); background: #ffffff; border: 1px solid var(--line); border-radius: 0; }
 .form-control:focus { border-color: var(--brand-accent); box-shadow: 0 0 0 2px rgba(22, 160, 74, 0.35); outline: 0; color: var(--text); }
-
-/* ===== Export buttons (DataTables Buttons) ===== */
 .dt-buttons .btn { font-size: 13px; padding: 3px 10px; white-space: nowrap; }
-
 /* ===== Select2 ===== */
 .select2-container { width: 100% !important; }
 .select2-container--bootstrap4 .select2-selection { border-radius: 0; border: 1px solid var(--line); min-height: 34px; background: #ffffff; }
@@ -782,22 +516,15 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
 .select2-container--bootstrap4 .select2-results__option--highlighted[aria-selected] { background: var(--brand-primary); color: #ffffff; }
 .select2-container--bootstrap4 .select2-results__option[aria-selected=true] { background: var(--surface); color: var(--heading); }
 .select2-container--bootstrap4 .select2-search--dropdown .select2-search__field { border-radius: 0; border-color: var(--line); font-size: 14px; }
-
-/* ===== Toastr ===== */
+/* ===== Toastr, footer, scroll-to-top ===== */
 #toast-container > div { border-radius: 0; opacity: .97; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); font-family: inherit; font-size: 14px; }
 #toast-container > div:hover { box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); opacity: 1; }
 .toast-error { background-color: var(--danger); }
 .toast-progress { background-color: rgba(255, 255, 255, 0.55); opacity: 1; }
 .toast-close-button { color: #ffffff; text-shadow: none; }
-
-/* ===== Footer and scroll-to-top ===== */
 .footer { border-top: 1px solid rgba(112, 112, 112, 0.2); text-align: center; padding: 19px 30px 20px; color: var(--muted); }
-.scroll-to-top {
-    position: fixed; right: 15px; bottom: 15px; display: none; width: 2.75rem; height: 2.75rem;
-    text-align: center; color: #ffffff; background: var(--brand-primary); line-height: 2.75rem; z-index: 998;
-}
+.scroll-to-top { position: fixed; right: 15px; bottom: 15px; display: none; width: 2.75rem; height: 2.75rem; text-align: center; color: #ffffff; background: var(--brand-primary); line-height: 2.75rem; z-index: 998; }
 .scroll-to-top:hover { background: var(--brand-primary-dark); color: #ffffff; }
-
 /* ===== Responsive ===== */
 @media (min-width: 769px) {
     body.enlarged .side-menu { width: 70px; }
@@ -812,10 +539,7 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
     .content { padding: var(--topbar-h) 12px 10px; }
     .side-menu { transform: translateX(-100%); }
     body.sidebar-open .side-menu { transform: translateX(0); box-shadow: 4px 0 24px rgba(0, 0, 0, 0.18); }
-    body.sidebar-open .backdrop {
-        display: block; position: fixed; top: var(--topbar-h); right: 0; bottom: 0; left: 0;
-        background: rgba(42, 18, 19, 0.5); z-index: 9;
-    }
+    body.sidebar-open .backdrop { display: block; position: fixed; top: var(--topbar-h); right: 0; bottom: 0; left: 0; background: rgba(42, 18, 19, 0.5); z-index: 9; }
 }
 @media (max-width: 575px) { .user-name, .chev { display: none; } }
 @media (max-width: 419px) { .topbar-left { display: none; } }
@@ -823,22 +547,13 @@ label { color: var(--heading); font-weight: 500; font-size: 14px; }
 CSS;
 }
 
-/**
- * Stylesheet additions for this page (report block, export bar, print rules).
- *
- * @return string CSS rules.
- */
 function dt_report_css(): string
 {
     return <<<'CSS'
 /* ===== Expenses report (scoped to #dprint) ===== */
 #dprint { overflow-x: auto; text-align: left; font-size: 14px; line-height: 1.35; color: var(--muted); }
-#dprint .rp-wrap { min-width: 900px; }
-
-#dprint .rp-head {
-    display: flex; justify-content: space-between; align-items: flex-end;
-    border: 1px solid var(--line); padding: 6px 10px;
-}
+#dprint .rp-wrap { min-width: 1000px; }
+#dprint .rp-head { display: flex; justify-content: space-between; align-items: flex-end; border: 1px solid var(--line); padding: 6px 10px; }
 #dprint .rp-left { text-align: left; }
 #dprint .rp-logo { display: block; width: 7.5em; height: auto; margin: 0 0 4px; border: 0; }
 #dprint .rp-name { font-weight: 600; color: var(--heading); }
@@ -847,37 +562,29 @@ function dt_report_css(): string
 #dprint .rp-title { font-size: 22px; font-weight: 600; line-height: 1.3; color: var(--heading); margin: 0 0 2px; }
 #dprint .rp-dates { font-size: 14px; white-space: nowrap; }
 #dprint .rp-dates b { font-weight: 600; color: var(--heading); }
-
-#dprint table.rp-table {
-    width: 100%; table-layout: fixed; margin: 6px 0 0; border-collapse: collapse;
-    background: transparent; color: inherit; border: 1px solid var(--line);
-}
+#dprint table.rp-table { width: 100%; table-layout: fixed; margin: 6px 0 0; border-collapse: collapse; background: transparent; color: inherit; border: 1px solid var(--line); }
 #dprint table.rp-table th,
-#dprint table.rp-table td {
-    padding: 4px 6px; vertical-align: middle; border: 1px solid var(--line); text-align: left;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-#dprint table.rp-table td:nth-child(6) { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+#dprint table.rp-table td { padding: 4px 6px; vertical-align: middle; border: 1px solid var(--line); text-align: left; overflow-wrap: anywhere; }
 #dprint table.rp-table thead th { color: var(--heading); font-weight: 600; background: var(--surface); }
 #dprint table.rp-table th:nth-child(1) { width: 4%; }
 #dprint table.rp-table th:nth-child(2) { width: 10%; }
-#dprint table.rp-table th:nth-child(3) { width: 8%; }
-#dprint table.rp-table th:nth-child(4) { width: 16%; }
-#dprint table.rp-table th:nth-child(5) { width: 17%; }
-#dprint table.rp-table th:nth-child(6) { width: 19%; }
-#dprint table.rp-table th:nth-child(7) { width: 14%; }
-#dprint table.rp-table th:nth-child(8) { width: 12%; }
+#dprint table.rp-table th:nth-child(3) { width: 14%; }
+#dprint table.rp-table th:nth-child(4) { width: 12%; }
+#dprint table.rp-table th:nth-child(5) { width: 16%; }
+#dprint table.rp-table th:nth-child(6) { width: 12%; }
+#dprint table.rp-table th:nth-child(7),
 #dprint table.rp-table th:nth-child(8),
-#dprint table.rp-table td:nth-child(8) { text-align: right; }
+#dprint table.rp-table th:nth-child(9) { width: 8.5%; }
+#dprint table.rp-table th:nth-child(10) { width: 6.5%; }
+#dprint table.rp-table th:nth-child(n+7):nth-child(-n+9),
+#dprint table.rp-table td:nth-child(n+7):nth-child(-n+9) { text-align: right; white-space: nowrap; overflow-wrap: normal; }
 #dprint table.rp-table td.rp-empty { text-align: center; }
 #dprint table.rp-table tr.tot td { color: var(--heading); font-weight: 600; }
-
 /* ===== Export bar ===== */
 #exportBar { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 #exportBar .dt-buttons { display: flex; flex-wrap: wrap; justify-content: center; }
-
 /* ===== Print ===== */
-@page { size: A4 portrait; margin: 8mm; }
+@page { size: A4 landscape; margin: 8mm; }
 @media print {
     * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     html, body { background: #ffffff !important; min-height: 0; overflow: visible; }
@@ -898,13 +605,7 @@ function dt_report_css(): string
 CSS;
 }
 
-/**
- * Print the open part of the page: head, CSS, topbar, sidebar, content start.
- *
- * @param array<string,mixed> $p Page context.
- *
- * @return void
- */
+/** Head, CSS, topbar, sidebar, content start. */
 function dt_render_open(array $p): void
 {
     $n = dt_n();
@@ -917,8 +618,6 @@ function dt_render_open(array $p): void
   <meta name="robots" content="noindex, nofollow">
   <title><?= dt_e($p['docTitle']) ?> | Bushra Farming and Livestock</title>
   <?php if ($p['logoUrl'] !== ''): ?><link rel="shortcut icon" href="<?= dt_e($p['logoUrl']) ?>"><?php endif; ?>
-
-  <!-- CDN: Poppins, Bootstrap 4.6, Font Awesome 5 (content icons), Select2, DataTables Buttons (export), Toastr -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600&amp;display=swap" rel="stylesheet">
@@ -929,8 +628,6 @@ function dt_render_open(array $p): void
   <link rel="stylesheet" href="https://cdn.datatables.net/1.13.6/css/dataTables.bootstrap4.min.css">
   <link rel="stylesheet" href="https://cdn.datatables.net/buttons/2.4.2/css/buttons.bootstrap4.min.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.css">
-
-  <!-- Application CSS: loaded after every library stylesheet so the brand tokens win -->
   <style nonce="<?= $n ?>">
 <?= dt_app_css() ?>
 
@@ -953,12 +650,10 @@ function dt_render_open(array $p): void
             <span class="brand-text" id="brandText"<?= $p['logoUrl'] !== '' ? ' hidden' : '' ?>>Bushra Farming<br>&amp; Livestock</span>
         </a>
     </div>
-
     <div class="navbar-custom">
         <button type="button" class="menu-btn" id="menuToggle" aria-label="Toggle navigation menu" aria-controls="sidebar-menu" aria-expanded="true" title="Show or hide the menu">
             <?= dt_icon('menu') ?>
         </button>
-
         <div class="nav-user">
             <button type="button" class="nav-user-btn" id="userToggle" aria-haspopup="true" aria-expanded="false" aria-controls="userMenu">
                 <span class="avatar" aria-hidden="true"><?= dt_e($p['initial']) ?></span>
@@ -968,8 +663,8 @@ function dt_render_open(array $p): void
             <div class="user-dropdown" id="userMenu" role="menu" aria-labelledby="userToggle">
                 <div class="user-head"><?= dt_e($p['userName']) ?><div class="dropdown-agency"><?= dt_e($p['agencyName']) ?></div></div>
                 <div class="user-sep"></div>
-                <?php foreach ($p['userMenu'] as [$label, $page, $icon]): ?>
-                    <a class="user-item" role="menuitem" href="<?= dt_e($page) ?>"><?= dt_icon($icon) ?> <?= dt_e($label) ?></a>
+                <?php foreach ($p['userMenu'] as [$label, $pageUrl, $icon]): ?>
+                    <a class="user-item" role="menuitem" href="<?= dt_e($pageUrl) ?>"><?= dt_icon($icon) ?> <?= dt_e($label) ?></a>
                 <?php endforeach; ?>
                 <?php if ($p['userMenu']): ?><div class="user-sep"></div><?php endif; ?>
                 <form class="dropdown-form" id="logoutForm" method="post" action="<?= dt_e($p['logoutUrl']) ?>">
@@ -986,7 +681,7 @@ function dt_render_open(array $p): void
 
 <nav class="side-menu" id="sidebar-menu" aria-label="Main navigation">
     <ul>
-        <?php foreach ($p['nav'] as [$key, $label, $icon, $page, $subs]):
+        <?php foreach ($p['nav'] as [$key, $label, $icon, $pageUrl, $subs]):
             $isReports = ($key === 'reports'); ?>
             <li>
                 <?php if ($subs): ?>
@@ -999,7 +694,7 @@ function dt_render_open(array $p): void
                         <?php endforeach; ?>
                     </div>
                 <?php else: ?>
-                    <a href="<?= dt_e($page) ?>" title="<?= dt_e($label) ?>">
+                    <a href="<?= dt_e($pageUrl) ?>" title="<?= dt_e($label) ?>">
                         <?= dt_icon($icon) ?> <span><?= dt_e($label) ?></span>
                     </a>
                 <?php endif; ?>
@@ -1011,7 +706,6 @@ function dt_render_open(array $p): void
 
 <div class="content-page">
     <main class="content" id="main">
-
         <div class="page-title-box">
             <h1 class="page-title"><?= dt_e($p['heading']) ?></h1>
             <?php if ((string)$p['sub'] !== ''): ?><p class="page-sub"><?= dt_e($p['sub']) ?></p><?php endif; ?>
@@ -1019,16 +713,11 @@ function dt_render_open(array $p): void
 <?php
 }
 
-/**
- * Print the close of the page content and the footer (dashboard footer).
- *
- * @return void
- */
+/** Close of the content and the footer. */
 function dt_render_close(): void
 {
     ?>
     </main>
-
     <footer class="footer">
         &copy; <?= dt_e(date('Y')) ?> Bushra Farming and Livestock. All rights reserved.
     </footer>
@@ -1040,17 +729,8 @@ function dt_render_close(): void
  * 5. PAGE MARKUP
  * ============================================================== */
 
-/**
- * Filter card and report card.
- *
- * @param array<int,array<string,mixed>> $purposes Rows with accountid, code and accountname (Expense sub-accounts).
- * @param array<int,array<string,mixed>> $accounts Rows with accountid, code and accountname (Asset sub-accounts).
- * @param string                         $dateFrom Default From date (Y-m-d).
- * @param string                         $dateTo   Default To date (Y-m-d).
- *
- * @return void
- */
-function dt_view_expenses_report(array $purposes, array $accounts, string $dateFrom, string $dateTo): void
+/** Filter card and report card. */
+function dt_view_expenses_report(array $accounts, string $dateFrom, string $dateTo): void
 {
     ?>
         <div class="row">
@@ -1060,7 +740,6 @@ function dt_view_expenses_report(array $purposes, array $accounts, string $dateF
                 <div class="card-head">
                   <h2 class="header-title">Expenses Report</h2>
                 </div>
-
                 <form id="filterForm" novalidate autocomplete="off">
                   <div class="form-row align-items-end">
                     <div class="form-group col-6 col-md-2">
@@ -1072,12 +751,11 @@ function dt_view_expenses_report(array $purposes, array $accounts, string $dateF
                       <input type="date" class="form-control" id="DateTo" name="DateTo" value="<?= dt_e($dateTo) ?>" required>
                     </div>
                     <div class="form-group col-12 col-md-3">
-                      <label for="PurposeId">Purpose</label>
-                      <select class="form-control" id="PurposeId" name="PurposeId">
+                      <label for="Status">Status</label>
+                      <select class="form-control" id="Status" name="Status">
                         <option></option>
-<?php foreach ($purposes as $pur): ?>
-                        <option value="<?= (int)$pur['accountid'] ?>"><?= dt_e($pur['code'] . ' ' . $pur['accountname']) ?></option>
-<?php endforeach; ?>
+                        <option value="PAID">Paid</option>
+                        <option value="UNPAID">Unpaid</option>
                       </select>
                     </div>
                     <div class="form-group col-12 col-md-3">
@@ -1120,13 +798,6 @@ function dt_view_expenses_report(array $purposes, array $accounts, string $dateF
  * 6. REQUEST FLOW
  * ============================================================== */
 
-/* ================================================================
- * LOGIN REQUIRED: dt_require_login() and dt_require_permission(8, 13) now run right below (the old note follows).
- * When login returns, call dt_require_permission for Reports > Expenses
- * (menu 8, submenu 13, key "8-13") right here: it covers the page (GET, including
- * the purpose and account lists below) and the report action (POST).
- * ============================================================== */
-
 dt_security_headers();
 
 dt_require_login();
@@ -1143,10 +814,7 @@ if (!in_array($method, ['GET', 'HEAD'], true)) {
     dt_json(dt_fail('Method not allowed.'), 405);
 }
 
-/* ---------- GET: collect everything the page needs, then release the session ---------- */
-
 try {
-    $purposes = dt_purposes(dt_pdo()); // the GET queries: the purposes and the paying accounts of the filter
     $accounts = dt_paid_accounts(dt_pdo());
 } catch (Throwable $e) {
     dt_log_error('[expensesreport view] ' . dt_describe_throwable($e));
@@ -1168,24 +836,9 @@ $agencyName  = 'Bushra Farming and Livestock';
 $logoutUrl   = '../index.php';
 $logoUrl     = dt_find_logo(DT_LOGO_FILE);
 $companyHtml = dt_company_html($agencyName, DT_COMPANY_ADDRESS, DT_COMPANY_PHONE, $logoUrl);
-if (false && session_status() === PHP_SESSION_ACTIVE) {
-    session_write_close();
-}
 
-/**
- * Sidebar: key, label, icon, page, submenu links (label, page). Same menu as pages/usersreport.php.
- * ALL pages live flat in pages/ (no sales/, people/, accounting/ or reports/ sub-folders), so every link is just a file name.
- *
- * @var list<array{0:string,1:string,2:string,3:string,4:list<array{0:string,1:string}>}> $navigation
- */
 if (!function_exists('dt_filter_navigation')) {
-    /**
-     * Keep only the sidebar entries the signed-in user may open (a group stays when one submenu link is allowed).
-     *
-     * @param list<array<string,mixed>> $menu Sidebar definition.
-     *
-     * @return list<array<string,mixed>> Allowed entries.
-     */
+    /** Keep only the sidebar entries the signed-in user may open. */
     function dt_filter_navigation(array $menu): array
     {
         $allowed = [];
@@ -1214,6 +867,7 @@ if (!function_exists('dt_filter_navigation')) {
 $allNavigation = [
     ['key' => 'dashboard', 'label' => 'Dashboard', 'icon' => 'home',      'menu' => 1, 'submenu' => 1, 'page' => 'dashboard.php', 'subs' => []],
     ['key' => 'livestock', 'label' => 'Livestock', 'icon' => 'livestock', 'menu' => 3, 'submenu' => 1, 'page' => 'livestock.php', 'subs' => []],
+    ['key' => 'farms',     'label' => 'Farms',     'icon' => 'farms',     'menu' => 13, 'submenu' => 1, 'page' => 'farms.php',    'subs' => []],
     ['key' => 'products',  'label' => 'Products',  'icon' => 'products',  'menu' => 4, 'submenu' => 1, 'page' => 'products.php',  'subs' => []],
     ['key' => 'people', 'label' => 'People', 'icon' => 'people', 'menu' => 6, 'submenu' => 1, 'page' => 'customers.php', 'subs' => [
         ['label' => 'Customers',    'page' => 'customers.php',    'submenu' => 1],
@@ -1221,7 +875,9 @@ $allNavigation = [
         ['label' => 'Shareholders', 'page' => 'shareholders.php', 'submenu' => 3],
         ['label' => 'Employees',    'page' => 'employees.php',    'submenu' => 4],
         ['label' => 'Lenders',      'page' => 'lenders.php',      'submenu' => 5],
+        ['label' => 'Investees',    'page' => 'investees.php',    'submenu' => 6],
     ]],
+    ['key' => 'workspace', 'label' => 'Workspace', 'icon' => 'workspace', 'menu' => 14, 'submenu' => 1, 'page' => 'workspace.php', 'subs' => []],
     ['key' => 'accounting', 'label' => 'Accounting', 'icon' => 'accounting', 'menu' => 7, 'submenu' => 1, 'page' => 'chartofaccounts.php', 'subs' => [
         ['label' => 'Chart of Accounts', 'page' => 'chartofaccounts.php', 'submenu' => 1],
         ['label' => 'Receipts',          'page' => 'receipts.php',        'submenu' => 2],
@@ -1233,6 +889,7 @@ $allNavigation = [
         ['label' => 'Payrolls',          'page' => 'payrolls.php',        'submenu' => 7],
         ['label' => 'Assets',            'page' => 'assets.php',          'submenu' => 8],
         ['label' => 'General Journal',   'page' => 'generaljournal.php',  'submenu' => 10],
+        ['label' => 'Investments',       'page' => 'investments.php',     'submenu' => 11],
     ]],
     ['key' => 'reports', 'label' => 'Reports', 'icon' => 'reports', 'menu' => 8, 'submenu' => 1, 'page' => 'salesreport.php', 'subs' => [
         ['label' => 'Sales Report',      'page' => 'salesreport.php',           'submenu' => 1],
@@ -1253,6 +910,8 @@ $allNavigation = [
         ['label' => 'Account Transfer',  'page' => 'accounttransferreport.php', 'submenu' => 14],
         ['label' => 'Payrolls',          'page' => 'payrollsreport.php',        'submenu' => 15],
         ['label' => 'Assets',            'page' => 'assetsreport.php',          'submenu' => 16],
+        ['label' => 'Investments Report', 'page' => 'investmentsreport.php', 'submenu' => 24],
+        ['label' => 'Farms Report',       'page' => 'farmsreport.php',       'submenu' => 25],
         ['label' => 'Trial Balance',     'page' => 'trialbalance.php',          'submenu' => 22],
         ['label' => 'Income Statement',  'page' => 'incomestatement.php',       'submenu' => 17],
         ['label' => 'Equity Statement',  'page' => 'equitystatement.php',       'submenu' => 18],
@@ -1262,7 +921,6 @@ $allNavigation = [
     ['key' => 'settings', 'label' => 'Settings', 'icon' => 'settings', 'menu' => 9, 'submenu' => 1, 'page' => 'settings.php', 'subs' => []],
 ];
 
-/* Filtered, then converted to the list shape this page's sidebar loop expects: [key, label, icon, page, [[label, page], ...]]. */
 $navigation = array_map(
     static fn (array $i): array => [
         $i['key'], $i['label'], $i['icon'], $i['page'],
@@ -1271,86 +929,29 @@ $navigation = array_map(
     dt_filter_navigation($allNavigation)
 );
 
-/* Old static menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$navigationOld = [
-    ['dashboard',  'Dashboard',  'home',       'dashboard.php',  []],
-    ['livestock',  'Livestock',  'livestock',  'livestock.php',  []],
-    ['products',   'Products',   'products',   'products.php',   []],
-    ['people',     'People',     'people',     'customers.php', [
-        ['Customers',    'customers.php'],
-        ['Suppliers',    'suppliers.php'],
-        ['Shareholders', 'shareholders.php'],
-        ['Employees',    'employees.php'],
-    ]],
-    ['accounting', 'Accounting', 'accounting', 'chartofaccounts.php', [
-        ['Chart of Accounts', 'chartofaccounts.php'],
-        ['Receipts',          'receipts.php'],
-        ['Customer Deposit',  'customerdeposit.php'],
-        ['Payments',          'payments.php'],
-        ['Expenses',          'expenses.php'],
-        ['Account Transfer',  'accounttransfer.php'],
-        ["Owner's Equity",    'equity.php'],
-        ['Payrolls',          'payrolls.php'],
-        ['Assets',            'assets.php'],
-    ]],
-    ['reports',    'Reports',    'reports',    'salesreport.php', [
-        ['Sales Report',      'salesreport.php'],
-        ['Livestock',         'livestockreport.php'],
-        ['Customers',         'customersreport.php'],
-        ['Suppliers',         'suppliersreport.php'],
-        ['Employees',         'employeesreport.php'],
-        ['Shareholders',      'shareholdersreport.php'],
-        ['Users',             'usersreport.php'],
-        ['Chart of Accounts', 'chartofaccountsreport.php'],
-        ['Receipts',          'receiptsreport.php'],
-        ['Deposit Report',    'depositreport.php'],
-        ['Payments',          'paymentsreport.php'],
-        ['Cash Report',       'cashreport.php'],
-        ['Expenses',          'expensesreport.php'],
-        ['Account Transfer',  'accounttransferreport.php'],
-        ['Payrolls',          'payrollsreport.php'],
-        ['Assets',            'assetsreport.php'],
-        ['Income Statement',  'incomestatement.php'],
-        ['Equity Statement',  'equitystatement.php'],
-        ['Balance Sheet',     'balancesheet.php'],
-        ['Cash Flow',         'cashflow.php'],
-    ]],
-    ['settings',   'Settings',   'settings',   'settings.php',   []],
-];
-
-/** @var list<array{0:string,1:string,2:string}> $userMenu label, page, icon (top-right menu) */
 $userMenuAll = [
     ['Users',      'users.php',      'users'],
     ['Activities', 'activities.php', 'activities'],
 ];
-
 $userMenuIds = ['users.php' => 1, 'activities.php' => 2];
 $userMenu    = array_values(array_filter(
     $userMenuAll,
     static fn (array $m): bool => dt_has_permission(10, $userMenuIds[$m[1]] ?? 0)
 ));
 
-/* Old static user menu: no longer used, kept so nothing is deleted (safe to remove later). */
-$userMenuOld = [
-    ['Users',      'users.php',      'users'],
-    ['Activities', 'activities.php', 'activities'],
-];
-
 $page = [
     'nav' => $navigation, 'userMenu' => $userMenu, 'userName' => $userName, 'initial' => $initial,
     'agencyName' => $agencyName, 'logoUrl' => $logoUrl, 'logoutUrl' => $logoutUrl,
     'csrfField' => $csrfField, 'docTitle' => 'Expenses Report', 'heading' => 'Expenses Report',
-    'sub' => 'Review every expense with its payee, purpose, description, paying account and amount for a date range.',
+    'sub' => 'Review every expense bill line with its payee, amount, paid amount and balance for a date range.',
 ];
-
-/* ---------- Render ---------- */
 
 if (session_status() === PHP_SESSION_ACTIVE) {
     session_write_close();
 }
 
 dt_render_open($page);
-dt_view_expenses_report($purposes, $accounts, $dateFrom, $dateTo);
+dt_view_expenses_report($accounts, $dateFrom, $dateTo);
 dt_render_close();
 
 $cfg       = ['csrf' => $csrf, 'self' => 'expensesreport.php', 'company' => $companyHtml];
@@ -1364,11 +965,9 @@ $n         = dt_n();
 
 <a class="scroll-to-top" href="#main" aria-label="Back to top"><i class="fas fa-angle-up" aria-hidden="true"></i></a>
 
-<!-- CDN: jQuery 3.5.1 + Bootstrap 4.6 bundle (includes Popper) -->
 <script nonce="<?= $n ?>" src="https://code.jquery.com/jquery-3.5.1.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/js/bootstrap.bundle.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.jsdelivr.net/npm/select2@4.0.13/dist/js/select2.min.js"></script>
-<!-- CDN: DataTables + Buttons (export bar; Print uses window.print()) -->
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/jquery.dataTables.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/1.13.6/js/dataTables.bootstrap4.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/dataTables.buttons.min.js"></script>
@@ -1379,7 +978,7 @@ $n         = dt_n();
 <script nonce="<?= $n ?>" src="https://cdn.datatables.net/buttons/2.4.2/js/buttons.html5.min.js"></script>
 <script nonce="<?= $n ?>" src="https://cdnjs.cloudflare.com/ajax/libs/toastr.js/2.1.4/toastr.min.js"></script>
 
-<!-- ===================== Shell JavaScript (same behavior as dashboard.php) ===================== -->
+<!-- Shell JavaScript -->
 <script nonce="<?= $n ?>">
 (function () {
     'use strict';
@@ -1409,7 +1008,7 @@ $n         = dt_n();
     if (mq.addEventListener) { mq.addEventListener('change', onMq); } else if (mq.addListener) { mq.addListener(onMq); }
     syncAria();
 
-    // Sidebar sub-menus (accordion: one open at a time)
+    // Sidebar sub-menus (one open at a time)
     var subBtns = document.querySelectorAll('[data-sub]');
     function setSub(btn, open) {
         var panel = document.getElementById(btn.getAttribute('aria-controls'));
@@ -1418,7 +1017,6 @@ $n         = dt_n();
     }
     Array.prototype.forEach.call(subBtns, function (btn) {
         btn.addEventListener('click', function () {
-            // In the narrow (icon only) sidebar, first widen it.
             if (!mq.matches && body.classList.contains('enlarged')) { body.classList.remove('enlarged'); syncAria(); }
             var open = btn.getAttribute('aria-expanded') !== 'true';
             Array.prototype.forEach.call(subBtns, function (other) { setSub(other, false); });
@@ -1426,7 +1024,6 @@ $n         = dt_n();
         });
     });
 
-    // Logo file that fails to load: swap it for the brand name text.
     var logo      = document.getElementById('logo');
     var brandText = document.getElementById('brandText');
     if (logo) {
@@ -1436,7 +1033,6 @@ $n         = dt_n();
         });
     }
 
-    // User dropdown (own open/close logic, not Bootstrap's)
     var userBtn  = document.getElementById('userToggle');
     var userMenu = document.getElementById('userMenu');
     function setMenu(open) {
@@ -1452,7 +1048,6 @@ $n         = dt_n();
         }
     });
 
-    // Logout: confirm, then block double submit
     var logoutForm  = document.getElementById('logoutForm');
     var logoutBtn   = document.getElementById('logoutBtn');
     var logoutLabel = document.getElementById('logoutLabel');
@@ -1468,15 +1063,15 @@ $n         = dt_n();
 })();
 </script>
 
-<!-- ===================== Common JavaScript ===================== -->
+<!-- Page JavaScript -->
 <script nonce="<?= $n ?>">
     var CFG = <?= json_encode($cfg, $jsonFlags) ?>;
-    var CSRF = CFG.csrf;
-    var URL_SELF = CFG.self;
+    var reqSeq = 0;
+    var HEAD = '<thead><tr><th>#</th><th>Date</th><th>Bill</th><th>Payee</th><th>Description</th><th>Paid From</th>' +
+               '<th>Amount</th><th>Paid</th><th>Balance</th><th>Status</th></tr></thead>';
 
     toastr.options = { closeButton: true, progressBar: true, positionClass: 'toast-top-right', timeOut: 5000 };
 
-    /* ---------- Scroll to top ---------- */
     $(window).on('scroll', function () {
       $('.scroll-to-top').toggle($(this).scrollTop() > 100);
     });
@@ -1492,20 +1087,14 @@ $n         = dt_n();
 
     // POST helper: always sends CSRF, expects JSON
     function api(data) {
-      data.csrf_token = CSRF;
-      return $.ajax({ url: URL_SELF, type: 'POST', data: data, dataType: 'json' })
+      data.csrf_token = CFG.csrf;
+      return $.ajax({ url: CFG.self, type: 'POST', data: data, dataType: 'json' })
         .fail(function (xhr) {
           var msg = (xhr.responseJSON && xhr.responseJSON.message) || 'Request failed. Please try again.';
           toastr.error(msg);
         });
     }
-</script>
 
-<!-- ===================== Page JavaScript ===================== -->
-<script nonce="<?= $n ?>">
-    var reqSeq = 0;
-
-    /* ---------- Helpers ---------- */
     // "$1,200.00", "-$25.00" (never "-$0.00")
     function money(n) {
       n = Number(n) || 0;
@@ -1513,93 +1102,63 @@ $n         = dt_n();
       return ((n < 0 && Number(s.replace(/,/g, '')) !== 0) ? '-$' : '$') + s;
     }
 
-    // One data row of the report and of the export table (same 8 columns)
+    function tds(values) {
+      return values.map(function (v) { return '<td>' + esc(v) + '</td>'; }).join('');
+    }
+
     function rowCells(r, i) {
-      return '<td>' + (i + 1) + '</td>' +
-             '<td>' + esc(r.date) + '</td>' +
-             '<td>' + esc('#' + r.expense) + '</td>' +
-             '<td>' + esc(r.payee) + '</td>' +
-             '<td>' + esc(r.purpose) + '</td>' +
-             '<td>' + esc(r.description) + '</td>' +
-             '<td>' + esc(r.paidfrom) + '</td>' +
-             '<td>' + esc(money(r.amount)) + '</td>';
+      return tds([i + 1, r.date, r.bill, r.payee, r.description, r.paidfrom,
+                  money(r.amount), money(r.paid), money(r.balance), r.status]);
     }
 
-    // Cells of the Total row: "Total" in Payee, the total in Amount
-    function totalCells(total) {
-      return '<td></td><td></td><td></td>' +
-             '<td>Total</td>' +
-             '<td></td><td></td><td></td>' +
-             '<td>' + esc(money(total)) + '</td>';
+    function totalCells(t) {
+      return tds(['', '', '', 'Total', '', '', money(t.amount), money(t.paid), money(t.balance), '']);
     }
 
-    /* ---------- Selects (Select2, options preloaded by PHP, search enabled) ---------- */
-    $('#PurposeId').select2({
-      theme: 'bootstrap4',
-      width: '100%',
-      placeholder: 'Select Purpose',
-      allowClear: true,
-      minimumResultsForSearch: 0
-    });
-
-    $('#AccountId').select2({
-      theme: 'bootstrap4',
-      width: '100%',
-      placeholder: 'Select Account',
-      allowClear: true,
-      minimumResultsForSearch: 0
-    });
+    /* ---------- Selects ---------- */
+    $('#Status').select2({ theme: 'bootstrap4', width: '100%', placeholder: 'All Statuses', allowClear: true, minimumResultsForSearch: Infinity });
+    $('#AccountId').select2({ theme: 'bootstrap4', width: '100%', placeholder: 'Select Account', allowClear: true, minimumResultsForSearch: 0 });
 
     /* ---------- Report (printable block) ---------- */
     function buildReport(res) {
-      var h = '<div class="rp-wrap">';
-
       // CFG.company is escaped server side (dt_company_html)
-      h += '<div class="rp-head">' +
+      var h = '<div class="rp-wrap"><div class="rp-head">' +
              '<div class="rp-left">' + CFG.company + '</div>' +
              '<div class="rp-right">' +
                '<div class="rp-title">Expenses Report</div>' +
                '<div class="rp-dates"><b>Print Date:</b> ' + esc(res.date) + '</div>' +
                '<div class="rp-dates"><b>From:</b> ' + esc(res.from) + ' <b>To:</b> ' + esc(res.to) + '</div>' +
-               (res.purpose ? '<div class="rp-dates"><b>Purpose:</b> ' + esc(res.purpose) + '</div>' : '') +
+               (res.status ? '<div class="rp-dates"><b>Status:</b> ' + esc(res.status) + '</div>' : '') +
                (res.account ? '<div class="rp-dates"><b>Paid From:</b> ' + esc(res.account) + '</div>' : '') +
-             '</div>' +
-           '</div>';
+             '</div></div>';
 
-      h += '<table class="rp-table"><thead><tr>' +
-             '<th>#</th><th>Date</th><th>Expense</th><th>Payee</th><th>Purpose</th><th>Description</th><th>Paid From</th><th>Amount</th>' +
-           '</tr></thead><tbody>';
-
+      h += '<table class="rp-table">' + HEAD + '<tbody>';
       if (res.rows.length === 0) {
-        h += '<tr><td colspan="8" class="rp-empty">No expenses found.</td></tr>';
+        h += '<tr><td colspan="10" class="rp-empty">No expenses found.</td></tr>';
       }
       for (var i = 0; i < res.rows.length; i++) {
         h += '<tr>' + rowCells(res.rows[i], i) + '</tr>';
       }
-      h += '<tr class="tot">' + totalCells(res.total) + '</tr>';
-      h += '</tbody></table></div>';
+      h += '<tr class="tot">' + totalCells(res.total) + '</tr></tbody></table></div>';
       $('#dprint').html(h);
     }
 
-    /* ---------- Export bar (hidden #tblExport -> DataTables Buttons, ALL rows + Total row) ---------- */
+    /* ---------- Export bar (hidden #tblExport -> DataTables Buttons, all rows + Total row) ---------- */
     function buildExport(res) {
       if ($.fn.DataTable.isDataTable('#tblExport')) { $('#tblExport').DataTable().destroy(); }
       $('#exportBar').empty();
 
-      var t = '<table id="tblExport"><thead><tr>' +
-                '<th>#</th><th>Date</th><th>Expense</th><th>Payee</th><th>Purpose</th><th>Description</th><th>Paid From</th><th>Amount</th>' +
-              '</tr></thead><tbody>';
+      var t = '<table id="tblExport">' + HEAD + '<tbody>';
       for (var i = 0; i < res.rows.length; i++) {
         t += '<tr>' + rowCells(res.rows[i], i) + '</tr>';
       }
-      t += '<tr>' + totalCells(res.total) + '</tr>';
-      t += '</tbody></table>';
+      t += '<tr>' + totalCells(res.total) + '</tr></tbody></table>';
       $('#exportHold').html(t);
 
-      var title = 'Expenses Report';
+      var filters = (res.status ? ' | Status: ' + res.status : '') + (res.account ? ' | Paid From: ' + res.account : '');
       var fname = ('Expenses Report ' + res.fromymd + ' to ' + res.toymd +
-                   (res.purpose ? ' ' + res.purpose : '') + (res.account ? ' ' + res.account : '')).replace(/[\\\/:*?"<>|]/g, '-');
-      var base  = { className: 'btn btn-secondary btn-sm', title: title, filename: fname, footer: false };
+                   (res.status ? ' ' + res.status : '') + (res.account ? ' ' + res.account : '')).replace(/[\\\/:*?"<>|]/g, '-');
+      var base  = { className: 'btn btn-secondary btn-sm', title: 'Expenses Report', filename: fname, footer: false };
 
       var dt = $('#tblExport').DataTable({
         paging: false, searching: false, ordering: false, info: false, autoWidth: false,
@@ -1610,18 +1169,17 @@ $n         = dt_n();
           $.extend({}, base, { extend: 'excelHtml5', text: '<i class="fas fa-file-excel" aria-hidden="true"></i> Excel' }),
           $.extend({}, base, {
             extend: 'pdfHtml5', text: '<i class="fas fa-file-pdf" aria-hidden="true"></i> PDF',
-            orientation: 'portrait', pageSize: 'A4',
-            messageTop: res.company + ' | Print Date: ' + res.date + ' | From: ' + res.from + ' To: ' + res.to +
-                        (res.purpose ? ' | Purpose: ' + res.purpose : '') + (res.account ? ' | Paid From: ' + res.account : ''),
+            orientation: 'landscape', pageSize: 'A4',
+            messageTop: res.company + ' | Print Date: ' + res.date + ' | From: ' + res.from + ' To: ' + res.to + filters,
             customize: function (doc) {
-              doc.defaultStyle.fontSize = 9;
-              if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 9; }
+              doc.defaultStyle.fontSize = 8;
+              if (doc.styles && doc.styles.tableHeader) { doc.styles.tableHeader.fontSize = 8; }
               var tbl = null;
               $.each(doc.content, function (_, c) { if (c.table) { tbl = c.table; } });
               if (!tbl) { return; }
-              tbl.widths = [18, 50, 36, '*', 70, '*', 70, 52];
+              tbl.widths = [18, 48, '*', 75, '*', 75, 48, 48, 48, 34];
               $.each(tbl.body, function (_, row) {
-                if (row[7]) { row[7].alignment = 'right'; } // Amount column: header, rows and Total row
+                for (var c = 6; c <= 8; c++) { if (row[c]) { row[c].alignment = 'right'; } }
               });
             }
           }),
@@ -1637,7 +1195,7 @@ $n         = dt_n();
       $('#prtWrap').removeClass('d-none');
     }
 
-    /* ---------- Find (form submit, also on DOM ready with the defaults) ---------- */
+    /* ---------- Find (form submit, also on DOM ready) ---------- */
     function loadReport() {
       var from = $('#DateFrom').val();
       var to   = $('#DateTo').val();
@@ -1661,7 +1219,7 @@ $n         = dt_n();
         action: 'report',
         DateFrom: from,
         DateTo: to,
-        PurposeId: $('#PurposeId').val() || '',
+        Status: $('#Status').val() || '',
         AccountId: $('#AccountId').val() || ''
       }).done(function (res) {
         if (seq !== reqSeq) { return; } // a newer request is running
@@ -1685,7 +1243,6 @@ $n         = dt_n();
 
     $(document).ready(loadReport);
 
-    /* ---------- Print (only #dprint is visible, see @media print) ---------- */
     $('#btnPrint').on('click', function () { window.print(); });
 </script>
 </body>

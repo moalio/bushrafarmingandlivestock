@@ -363,6 +363,8 @@ function dt_icon(string $name): string
         'menu'       => '<line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/>',
         'logout'     => '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
         'caret'      => '<polyline points="6 9 12 15 18 9"/>',
+        'farms'      => '<circle cx="7" cy="16" r="4"/><circle cx="19" cy="18" r="2"/><path d="M4 13V6h5l2 4h6l3 4v2"/><path d="M10.5 18H17"/><path d="M15 10V4"/>',
+        'workspace'  => '<rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/>',
     ];
 
     return '<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
@@ -1283,6 +1285,7 @@ $logoUrl    = dt_find_logo(DT_LOGO_FILE);
 $bfMenu = [
     ['dashboard', 'Dashboard', 'home', 1, 'dashboard.php', []],
     ['livestock', 'Livestock', 'livestock', 3, 'livestock.php', []],
+    ['farms', 'Farms', 'farms', 13, 'farms.php', []],
     ['products', 'Products', 'products', 4, 'products.php', []],
     ['people', 'People', 'people', 6, 'customers.php', [
         ['Customers', 'customers.php', 1],
@@ -1290,7 +1293,9 @@ $bfMenu = [
         ['Shareholders', 'shareholders.php', 3],
         ['Employees', 'employees.php', 4],
         ['Lenders', 'lenders.php', 5],
+        ['Investees', 'investees.php', 6],
     ]],
+    ['workspace', 'Workspace', 'workspace', 14, 'workspace.php', []],
     ['accounting', 'Accounting', 'accounting', 7, 'chartofaccounts.php', [
         ['Chart of Accounts', 'chartofaccounts.php', 1],
         ['Receipts', 'receipts.php', 2],
@@ -1302,6 +1307,7 @@ $bfMenu = [
         ['Payrolls', 'payrolls.php', 7],
         ['Assets', 'assets.php', 8],
         ['General Journal', 'generaljournal.php', 10],
+        ['Investments', 'investments.php', 11],
     ]],
     ['reports', 'Reports', 'reports', 8, 'salesreport.php', [
         ['Sales Report', 'salesreport.php', 1],
@@ -1322,6 +1328,8 @@ $bfMenu = [
         ['Account Transfer', 'accounttransferreport.php', 14],
         ['Payrolls', 'payrollsreport.php', 15],
         ['Assets', 'assetsreport.php', 16],
+        ['Investments Report', 'investmentsreport.php', 24],
+        ['Farms Report', 'farmsreport.php', 25],
         ['Trial Balance', 'trialbalance.php', 22],
         ['Income Statement', 'incomestatement.php', 17],
         ['Equity Statement', 'equitystatement.php', 18],
