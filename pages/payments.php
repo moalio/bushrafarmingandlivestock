@@ -3209,7 +3209,6 @@ $n         = dt_n();
       var body = [row(r.to + ' Name', r.party), row('Phone', r.phone), row('Payment Method', r.method)];
       if (r.purchase) { body.push(row('Purchase', r.purchase)); }
       var usd = function (v) { v = String(v); return v.charAt(0) === '-' ? '-$' + v.slice(1) : '$' + v; };
-      body.push(row('Previous Balance', usd(r.previous)));
       body.push([{ text: r.to === 'Lender' ? 'Amount Given' : 'Amount Paid', bold: true, color: RED, fontSize: 12 }, { text: '$' + fmt(r.amount), bold: true, color: RED, fontSize: 12 }]);
 
       return {
@@ -3223,7 +3222,7 @@ $n         = dt_n();
         content: [
           { columns: head, columnGap: 8 },
           { canvas: [{ type: 'line', x1: 0, y1: 6, x2: 523, y2: 6, lineWidth: 2, lineColor: RED }], margin: [0, 0, 0, 12] },
-          { table: { widths: [160, '*'], body: body.concat([[{ text: 'Total Outstanding Balance', bold: true, color: RED, fontSize: 12 }, { text: usd(r.outstanding), bold: true, color: RED, fontSize: 12 }]]) }, layout: grid },
+          { table: { widths: [160, '*'], body: body.concat([[{ text: 'Remaining Balance', bold: true, color: RED, fontSize: 12 }, { text: usd(r.outstanding), bold: true, color: RED, fontSize: 12 }]]) }, layout: grid },
           { text: 'Thank you.', alignment: 'center', color: GREEN, bold: true, margin: [0, 28, 0, 0] }
         ]
       };
