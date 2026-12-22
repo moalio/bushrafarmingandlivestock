@@ -10,17 +10,20 @@ declare(strict_types=1);
  * One page, one AJAX action (POST, JSON): report. A filter card holds From, To and a Find button. The statement
  * builds itself on DOM ready with the defaults (first day of the month to today) and again on Find (form submit,
  * Enter works). It is a centered title block and one table (Opening Equity, Capital Contributed, Net Profit /
- * (Loss), Drawings, Closing Equity), a DataTables Buttons export bar of the same lines and a Print button.
+ * (Loss), Drawings, Other Equity Adjustments when not zero, Closing Equity), a DataTables Buttons export bar of
+ * the same lines and a Print button.
  * The page is read-only: it performs no INSERT, UPDATE or DELETE, writes no activity row and never touches
  * account balances. The GET request runs no database query.
  *
- * Opening Equity = all Capital less all Drawings dated before From, plus the net profit of the whole history
- * before From. Closing = Opening + Capital + Net Profit - Drawings (may be negative). The net profit follows
- * exactly the rules of pages/incomestatement.php (dt_net_profit_cents), so both pages show the same number for
- * the same dates: keep the two in step when a rule changes. Amounts are added as integer cents (dt_cents).
- *
- * Profit sharing (pages/equity.php, third tab) moves money from Retained Earnings to the investment account of each
- * owner. Both sides are Equity accounts, so the TOTAL owner's equity does not change and no line is needed here.
+ * Everything comes from journalentries / journallines.
+ *   Opening / Closing Equity = "Net Owner's Equity" of pages/balancesheet.php, as of the day before From / as of To.
+ *   Net Profit / (Loss)      = the final line of pages/incomestatement.php (after Other Income and Gains).
+ *   Drawings                 = movement of the 30100 account tree.
+ *   Capital Contributed      = movement of the other Equity accounts, in entries that do not touch Retained Earnings.
+ *   Other Equity Adjustments = whatever is left (direct Retained Earnings entries, VAT inside revenue, sale entries
+ *                              without a sale record), so the statement always adds up to the balance sheet.
+ * Keep the profit rules in step with incomestatement.php and the equity rules in step with balancesheet.php.
+ * Amounts are added as integer cents (dt_cents).
  *
  * Sidebar: same definition and permission ids as pages/equity.php (Farms, Workspace, Investees, Investments,
  * Investments Report and Farms Report included). Keep the menu in step with pages/dashboard.php.
@@ -42,6 +45,12 @@ if (!defined('DT_ALLOW_CDN')) {
 
 const DT_LOGO_FILE = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
+
+/** Equity accounts that are not invested capital (same map as balancesheet.php). */
+const DT_EQUITY_LINES = [
+    '30100' => 'drawings',
+    '30200' => 'retained',
+];
 
 /** Business-rule failure: message is shown to the user. */
 final class DtFail extends RuntimeException
@@ -358,22 +367,50 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Run a query that returns one sum over a date range and give it in cents.
+ * Sales of a date range as the journal booked them, with any VAT that sits inside revenue separated out.
+ * Copy of dt_journal_sales() in incomestatement.php.
  *
- * @param PDO                      $pdo   Connection.
- * @param string                   $sql   SQL returning one value, with the placeholders :f and :t.
- * @param array{f:string,t:string} $range Date range.
+ * @param PDO    $pdo  Connection.
+ * @param string $from First entry date (Y-m-d).
+ * @param string $to   Last entry date (Y-m-d).
  *
- * @return int Cents (0 when there is no row).
+ * @return list<array{net:int,vat:int}> Cents per journalled sale.
  */
-function dt_sum_cents(PDO $pdo, string $sql, array $range): int
+function dt_journal_sales(PDO $pdo, string $from, string $to): array
 {
-    return dt_cents(dt_q($pdo, $sql, $range)->fetchColumn());
+    $sql = 'SELECT e.sourcetype, e.sourceid, SUM(l.credit - l.debit) AS net,
+                   MAX(%1$s.vatamount) AS vat, MAX(%1$s.discountamount) AS discount,
+                   (SELECT COALESCE(SUM(x.linetotal), 0) FROM %3$s x WHERE x.%4$s = e.sourceid) AS gross
+              FROM journalentries e
+              JOIN journallines l ON l.journalentryid = e.journalentryid
+              JOIN accounts a ON a.accountid = l.accountid
+              JOIN %2$s %1$s ON %1$s.%4$s = e.sourceid
+             WHERE e.sourcetype = \'%5$s\' AND e.entrydate >= :f AND e.entrydate <= :t
+               AND (a.accounttype = \'Revenue\' OR (a.accounttype = \'Expense\'
+                    AND a.accountid NOT IN (SELECT cogsaccountid FROM invoices WHERE cogsaccountid IS NOT NULL
+                                            UNION SELECT cogsaccountid FROM fgsales)
+                    AND a.code <> \'5100\'))
+             GROUP BY e.sourcetype, e.sourceid';
+
+    $sales = [];
+    foreach ([['i', 'invoices', 'invoiceitems', 'invoiceid', 'sale'], ['s', 'fgsales', 'fgsaleitems', 'fgsaleid', 'fgsale']] as $p) {
+        foreach (dt_q($pdo, sprintf($sql, ...$p), ['f' => $from, 't' => $to])->fetchAll() as $r) {
+            $net      = dt_cents($r['net']);
+            $expected = dt_cents($r['gross']) - dt_cents($r['discount']);
+            $sales[]  = [
+                'net' => $net,
+                'vat' => max(0, min(dt_cents($r['vat']), $net - $expected)),
+            ];
+        }
+    }
+
+    return $sales;
 }
 
 /**
- * Net profit of a date range in cents, by exactly the rules of the Income Statement:
- * (sales - returns) - (cost of goods sold - cost of returned goods) - payroll - asset write-downs - expenses.
+ * Net profit of a date range in cents: the final result of incomestatement.php, Other Income and Gains included
+ * (sales, finished goods, returns, cost of sales, payroll, expense bills, livestock expenses, store issues,
+ * adjustment gains and losses, depreciation, investment gains and losses and every other journalled line).
  *
  * @param PDO    $pdo  Connection.
  * @param string $from First day (Y-m-d).
@@ -383,85 +420,164 @@ function dt_sum_cents(PDO $pdo, string $sql, array $range): int
  */
 function dt_net_profit_cents(PDO $pdo, string $from, string $to): int
 {
-    $range = ['f' => $from, 't' => $to];
+    $cogsAccounts = [];
+    foreach (dt_q(
+        $pdo,
+        'SELECT cogsaccountid FROM invoices WHERE cogsaccountid IS NOT NULL
+         UNION SELECT cogsaccountid FROM fgsales
+         UNION SELECT accountid FROM accounts WHERE code = \'5100\' OR accountrole = \'cogs\''
+    )->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $cogsAccounts[(int)$id] = true;
+    }
+    $assetIds = [];
+    foreach (dt_q($pdo, 'SELECT assetid FROM assets WHERE assetdate <= :t', ['t' => $to])->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $assetIds[(int)$id] = true;
+    }
 
-    $sales = dt_sum_cents(
+    $rows = dt_q(
         $pdo,
-        'SELECT COALESCE(SUM(ii.linetotal), 0)
-           FROM invoiceitems ii
-           JOIN invoices i ON i.invoiceid = ii.invoiceid
-          WHERE i.invoicedate >= :f AND i.invoicedate <= :t',
-        $range
-    );
-    $cost = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(ii.quantity * ii.costeach), 0)
-           FROM invoiceitems ii
-           JOIN invoices i ON i.invoiceid = ii.invoiceid
-          WHERE i.invoicedate >= :f AND i.invoicedate <= :t',
-        $range
-    );
-    $returns = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(totalamount), 0) FROM salereturns WHERE returndate >= :f AND returndate <= :t',
-        $range
-    );
-    $returnedCost = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(sri.quantity * ii.costeach), 0)
-           FROM salereturnitems sri
-           JOIN salereturns r ON r.returnid = sri.returnid
-           JOIN invoiceitems ii ON ii.invoiceitemid = sri.invoiceitemid
-          WHERE r.returndate >= :f AND r.returndate <= :t',
-        $range
-    );
-    $payroll = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(pbi.amount), 0)
-           FROM payrollbillitems pbi
-           JOIN payrollbills pb ON pb.payrollbillid = pbi.payrollbillid
-          WHERE pb.billdate >= :f AND pb.billdate <= :t',
-        $range
-    );
-    $expenses = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE expensedate >= :f AND expensedate <= :t',
-        $range
-    );
-    $writeDowns = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(amount), 0) FROM assetadjustments WHERE adjustmentdate >= :f AND adjustmentdate <= :t',
-        $range
-    );
+        'SELECT e.sourcetype, e.sourceid, a.accountid, a.accounttype, SUM(l.debit) AS dr, SUM(l.credit) AS cr
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+           JOIN accounts a ON a.accountid = l.accountid
+          WHERE a.accounttype IN (\'Revenue\', \'Expense\') AND e.entrydate >= :f AND e.entrydate <= :t
+       GROUP BY e.sourcetype, e.sourceid, a.accountid, a.accounttype',
+        ['f' => $from, 't' => $to]
+    )->fetchAll();
 
-    return ($sales - $returns) - ($cost - $returnedCost) - $payroll - $writeDowns - $expenses;
+    $profit = 0;
+    foreach ($rows as $r) {
+        $source = strtolower((string)$r['sourcetype']);
+        $dr     = dt_cents($r['dr']);
+        $cr     = dt_cents($r['cr']);
+
+        if ($source === 'assetpurchase') {
+            if (isset($assetIds[(int)$r['sourceid']])) {
+                $dr = 0; // shown as an asset on the balance sheet
+            }
+        } elseif (str_starts_with($source, 'asset') || str_contains($source, 'depreciation') || str_starts_with($source, 'supply')) {
+            $cr = 0; // the write-down credit lowers the asset value on the balance sheet
+        }
+
+        $isCogs = isset($cogsAccounts[(int)$r['accountid']]) && (string)$r['accounttype'] === 'Expense';
+        if (($source === 'sale' || $source === 'fgsale') && !$isCogs) {
+            continue; // revenue and discount of a sale are added below
+        }
+        $profit -= $dr - $cr;
+    }
+
+    foreach (dt_journal_sales($pdo, $from, $to) as $s) {
+        $profit += $s['net'] - $s['vat'];
+    }
+
+    return $profit;
 }
 
 /**
- * Capital put in and money drawn out by the owners in a date range, in cents.
+ * "Net Owner's Equity" as balancesheet.php computes it, for all entries up to a date: every account that is not
+ * an asset or a liability, with the asset register's journal lines taken out of the accounts they were booked to.
+ *
+ * @param PDO    $pdo  Connection.
+ * @param string $date Last day (Y-m-d).
+ *
+ * @return int Cents.
+ */
+function dt_equity_balance_cents(PDO $pdo, string $date): int
+{
+    // Debit - credit of the equity side of the sheet.
+    $ledger = dt_cents(dt_q(
+        $pdo,
+        'SELECT COALESCE(SUM(l.debit - l.credit), 0)
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+           JOIN accounts a ON a.accountid = l.accountid
+          WHERE a.accounttype NOT IN (\'Assets\', \'Liability\') AND e.entrydate <= :d',
+        ['d' => $date]
+    )->fetchColumn());
+
+    $purchases = dt_cents(dt_q(
+        $pdo,
+        'SELECT COALESCE(SUM(l.debit), 0)
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+           JOIN assets s ON s.assetid = e.sourceid
+           JOIN accounts a ON a.accountid = l.accountid
+          WHERE a.accounttype NOT IN (\'Assets\', \'Liability\') AND e.sourcetype = \'assetpurchase\'
+            AND e.entrydate <= :d1 AND s.assetdate <= :d2',
+        ['d1' => $date, 'd2' => $date]
+    )->fetchColumn());
+
+    $writeDowns = dt_cents(dt_q(
+        $pdo,
+        'SELECT COALESCE(SUM(l.credit), 0)
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+           JOIN accounts a ON a.accountid = l.accountid
+          WHERE a.accounttype NOT IN (\'Assets\', \'Liability\') AND e.entrydate <= :d
+            AND (e.sourcetype LIKE \'asset%\' OR e.sourcetype LIKE \'%depreciation%\' OR e.sourcetype LIKE \'supply%\')
+            AND e.sourcetype <> \'assetpurchase\'',
+        ['d' => $date]
+    )->fetchColumn());
+
+    return -($ledger - $purchases + $writeDowns);
+}
+
+/**
+ * Capital put in and money drawn out by the owners in a date range, from the Equity accounts of the journal.
+ * An entry that touches Retained Earnings (profit sharing nets to zero) is not counted as capital.
  *
  * @param PDO    $pdo  Connection.
  * @param string $from First day (Y-m-d).
  * @param string $to   Last day (Y-m-d).
  *
- * @return array{Capital:int,Drawing:int} Cents per equity type (both positive).
+ * @return array{capital:int,drawings:int} Cents.
  */
-function dt_equity_cents(PDO $pdo, string $from, string $to): array
+function dt_owner_cents(PDO $pdo, string $from, string $to): array
 {
-    $totals = ['Capital' => 0, 'Drawing' => 0];
-    $rows   = dt_q(
+    $accounts = [];
+    foreach (dt_q($pdo, 'SELECT accountid, parentaccountid, code, accounttype FROM accounts')->fetchAll() as $a) {
+        $accounts[(int)$a['accountid']] = $a;
+    }
+    // Line of an account by its own code or a parent's code (as balancesheet.php does).
+    $lineOf = static function (int $id) use ($accounts): string {
+        $seen = [];
+        while (isset($accounts[$id]) && !isset($seen[$id])) {
+            $seen[$id] = true;
+            $code      = (string)$accounts[$id]['code'];
+            if (isset(DT_EQUITY_LINES[$code])) {
+                return DT_EQUITY_LINES[$code];
+            }
+            $id = (int)$accounts[$id]['parentaccountid'];
+        }
+
+        return 'invested';
+    };
+
+    $drawings = 0;
+    $invested = []; // entry id => cents
+    $retained = []; // entry id => true
+    foreach (dt_q(
         $pdo,
-        'SELECT equitytype, COALESCE(SUM(amount), 0) AS total
-           FROM equity
-          WHERE equitydate >= :f AND equitydate <= :t
-       GROUP BY equitytype',
+        'SELECT l.journalentryid, l.accountid, l.debit, l.credit
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+           JOIN accounts a ON a.accountid = l.accountid
+          WHERE a.accounttype = \'Equity\' AND e.entrydate >= :f AND e.entrydate <= :t',
         ['f' => $from, 't' => $to]
-    )->fetchAll();
-    foreach ($rows as $r) {
-        $totals[(string)$r['equitytype']] = dt_cents($r['total']);
+    )->fetchAll() as $r) {
+        $entry = (int)$r['journalentryid'];
+        $net   = dt_cents($r['debit']) - dt_cents($r['credit']);
+        $line  = $lineOf((int)$r['accountid']);
+        if ($line === 'drawings') {
+            $drawings += $net;
+        } elseif ($line === 'retained') {
+            $retained[$entry] = true;
+        } else {
+            $invested[$entry] = ($invested[$entry] ?? 0) - $net;
+        }
     }
 
-    return $totals;
+    return ['capital' => array_sum(array_diff_key($invested, $retained)), 'drawings' => $drawings];
 }
 
 /**
@@ -486,29 +602,26 @@ function dt_act_report(PDO $pdo): array
         throw new DtFail('The start date cannot be after the end date.');
     }
 
-    // Opening: the whole history up to the day before From.
-    $start     = '1000-01-01';
     $dayBefore = (new DateTimeImmutable($fromRaw))->modify('-1 day')->format('Y-m-d');
-    $earlier   = dt_equity_cents($pdo, $start, $dayBefore);
-    $opening   = $earlier['Capital'] - $earlier['Drawing'] + dt_net_profit_cents($pdo, $start, $dayBefore);
-
-    // The period itself.
-    $period  = dt_equity_cents($pdo, $fromRaw, $toRaw);
-    $net     = dt_net_profit_cents($pdo, $fromRaw, $toRaw);
-    $closing = $opening + $period['Capital'] + $net - $period['Drawing'];
+    $opening   = dt_equity_balance_cents($pdo, $dayBefore);
+    $closing   = dt_equity_balance_cents($pdo, $toRaw);
+    $owner     = dt_owner_cents($pdo, $fromRaw, $toRaw);
+    $net       = dt_net_profit_cents($pdo, $fromRaw, $toRaw);
+    $other     = $closing - ($opening + $owner['capital'] + $net - $owner['drawings']);
 
     return [
-        'success'  => true,
-        'from'     => date('M d, Y', strtotime($fromRaw)),
-        'to'       => date('M d, Y', strtotime($toRaw)),
-        'fromymd'  => $fromRaw,
-        'toymd'    => $toRaw,
-        'company'  => 'Bushra Farming and Livestock',
-        'opening'  => round($opening / 100, 2),
-        'capital'  => round($period['Capital'] / 100, 2),
-        'net'      => round($net / 100, 2),
-        'drawings' => round($period['Drawing'] / 100, 2),
-        'closing'  => round($closing / 100, 2),
+        'success'     => true,
+        'from'        => date('M d, Y', strtotime($fromRaw)),
+        'to'          => date('M d, Y', strtotime($toRaw)),
+        'fromymd'     => $fromRaw,
+        'toymd'       => $toRaw,
+        'company'     => 'Bushra Farming and Livestock',
+        'opening'     => round($opening / 100, 2),
+        'capital'     => round($owner['capital'] / 100, 2),
+        'net'         => round($net / 100, 2),
+        'drawings'    => round($owner['drawings'] / 100, 2),
+        'adjustments' => round($other / 100, 2),
+        'closing'     => round($closing / 100, 2),
     ];
 }
 
@@ -1340,14 +1453,18 @@ $n         = dt_n();
 
     // Ordered lines shared by the screen statement and the export (sec = section, it = item, tt = total)
     function reportLines(res) {
-      return [
+      var lines = [
         { t: 'sec', label: "Owner's Equity",      amt: '' },
         { t: 'it',  label: 'Opening Equity',      amt: money(res.opening) },
         { t: 'it',  label: 'Capital Contributed', amt: money(res.capital) },
         { t: 'it',  label: 'Net Profit / (Loss)', amt: money(res.net) },
-        { t: 'it',  label: 'Drawings',            amt: money(-res.drawings) },
-        { t: 'tt',  label: 'Closing Equity',      amt: money(res.closing) }
+        { t: 'it',  label: 'Drawings',            amt: money(-res.drawings) }
       ];
+      if (Number(res.adjustments) !== 0) {
+        lines.push({ t: 'it', label: 'Other Equity Adjustments', amt: money(res.adjustments) });
+      }
+      lines.push({ t: 'tt', label: 'Closing Equity', amt: money(res.closing) });
+      return lines;
     }
 
     /* ---------- Statement (printable block) ---------- */

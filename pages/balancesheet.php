@@ -14,13 +14,13 @@ declare(strict_types=1);
  * The page is read-only: it performs no INSERT, UPDATE or DELETE and writes no activity row. The GET request runs
  * no database query.
  *
- * The sheet is NOT forced to balance: the numbers are printed as computed (stock is valued at today's values, so a
- * past date cannot be asked). Every movement dated in the future (> today) is ignored. Amounts are added as integer
- * cents (dt_cents).
+ * The sheet is built from journalentries / journallines up to today (double entry: each amount counted once) and is
+ * NOT forced to balance: a difference, if any, is printed as its own line. Asset register values are shown on the
+ * Supplies / Equipments lines. Module registers (stock, payables, loans, investments) are only compared with the
+ * journal and reported as warnings. Amounts are added as integer cents (dt_cents).
  *
- * Cash = every account of type 'Assets' (any status, parents and children), movements summed per row, never as
- * parent + child balances. Account transfers are not added (net zero in total cash). Retained Earnings is the
- * all-time net profit (dt_net_profit_cents), so this page agrees with the Income Statement and the Equity Statement.
+ * Note: the Income Statement and Equity Statement compute profit from the module tables, so their profit can differ
+ * from Retained Earnings here.
  *
  * LOGIN REQUIRED: anonymous = login.php; needs Reports > Balance Sheet permission (8-19), also for the report action.
  * (The two comment lines below, "When login returns...", are old history: the check now runs in the request flow.)
@@ -335,118 +335,227 @@ function dt_cents(mixed $value): int
     return (int)round((float)$value * 100);
 }
 
-/**
- * Run a query that returns one sum over a date range and give it in cents.
- *
- * @param PDO                  $pdo    Connection.
- * @param string               $sql    SQL returning one value, with the placeholders :f and :t.
- * @param array{f:string,t:string} $range Date range.
- *
- * @return int Cents (0 when there is no row).
- */
-function dt_sum_cents(PDO $pdo, string $sql, array $range): int
-{
-    return dt_cents(dt_q($pdo, $sql, $range)->fetchColumn());
-}
+/** Asset accounts by chart-of-accounts code; sub-accounts inherit the line of their parent. */
+const DT_ASSET_LINES = [
+    '1000' => 'cash',
+    '1200' => 'receivable',
+    '1300' => 'livestockinventory',
+    '1400' => 'rawmaterials',
+    '1500' => 'workinprocess',
+    '1600' => 'finishedgoods',
+    '1700' => 'storeinventory',
+    '1800' => 'productinventory',
+];
+
+/** Liability accounts by code (same inheritance rule). */
+const DT_LIABILITY_LINES = [
+    '2000' => 'salariespayable',
+    '2100' => 'expensepayable',
+    '2200' => 'customerdeposits',
+    '2300' => 'payable',
+];
+
+/** Equity accounts that are not invested capital. */
+const DT_EQUITY_LINES = [
+    '30100' => 'drawings',
+    '30200' => 'retained',
+];
 
 /**
- * Net profit of a date range, in integer cents (negative for a loss), with the rules of the Income Statement:
- * net sales (livestock and product sales - sales returns) - cost of goods sold (costeach snapshot of the sold
- * lines - cost of the returned lines) - payroll charged by bill date - asset write-downs by adjustment date
- * - operating expenses by expense date.
+ * The line of an account according to a code map, looking at the account first and then at its parents.
  *
- * @param PDO    $pdo  Connection.
- * @param string $from First day (Y-m-d).
- * @param string $to   Last day (Y-m-d).
+ * @param array<int,array<string,mixed>> $accounts Accounts keyed by accountid.
+ * @param array<int|string,string>       $map      Code => line.
+ * @param int                            $id       Account id.
  *
- * @return int Net profit in cents.
+ * @return string|null Line key, or null when neither the account nor a parent is mapped.
  */
-function dt_net_profit_cents(PDO $pdo, string $from, string $to): int
+function dt_line_by_code(array $accounts, array $map, int $id): ?string
 {
-    $range = ['f' => $from, 't' => $to];
-
-    $sales    = 0;
-    $soldCost = 0;
-    $itemRows = dt_q(
-        $pdo,
-        'SELECT COALESCE(SUM(ii.linetotal), 0) AS sales, COALESCE(SUM(ii.quantity * ii.costeach), 0) AS cost
-           FROM invoiceitems ii
-           JOIN invoices i ON i.invoiceid = ii.invoiceid
-          WHERE i.invoicedate >= :f AND i.invoicedate <= :t',
-        $range
-    )->fetchAll();
-    foreach ($itemRows as $r) {
-        $sales    += dt_cents($r['sales']);
-        $soldCost += dt_cents($r['cost']);
+    $seen = [];
+    while (isset($accounts[$id]) && !isset($seen[$id])) {
+        $seen[$id] = true;
+        $code      = (string)$accounts[$id]['code'];
+        if (isset($map[$code])) {
+            return $map[$code];
+        }
+        $id = (int)$accounts[$id]['parentaccountid'];
     }
 
-    $returns = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(totalamount), 0) FROM salereturns WHERE returndate >= :f AND returndate <= :t',
-        $range
-    );
-
-    $returnedCost = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(sri.quantity * ii.costeach), 0)
-           FROM salereturnitems sri
-           JOIN salereturns r ON r.returnid = sri.returnid
-           JOIN invoiceitems ii ON ii.invoiceitemid = sri.invoiceitemid
-          WHERE r.returndate >= :f AND r.returndate <= :t',
-        $range
-    );
-
-    $payroll = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(pbi.amount), 0)
-           FROM payrollbillitems pbi
-           JOIN payrollbills pb ON pb.payrollbillid = pbi.payrollbillid
-          WHERE pb.billdate >= :f AND pb.billdate <= :t',
-        $range
-    );
-
-    $expenses = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(e.amount), 0)
-           FROM expenses e
-           JOIN accounts a ON a.accountid = e.expenseaccountid
-          WHERE e.expensedate >= :f AND e.expensedate <= :t',
-        $range
-    );
-
-    $writeDowns = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(amount), 0) FROM assetadjustments WHERE adjustmentdate >= :f AND adjustmentdate <= :t',
-        $range
-    );
-
-    return ($sales - $returns) - ($soldCost - $returnedCost) - ($payroll + $writeDowns + $expenses);
+    return null;
 }
 
 /**
- * Named parameters :d1 .. :dN that all hold the same date (each name is used once per statement).
+ * Account ids returned by a one-column query, as a lookup set.
  *
- * @param int    $count Number of placeholders in the statement.
- * @param string $date  Date (Y-m-d).
+ * @param PDO    $pdo Connection.
+ * @param string $sql SQL returning account ids (no placeholders).
  *
- * @return array<string,string> ['d1' => date, 'd2' => date, ...].
+ * @return array<int,true> Set keyed by account id.
  */
-function dt_date_params(int $count, string $date): array
+function dt_id_set(PDO $pdo, string $sql): array
 {
-    $params = [];
-    for ($k = 1; $k <= $count; $k++) {
-        $params['d' . $k] = $date;
+    $set = [];
+    foreach (dt_q($pdo, $sql)->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $set[(int)$id] = true;
     }
 
-    return $params;
+    return $set;
 }
 
 /**
- * Balance sheet as of today: assets, liabilities and owner's equity.
+ * Balance sheet line of every account.
  *
- * Separate aggregated statements (no join multiplies a sum; assets and their adjustments are summed per asset in a
- * derived table). Every value is turned into integer cents before it is added or subtracted. Nothing is clamped
- * except the remaining value of an asset (never below 0). The sheet is not forced to balance.
+ * Cash = the 1000 tree, the accounts offered for payment and the asset accounts that money tables use. An account
+ * with no rule falls into "Other Assets" / "Other Liabilities", so no balance is ever dropped.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<int,array{type:string,line:string}> Keyed by accountid.
+ */
+function dt_account_lines(PDO $pdo): array
+{
+    $accounts = [];
+    foreach (dt_q($pdo, 'SELECT accountid, parentaccountid, code, accountname, accounttype, showinpayment FROM accounts')->fetchAll() as $a) {
+        $accounts[(int)$a['accountid']] = $a;
+    }
+
+    $cashUsed = dt_id_set(
+        $pdo,
+        'SELECT accountid FROM receipts
+         UNION SELECT accountid FROM payments
+         UNION SELECT accountid FROM customerdeposits
+         UNION SELECT accountid FROM equity
+         UNION SELECT accountid FROM expensepayments
+         UNION SELECT accountid FROM payrollpayments
+         UNION SELECT fromaccountid FROM accounttransfers
+         UNION SELECT toaccountid FROM accounttransfers'
+    );
+    $invested = dt_id_set(
+        $pdo,
+        'SELECT debitaccountid FROM investments UNION SELECT creditaccountid FROM investmentdrawings'
+    );
+    $borrowed = dt_id_set(
+        $pdo,
+        "SELECT creditaccountid FROM receipts WHERE receivedfrom = 'Lender' AND creditaccountid IS NOT NULL
+         UNION SELECT debitaccountid FROM payments WHERE paidto = 'Lender' AND debitaccountid IS NOT NULL"
+    );
+
+    $lines = [];
+    foreach ($accounts as $id => $a) {
+        $type = (string)$a['accounttype'];
+        $name = (string)$a['accountname'];
+        if ($type === 'Assets') {
+            $line = dt_line_by_code($accounts, DT_ASSET_LINES, $id);
+            if ($line === null) {
+                if (isset($invested[$id]) || stripos($name, 'invest') !== false) {
+                    $line = 'investments';
+                } elseif (isset($cashUsed[$id]) || (int)$a['showinpayment'] === 1) {
+                    $line = 'cash';
+                } else {
+                    $line = 'otherassets';
+                }
+            }
+        } elseif ($type === 'Liability') {
+            $line = dt_line_by_code($accounts, DT_LIABILITY_LINES, $id)
+                ?? ((isset($borrowed[$id]) || stripos($name, 'loan') !== false) ? 'loans' : 'otherliabilities');
+        } elseif ($type === 'Equity') {
+            $line = dt_line_by_code($accounts, DT_EQUITY_LINES, $id) ?? 'invested';
+        } else {
+            $line = 'retained'; // Revenue and Expense accounts close into Retained Earnings
+        }
+        $lines[$id] = ['type' => $type, 'line' => $line];
+    }
+
+    return $lines;
+}
+
+/**
+ * Compare the sheet with the module registers. Nothing here changes a figure: it only reports differences, so that
+ * a record saved without a journal entry (or edited after it was journalled) does not stay unnoticed.
+ *
+ * Stock registers are current snapshots; the money registers are limited to dates up to today.
+ *
+ * @param PDO               $pdo   Connection.
+ * @param string            $today Date (Y-m-d).
+ * @param array<string,int> $v     Sheet lines in cents.
+ *
+ * @return list<string> Warnings.
+ */
+function dt_register_warnings(PDO $pdo, string $today, array $v): array
+{
+    $checks = [
+        'Livestock Inventory' => [$v['livestockinventory'],
+            'SELECT COALESCE(SUM(currentstock * costeach), 0) FROM livestock'],
+        'Product Inventory' => [$v['productinventory'],
+            'SELECT COALESCE(SUM(quantity * unitcost), 0) FROM products'],
+        'Raw Materials' => [$v['rawmaterials'],
+            'SELECT COALESCE(SUM(purchasecost), 0) FROM rawmaterialstock'],
+        'Work in Process' => [$v['workinprocess'],
+            'SELECT (SELECT COALESCE(SUM(totalcost), 0) FROM workinprocessmaterials WHERE usagedate <= :d1)
+                  + (SELECT COALESCE(SUM(amount), 0) FROM workinprocesscosts WHERE costdate <= :d2)
+                  - (SELECT COALESCE(SUM(totalcost), 0) FROM wiptransfers WHERE transferdate <= :d3)'],
+        'Finished Goods' => [$v['finishedgoods'],
+            'SELECT COALESCE(SUM(stockcost), 0) FROM finishedgoodstock'],
+        'Livestock Store' => [$v['storeinventory'],
+            'SELECT COALESCE(SUM(stockcost), 0) FROM livestockstorestock'],
+        'Unpaid payables' => [$v['payable'] + $v['salariespayable'] + $v['expensepayable'],
+            'SELECT (SELECT COALESCE(SUM(totalamount - paidamount), 0) FROM purchases WHERE purchasedate <= :d1)
+                  + (SELECT COALESCE(SUM(totalamount - paidamount), 0) FROM rawmaterialpurchases WHERE purchasedate <= :d2)
+                  + (SELECT COALESCE(SUM(totalamount - paidamount), 0) FROM fgpurchases WHERE purchasedate <= :d3)
+                  + (SELECT COALESCE(SUM(totalamount - paidamount), 0) FROM livestockstorepurchases WHERE purchasedate <= :d4)
+                  + (SELECT COALESCE(SUM(amount - paidamount), 0) FROM livestockexpenses WHERE expensedate <= :d5)
+                  + (SELECT COALESCE(SUM(amount - paidamount), 0) FROM fgexpenses WHERE expensedate <= :d6)
+                  + (SELECT COALESCE(SUM(amount - paidamount), 0) FROM workinprocesscosts WHERE costdate <= :d7)
+                  + (SELECT COALESCE(SUM(i.amount), 0) FROM expensebillitems i
+                       JOIN expensebills b ON b.expensebillid = i.expensebillid WHERE b.billdate <= :d8)
+                  - (SELECT COALESCE(SUM(amount), 0) FROM expensepayments WHERE paymentdate <= :d9)
+                  + (SELECT COALESCE(SUM(i.amount), 0) FROM payrollbillitems i
+                       JOIN payrollbills b ON b.payrollbillid = i.payrollbillid WHERE b.billdate <= :d10)
+                  - (SELECT COALESCE(SUM(amount), 0) FROM payrollpayments WHERE paymentdate <= :d11)
+                  - (SELECT COALESCE(SUM(amount), 0) FROM payments
+                      WHERE paidto = \'Supplier\' AND purchaseid IS NULL AND paymentdate <= :d12)'],
+        'Customer Deposits' => [$v['customerdeposits'],
+            'SELECT (SELECT COALESCE(SUM(amount), 0) FROM customerdeposits WHERE depositdate <= :d1)
+                  - (SELECT COALESCE(SUM(amount), 0) FROM customerdepositusages WHERE usagedate <= :d2)
+                  - (SELECT COALESCE(SUM(amount), 0) FROM customerdepositrefunds WHERE refunddate <= :d3)'],
+        'Loans Payable' => [$v['loans'],
+            'SELECT (SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE receivedfrom = \'Lender\' AND receiptdate <= :d1)
+                  - (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE paidto = \'Lender\' AND paymentdate <= :d2)'],
+        'Investments' => [$v['investments'],
+            'SELECT (SELECT COALESCE(SUM(amount), 0) FROM investments WHERE investmentdate <= :d1)
+                  - (SELECT COALESCE(SUM(amount), 0) FROM investmentdrawings WHERE drawingdate <= :d2)
+                  + (SELECT COALESCE(SUM(CASE WHEN resulttype = \'Gain\' THEN amount ELSE -amount END), 0)
+                       FROM investmentresults WHERE resultdate <= :d3)'],
+    ];
+
+    $warnings = [];
+    foreach ($checks as $label => [$sheet, $sql]) {
+        $count    = preg_match_all('/:d\d+/', $sql);
+        $params   = [];
+        for ($k = 1; $k <= $count; $k++) {
+            $params['d' . $k] = $today;
+        }
+        $register = dt_cents(dt_q($pdo, $sql, $params)->fetchColumn());
+        if ($register !== $sheet) {
+            $warnings[] = $label . ': the sheet (journal) shows ' . number_format($sheet / 100, 2)
+                . ', the module records show ' . number_format($register / 100, 2) . '.';
+        }
+    }
+
+    return $warnings;
+}
+
+/**
+ * Balance sheet as of today: assets, liabilities and owner's equity, from the journal.
+ *
+ * Every movement is one journal entry with equal debits and credits, so each amount is counted exactly once.
+ * skipbalance = 1 marks a cash line that receipts / payments / refunds also record. It exists to stop a page that
+ * adds those tables AND the journal from counting the cash twice. This report never adds those tables, so it must
+ * keep the flagged lines: they are the only cash side of their entries.
+ *
+ * One reclassification: whatever account an asset purchase was debited to (or a write-down credited to), the value
+ * is shown on the Supplies / Equipments line from the asset register, and removed from that account.
  *
  * @param PDO $pdo Connection.
  *
@@ -455,136 +564,133 @@ function dt_date_params(int $count, string $date): array
 function dt_act_report(PDO $pdo): array
 {
     $today = date('Y-m-d');
-    $cash  = 'IN (SELECT accountid FROM accounts WHERE accounttype = \'Assets\')'; // every Assets account, any status
+    $lines = dt_account_lines($pdo);
 
-    // A. Cash = money in - money out over every Assets account (account transfers are net zero, not added).
-    $c = dt_q(
+    // A. Ledger: debit - credit per account, all entries dated up to today (skipbalance lines included, see above).
+    $net = [];
+    foreach (dt_q(
         $pdo,
-        "SELECT
-           (SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE accountid {$cash} AND receiptdate <= :d1) AS rec,
-           (SELECT COALESCE(SUM(amount), 0) FROM customerdeposits WHERE accountid {$cash} AND depositdate <= :d2) AS dep,
-           (SELECT COALESCE(SUM(amount), 0) FROM equity WHERE equitytype = 'Capital' AND accountid {$cash} AND equitydate <= :d3) AS cap,
-           (SELECT COALESCE(SUM(paidamount), 0) FROM purchases WHERE paidfromaccountid {$cash} AND purchasedate <= :d4) AS purpaid,
-           (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE accountid {$cash} AND paymentdate <= :d5) AS pay,
-           (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE paidfromaccountid {$cash} AND expensedate <= :d6) AS exp,
-           (SELECT COALESCE(SUM(amount), 0) FROM salerefunds WHERE accountid {$cash} AND refunddate <= :d7) AS sref,
-           (SELECT COALESCE(SUM(amount), 0) FROM customerdepositrefunds WHERE accountid {$cash} AND refunddate <= :d8) AS dref,
-           (SELECT COALESCE(SUM(amount), 0) FROM payrollpayments WHERE accountid {$cash} AND paymentdate <= :d9) AS payroll,
-           (SELECT COALESCE(SUM(amount), 0) FROM equity WHERE equitytype = 'Drawing' AND accountid {$cash} AND equitydate <= :d10) AS draw",
-        dt_date_params(10, $today)
-    )->fetch();
-    $cashCents = dt_cents($c['rec']) + dt_cents($c['dep']) + dt_cents($c['cap'])
-        - dt_cents($c['purpaid']) - dt_cents($c['pay']) - dt_cents($c['exp']) - dt_cents($c['sref'])
-        - dt_cents($c['dref']) - dt_cents($c['payroll']) - dt_cents($c['draw']);
+        'SELECT l.accountid, SUM(l.debit) AS dr, SUM(l.credit) AS cr
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+          WHERE e.entrydate <= :d
+          GROUP BY l.accountid',
+        ['d' => $today]
+    )->fetchAll() as $r) {
+        $net[(int)$r['accountid']] = dt_cents($r['dr']) - dt_cents($r['cr']);
+    }
 
-    // B. Account Receivable = invoices - returns - receipts - deposits used + sale refunds (may be negative).
-    $r = dt_q(
+    // B. Take the asset register's journal lines out of the accounts they were booked to (the register shows them).
+    $moved      = 0;     // cents moved out of the ledger, must equal the register value
+    $reclassed  = 0;     // part of it that was booked to a non-asset account
+    foreach (dt_q(
         $pdo,
-        'SELECT
-           (SELECT COALESCE(SUM(totalamount), 0) FROM invoices WHERE invoicedate <= :d1) AS inv,
-           (SELECT COALESCE(SUM(totalamount), 0) FROM salereturns WHERE returndate <= :d2) AS ret,
-           (SELECT COALESCE(SUM(amount), 0) FROM receipts WHERE receiptdate <= :d3) AS rec,
-           (SELECT COALESCE(SUM(amount), 0) FROM customerdepositusages WHERE usagedate <= :d4) AS used,
-           (SELECT COALESCE(SUM(amount), 0) FROM salerefunds WHERE refunddate <= :d5) AS ref',
-        dt_date_params(5, $today)
-    )->fetch();
-    $receivable = dt_cents($r['inv']) - dt_cents($r['ret']) - dt_cents($r['rec'])
-        - dt_cents($r['used']) + dt_cents($r['ref']);
+        'SELECT l.accountid, SUM(l.debit) AS amount
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+           JOIN assets a ON a.assetid = e.sourceid
+          WHERE e.sourcetype = \'assetpurchase\' AND e.entrydate <= :d1 AND a.assetdate <= :d2
+          GROUP BY l.accountid',
+        ['d1' => $today, 'd2' => $today]
+    )->fetchAll() as $r) {
+        $id       = (int)$r['accountid'];
+        $amount   = dt_cents($r['amount']);
+        $net[$id] = ($net[$id] ?? 0) - $amount;
+        $moved   += $amount;
+        if (($lines[$id]['type'] ?? '') !== 'Assets') {
+            $reclassed += $amount;
+        }
+    }
+    foreach (dt_q(
+        $pdo,
+        'SELECT l.accountid, SUM(l.credit) AS amount
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+          WHERE e.entrydate <= :d
+            AND (e.sourcetype LIKE \'asset%\' OR e.sourcetype LIKE \'%depreciation%\' OR e.sourcetype LIKE \'supply%\')
+            AND e.sourcetype <> \'assetpurchase\'
+          GROUP BY l.accountid',
+        ['d' => $today]
+    )->fetchAll() as $r) {
+        $id       = (int)$r['accountid'];
+        $amount   = dt_cents($r['amount']);
+        $net[$id] = ($net[$id] ?? 0) + $amount;
+        $moved   -= $amount;
+    }
 
-    // C. Stock on hand today (a snapshot, no date).
-    $s = dt_q(
-        $pdo,
-        'SELECT
-           (SELECT COALESCE(SUM(currentstock * costeach), 0) FROM livestock) AS livestock,
-           (SELECT COALESCE(SUM(quantity * unitcost), 0) FROM products) AS products'
-    )->fetch();
-    $livestockInv = dt_cents($s['livestock']);
-    $productInv   = dt_cents($s['products']);
+    // C. Put every account balance on its line.
+    $v = array_fill_keys([
+        'cash', 'receivable', 'livestockinventory', 'rawmaterials', 'workinprocess', 'finishedgoods',
+        'storeinventory', 'productinventory', 'supplies', 'otherassets', 'investments', 'equipments',
+        'payable', 'salariespayable', 'expensepayable', 'customerdeposits', 'loans', 'otherliabilities',
+        'invested', 'retained', 'drawings',
+    ], 0);
+    foreach ($net as $id => $cents) {
+        if (!isset($lines[$id])) {
+            continue; // a line on a missing account shows up as a difference below
+        }
+        ['type' => $type, 'line' => $line] = $lines[$id];
+        // Assets and drawings are debit balances; liabilities, equity and profit are credit balances.
+        $v[$line] += ($type === 'Assets' || $line === 'drawings') ? $cents : -$cents;
+    }
 
-    // D. Equipments and Supplies: remaining value per asset (amount - adjustments dated <= today), never below 0.
-    $assetRows = dt_q(
+    // D. Asset register: remaining value per asset (amount - adjustments dated <= today), never below 0.
+    $register = 0;
+    foreach (dt_q(
         $pdo,
-        'SELECT a.assettype, a.amount, COALESCE(j.s, 0) AS adjusted
+        'SELECT a.assettype, a.issupply, a.amount, COALESCE(j.s, 0) AS adjusted
            FROM assets a
       LEFT JOIN (SELECT assetid, SUM(amount) AS s FROM assetadjustments WHERE adjustmentdate <= :d GROUP BY assetid) j
              ON j.assetid = a.assetid
           WHERE a.assetdate <= :d2',
         ['d' => $today, 'd2' => $today]
-    )->fetchAll();
-    $equipments = 0;
-    $supplies   = 0;
-    foreach ($assetRows as $a) {
+    )->fetchAll() as $a) {
         $remaining = max(0, dt_cents($a['amount']) - dt_cents($a['adjusted']));
-        if ((string)$a['assettype'] === 'Equipment') {
-            $equipments += $remaining;
-        } elseif ((string)$a['assettype'] === 'Supply') {
-            $supplies += $remaining;
-        }
+        $isSupply  = (int)$a['issupply'] === 1 || (string)$a['assettype'] === 'Supply';
+        $v[$isSupply ? 'supplies' : 'equipments'] += $remaining;
+        $register += $remaining;
     }
 
-    // E, F, G. Liabilities: payable to suppliers, unpaid payroll, customer deposits not used or refunded.
-    $l = dt_q(
-        $pdo,
-        'SELECT
-           (SELECT COALESCE(SUM(totalamount), 0) FROM purchases WHERE purchasedate <= :d1) AS purtotal,
-           (SELECT COALESCE(SUM(paidamount), 0) FROM purchases WHERE purchasedate <= :d2) AS purpaid,
-           (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE paymentdate <= :d3) AS pay,
-           (SELECT COALESCE(SUM(pbi.amount), 0) FROM payrollbillitems pbi
-              JOIN payrollbills pb ON pb.payrollbillid = pbi.payrollbillid WHERE pb.billdate <= :d4) AS billed,
-           (SELECT COALESCE(SUM(amount), 0) FROM payrollpayments WHERE paymentdate <= :d5) AS salpaid,
-           (SELECT COALESCE(SUM(amount), 0) FROM customerdeposits WHERE depositdate <= :d6) AS dep,
-           (SELECT COALESCE(SUM(amount), 0) FROM customerdepositusages WHERE usagedate <= :d7) AS used,
-           (SELECT COALESCE(SUM(amount), 0) FROM customerdepositrefunds WHERE refunddate <= :d8) AS dref',
-        dt_date_params(8, $today)
-    )->fetch();
-    $payable     = dt_cents($l['purtotal']) - dt_cents($l['purpaid']) - dt_cents($l['pay']);
-    $payrollLiab = dt_cents($l['billed']) - dt_cents($l['salpaid']);
-    $deposits    = dt_cents($l['dep']) - dt_cents($l['used']) - dt_cents($l['dref']);
-
-    // H. Equity: capital and drawings by date, retained earnings = all-time net profit up to today.
-    $q = dt_q(
-        $pdo,
-        "SELECT
-           (SELECT COALESCE(SUM(amount), 0) FROM equity WHERE equitytype = 'Capital' AND equitydate <= :d1) AS capital,
-           (SELECT COALESCE(SUM(amount), 0) FROM equity WHERE equitytype = 'Drawing' AND equitydate <= :d2) AS drawing",
-        dt_date_params(2, $today)
-    )->fetch();
-    $invested = dt_cents($q['capital']);
-    $drawings = dt_cents($q['drawing']);
-    $retained = dt_net_profit_cents($pdo, '1000-01-01', $today);
-
-    $totalCurrent     = $cashCents + $receivable + $livestockInv + $productInv + $supplies;
-    $totalAssets      = $totalCurrent + $equipments;
-    $totalLiabilities = $payable + $payrollLiab + $deposits;
-    $netEquity        = $invested + $retained - $drawings;
+    $totalCurrent     = $v['cash'] + $v['receivable'] + $v['livestockinventory'] + $v['rawmaterials']
+        + $v['workinprocess'] + $v['finishedgoods'] + $v['storeinventory'] + $v['productinventory']
+        + $v['supplies'] + $v['otherassets'];
+    $totalAssets      = $totalCurrent + $v['investments'] + $v['equipments'];
+    $totalLiabilities = $v['payable'] + $v['salariespayable'] + $v['expensepayable'] + $v['customerdeposits']
+        + $v['loans'] + $v['otherliabilities'];
+    $netEquity        = $v['invested'] + $v['retained'] - $v['drawings'];
     $totalLE          = $totalLiabilities + $netEquity;
+    $difference       = $totalAssets - $totalLE; // 0 when the books are complete; never forced
 
-    $out = static fn (int $cents): float => round($cents / 100, 2);
+    $warnings = dt_register_warnings($pdo, $today, $v);
+    if ($register !== $moved) {
+        $warnings[] = 'Asset register (' . number_format($register / 100, 2) . ') does not match its journal entries ('
+            . number_format($moved / 100, 2) . ').';
+    }
+    if ($reclassed !== 0) {
+        $warnings[] = number_format($reclassed / 100, 2) . ' of asset purchases was booked to a non-asset account. '
+            . 'It is shown here as an asset, so profit or payables differ from the Trial Balance.';
+    }
+    if ($difference !== 0) {
+        $warnings[] = 'The sheet does not balance. Difference: ' . number_format($difference / 100, 2) . '.';
+    }
+
+    $v += [
+        'totalcurrent'     => $totalCurrent,
+        'totalassets'      => $totalAssets,
+        'totalliabilities' => $totalLiabilities,
+        'netequity'        => $netEquity,
+        'totalle'          => $totalLE,
+        'difference'       => $difference,
+    ];
 
     return [
-        'success' => true,
-        'date'    => date('M d, Y', strtotime($today)),
-        'dateymd' => $today,
-        'company' => 'Bushra Farming and Livestock',
-        'values'  => [
-            'cash'               => $out($cashCents),
-            'receivable'         => $out($receivable),
-            'livestockinventory' => $out($livestockInv),
-            'productinventory'   => $out($productInv),
-            'supplies'           => $out($supplies),
-            'totalcurrent'       => $out($totalCurrent),
-            'equipments'         => $out($equipments),
-            'totalassets'        => $out($totalAssets),
-            'payable'            => $out($payable),
-            'payrollliability'   => $out($payrollLiab),
-            'customerdeposits'   => $out($deposits),
-            'totalliabilities'   => $out($totalLiabilities),
-            'invested'           => $out($invested),
-            'retained'           => $out($retained),
-            'drawings'           => $out($drawings),
-            'netequity'          => $out($netEquity),
-            'totalle'            => $out($totalLE),
-        ],
+        'success'  => true,
+        'date'     => date('M d, Y', strtotime($today)),
+        'dateymd'  => $today,
+        'company'  => 'Bushra Farming and Livestock',
+        'balanced' => $difference === 0,
+        'warnings' => $warnings,
+        'values'   => array_map(static fn (int $cents): float => round($cents / 100, 2), $v),
     ];
 }
 
@@ -1438,24 +1544,39 @@ $n         = dt_n();
       { t: 'it',  l: 2, label: 'Cash',                 key: 'cash' },
       { t: 'it',  l: 2, label: 'Account Receivable',   key: 'receivable' },
       { t: 'it',  l: 2, label: 'Livestock Inventory',  key: 'livestockinventory' },
+      { t: 'it',  l: 2, label: 'Livestock Store',      key: 'storeinventory' },
+      { t: 'it',  l: 2, label: 'Raw Materials',        key: 'rawmaterials' },
+      { t: 'it',  l: 2, label: 'Work in Process',      key: 'workinprocess' },
+      { t: 'it',  l: 2, label: 'Finished Goods',       key: 'finishedgoods' },
       { t: 'it',  l: 2, label: 'Product Inventory',    key: 'productinventory' },
       { t: 'it',  l: 2, label: 'Supplies',             key: 'supplies' },
+      { t: 'it',  l: 2, label: 'Other Assets',         key: 'otherassets' },
       { t: 'tt',  l: 1, label: 'Total Current Assets', key: 'totalcurrent' },
-      { t: 'it',  l: 2, label: 'Equipments',           key: 'equipments' },
+      { t: 'it',  l: 2, label: 'Investments',          key: 'investments' },
+      { t: 'it',  l: 2, label: 'Equipments and Other Fixed Assets', key: 'equipments' },
       { t: 'tt',  l: 1, label: 'Total Assets',         key: 'totalassets' },
       { t: 'sp' },
       { t: 'sec', l: 0, label: 'Liabilities' },
       { t: 'it',  l: 2, label: 'Account Payable',      key: 'payable' },
-      { t: 'it',  l: 2, label: 'Payroll Liability',    key: 'payrollliability' },
+      { t: 'it',  l: 2, label: 'Salaries Payable',     key: 'salariespayable' },
+      { t: 'it',  l: 2, label: 'Expense Payables',     key: 'expensepayable' },
       { t: 'it',  l: 2, label: 'Customer Deposits',    key: 'customerdeposits' },
+      { t: 'it',  l: 2, label: 'Loans Payable',        key: 'loans' },
+      { t: 'it',  l: 2, label: 'Other Liabilities',    key: 'otherliabilities' },
       { t: 'tt',  l: 1, label: 'Total Liabilities',    key: 'totalliabilities' },
       { t: 'sec', l: 0, label: 'Owners Equity' },
       { t: 'it',  l: 2, label: 'Invested Capital',     key: 'invested' },
       { t: 'it',  l: 2, label: 'Add: Retained Earnings', key: 'retained' },
       { t: 'it',  l: 2, label: 'Less: Drawings',       key: 'drawings', neg: true },
       { t: 'tt',  l: 1, label: 'Net Owner\u2019s Equity', key: 'netequity' },
-      { t: 'gt',  l: 0, label: 'Total Liabilities and Owners Equity', key: 'totalle' }
+      { t: 'gt',  l: 0, label: 'Total Liabilities and Owners Equity', key: 'totalle' },
+      { t: 'gt',  l: 0, label: 'Difference (not balanced)', key: 'difference', nonzero: true }
     ];
+
+    // Rows to show: a "nonzero" row appears only when its value is not 0
+    function visibleRows(v) {
+      return ROWS.filter(function (rw) { return !rw.nonzero || Number(v[rw.key]) !== 0; });
+    }
 
     // Amount text of a row ('' for rows without a key); drawings arrive positive and are shown negative
     function rowAmount(rw, v) {
@@ -1475,8 +1596,9 @@ $n         = dt_n();
            '</div>';
 
       h += '<table class="rp-table"><tbody>';
-      for (var i = 0; i < ROWS.length; i++) {
-        var rw = ROWS[i];
+      var rows = visibleRows(res.values);
+      for (var i = 0; i < rows.length; i++) {
+        var rw = rows[i];
         if (rw.t === 'sp') {
           h += '<tr class="sp"><td></td><td></td></tr>';
           continue;
@@ -1494,8 +1616,9 @@ $n         = dt_n();
       $('#exportBar').empty();
 
       var t = '<table id="tblExport"><thead><tr><th>Description</th><th>Amount</th></tr></thead><tbody>';
-      for (var i = 0; i < ROWS.length; i++) {
-        var rw = ROWS[i];
+      var rows = visibleRows(res.values);
+      for (var i = 0; i < rows.length; i++) {
+        var rw = rows[i];
         if (rw.t === 'sp') { continue; }
         t += '<tr><td>' + esc(rw.label) + '</td><td>' + esc(rowAmount(rw, res.values)) + '</td></tr>';
       }
@@ -1547,6 +1670,9 @@ $n         = dt_n();
         if (res.success) {
           buildReport(res);
           buildExport(res);
+          $.each(res.warnings || [], function (_, w) {
+            toastr.warning(w, 'Check the books', { timeOut: 0, extendedTimeOut: 0, escapeHtml: true });
+          });
         } else {
           toastr.error(res.message);
         }

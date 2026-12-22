@@ -14,10 +14,10 @@ declare(strict_types=1);
  * The page is read-only: it performs no INSERT, UPDATE or DELETE and writes no activity row. The GET request
  * runs no database query.
  *
- * Accrual-style profit statement, not a cash report: money movements (receipts, payments, refunds, account
- * transfers, equity, customer deposits) are never revenue or expense, and goods bought become a cost only when
- * sold (the costeach snapshot of the invoice line). Payroll counts by bill date, paid or not; asset write-downs
- * count by adjustment date; buying an asset is not an expense. Amounts are added as integer cents (dt_cents).
+ * Accrual-style profit statement built from journalentries / journallines, like balancesheet.php, so the net result
+ * from the first record up to today equals the profit inside the balance sheet's Retained Earnings. Money movements
+ * are never revenue or expense. Revenue excludes VAT; discounts are shown as their own line. Amounts are added as
+ * integer cents (dt_cents).
  *
  * LOGIN REQUIRED: anonymous = login.php; needs Reports > Income Statement permission (8-17), also for the report action.
  * (The two comment lines below, "When login returns...", are old history: the check now runs in the request flow.)
@@ -353,24 +353,65 @@ function dt_valid_date(mixed $value): bool
 }
 
 /**
- * Run a query that returns one sum over a date range and give it in cents.
+ * Sales of a date range as the journal booked them, with any VAT that sits inside revenue separated out.
+ * The same function is used by incomestatement.php and balancesheet.php, so both remove the same VAT.
  *
- * @param PDO                  $pdo    Connection.
- * @param string               $sql    SQL returning one value, with the placeholders :f and :t.
- * @param array{f:string,t:string} $range Date range.
+ * Register rule: line totals are before the invoice discount and before VAT, so a sale is worth
+ * (lines - discount) without VAT. Whatever the entry credited above that, up to the VAT amount, is VAT.
  *
- * @return int Cents (0 when there is no row).
+ * @param PDO    $pdo  Connection.
+ * @param string $from First entry date (Y-m-d).
+ * @param string $to   Last entry date (Y-m-d).
+ *
+ * @return list<array{type:string,id:int,net:int,vat:int,discount:int,expected:int}> Cents per journalled sale;
+ *         net is revenue less discount debits and still includes the vat part.
  */
-function dt_sum_cents(PDO $pdo, string $sql, array $range): int
+function dt_journal_sales(PDO $pdo, string $from, string $to): array
 {
-    return dt_cents(dt_q($pdo, $sql, $range)->fetchColumn());
+    $sql = 'SELECT e.sourcetype, e.sourceid, SUM(l.credit - l.debit) AS net,
+                   MAX(%1$s.vatamount) AS vat, MAX(%1$s.discountamount) AS discount,
+                   (SELECT COALESCE(SUM(x.linetotal), 0) FROM %3$s x WHERE x.%4$s = e.sourceid) AS gross
+              FROM journalentries e
+              JOIN journallines l ON l.journalentryid = e.journalentryid
+              JOIN accounts a ON a.accountid = l.accountid
+              JOIN %2$s %1$s ON %1$s.%4$s = e.sourceid
+             WHERE e.sourcetype = \'%5$s\' AND e.entrydate >= :f AND e.entrydate <= :t
+               AND (a.accounttype = \'Revenue\' OR (a.accounttype = \'Expense\'
+                    AND a.accountid NOT IN (SELECT cogsaccountid FROM invoices WHERE cogsaccountid IS NOT NULL
+                                            UNION SELECT cogsaccountid FROM fgsales)
+                    AND a.code <> \'5100\'))
+             GROUP BY e.sourcetype, e.sourceid';
+
+    $sales = [];
+    foreach ([['i', 'invoices', 'invoiceitems', 'invoiceid', 'sale'], ['s', 'fgsales', 'fgsaleitems', 'fgsaleid', 'fgsale']] as $p) {
+        foreach (dt_q($pdo, sprintf($sql, ...$p), ['f' => $from, 't' => $to])->fetchAll() as $r) {
+            $net      = dt_cents($r['net']);
+            $discount = dt_cents($r['discount']);
+            $expected = dt_cents($r['gross']) - $discount;
+            $sales[]  = [
+                'type'     => (string)$r['sourcetype'],
+                'id'       => (int)$r['sourceid'],
+                'net'      => $net,
+                'vat'      => max(0, min(dt_cents($r['vat']), $net - $expected)),
+                'discount' => $discount,
+                'expected' => $expected,
+            ];
+        }
+    }
+
+    return $sales;
 }
 
 /**
- * Income statement of a date range.
+ * Income statement of a date range, from the journal (the same source as balancesheet.php).
  *
- * Separate aggregated statements (no join multiplies a sum). Every value is turned into integer cents before
- * it is added or subtracted. The net amount is returned as a positive number with its label.
+ * Every Revenue and Expense journal line of the range goes into exactly one line of the statement, so nothing is
+ * counted twice: the module tables are never added on top, they only name and split the lines (and supply the
+ * discount and VAT of a sale). skipbalance marks cash lines only, which are not revenue or expense.
+ *
+ * Same adjustments as the balance sheet: an asset purchase debited to an expense account is not an expense, and
+ * VAT sitting inside revenue is not revenue. Capitalised livestock expenses and store issues are part of livestock
+ * inventory (they become cost of goods sold when the animal is sold), so only expensed ones appear here.
  *
  * @param PDO $pdo Connection.
  *
@@ -392,116 +433,189 @@ function dt_act_report(PDO $pdo): array
     }
     $range = ['f' => $fromRaw, 't' => $toRaw];
 
-    // A. Sales and cost of the goods sold, by item type (cost = costeach snapshot of the invoice line).
-    $sales     = ['Livestock' => 0, 'Product' => 0];
-    $soldCost  = 0;
-    $itemTypes = dt_q(
+    $cogsAccounts = [];
+    foreach (dt_q(
         $pdo,
-        'SELECT ii.itemtype, COALESCE(SUM(ii.linetotal), 0) AS sales, COALESCE(SUM(ii.quantity * ii.costeach), 0) AS cost
-           FROM invoiceitems ii
-           JOIN invoices i ON i.invoiceid = ii.invoiceid
-          WHERE i.invoicedate >= :f AND i.invoicedate <= :t
-       GROUP BY ii.itemtype',
-        $range
-    )->fetchAll();
-    foreach ($itemTypes as $r) {
-        $sales[(string)$r['itemtype']] = dt_cents($r['sales']);
-        $soldCost += dt_cents($r['cost']);
+        'SELECT cogsaccountid FROM invoices WHERE cogsaccountid IS NOT NULL
+         UNION SELECT cogsaccountid FROM fgsales
+         UNION SELECT accountid FROM accounts WHERE code = \'5100\' OR accountrole = \'cogs\''
+    )->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $cogsAccounts[(int)$id] = true;
+    }
+    $assetIds = [];
+    foreach (dt_q($pdo, 'SELECT assetid FROM assets WHERE assetdate <= :t', ['t' => $toRaw])->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $assetIds[(int)$id] = true;
+    }
+    $writeDownTypes = [];
+    foreach (dt_q($pdo, 'SELECT adjustmentid, adjustmenttype FROM assetadjustments')->fetchAll() as $r) {
+        $writeDownTypes[(int)$r['adjustmentid']] = (string)$r['adjustmenttype'];
     }
 
-    // B. Sales returns.
-    $returns = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(totalamount), 0) FROM salereturns WHERE returndate >= :f AND returndate <= :t',
-        $range
-    );
+    // A. Classify every Revenue / Expense journal line of the range.
+    $adjustmentKinds = [
+        'livestockadjust'   => 'Livestock',
+        'rawmaterialadjust' => 'Raw Materials',
+    ];
+    $cogsGoods = 0;
+    $cogsFg    = 0;
+    $returns   = 0;
+    $payroll   = 0;
+    $lsExpense = 0;
+    $issues    = 0;
+    $depr      = 0;
+    $supplyAdj = 0;
+    $bills     = []; // label => cents
+    $losses    = [];
+    $others    = [];
+    $income    = [];
 
-    // C. Cost of the returned goods (back in stock, so it reduces the cost of sales).
-    $returnedCost = dt_sum_cents(
+    $rows = dt_q(
         $pdo,
-        'SELECT COALESCE(SUM(sri.quantity * ii.costeach), 0)
-           FROM salereturnitems sri
-           JOIN salereturns r ON r.returnid = sri.returnid
-           JOIN invoiceitems ii ON ii.invoiceitemid = sri.invoiceitemid
-          WHERE r.returndate >= :f AND r.returndate <= :t',
-        $range
-    );
-
-    // D. Payroll charged by bill date, paid or not.
-    $payroll = dt_sum_cents(
-        $pdo,
-        'SELECT COALESCE(SUM(pbi.amount), 0)
-           FROM payrollbillitems pbi
-           JOIN payrollbills pb ON pb.payrollbillid = pbi.payrollbillid
-          WHERE pb.billdate >= :f AND pb.billdate <= :t',
-        $range
-    );
-
-    // E. Operating expenses, one line per expense account used in the range.
-    $accountRows = dt_q(
-        $pdo,
-        'SELECT a.accountid, a.accountname, a.code, SUM(e.amount) AS total
-           FROM expenses e
-           JOIN accounts a ON a.accountid = e.expenseaccountid
-          WHERE e.expensedate >= :f AND e.expensedate <= :t
-       GROUP BY a.accountid, a.accountname, a.code
-       ORDER BY a.code ASC, a.accountid ASC',
-        $range
-    )->fetchAll();
-    $expenses     = [];
-    $accountCents = 0;
-    foreach ($accountRows as $r) {
-        $cents         = dt_cents($r['total']);
-        $accountCents += $cents;
-        $expenses[]    = ['name' => (string)$r['accountname'], 'amount' => round($cents / 100, 2)];
-    }
-
-    // F. Asset write-downs dated in the range.
-    $writeDowns = ['Depreciation' => 0, 'Supply Adjustment' => 0];
-    $adjusted   = dt_q(
-        $pdo,
-        'SELECT adjustmenttype, SUM(amount) AS total
-           FROM assetadjustments
-          WHERE adjustmentdate >= :f AND adjustmentdate <= :t
-       GROUP BY adjustmenttype',
-        $range
-    )->fetchAll();
-    foreach ($adjusted as $r) {
-        $writeDowns[(string)$r['adjustmenttype']] = dt_cents($r['total']);
-    }
-
-    $netSales      = $sales['Livestock'] + $sales['Product'] - $returns;
-    $cogs          = $soldCost - $returnedCost;
-    $grossProfit   = $netSales - $cogs;
-    $totalExpenses = $payroll + $writeDowns['Depreciation'] + $writeDowns['Supply Adjustment'] + $accountCents;
-    $net           = $grossProfit - $totalExpenses;
-
-    // G. Other income and gains: Revenue accounts, journal lines dated in the range. Sale, sale return and sale refund
-    //    entries are left out because the sales section above already counts them.
-    $incomeRows = dt_q(
-        $pdo,
-        'SELECT a.accountid, a.accountname, a.code, SUM(l.credit - l.debit) AS total
+        'SELECT e.sourcetype, e.sourceid, a.accountid, a.accountname, a.accounttype,
+                SUM(l.debit) AS dr, SUM(l.credit) AS cr
            FROM journallines l
-           JOIN journalentries j ON j.journalentryid = l.journalentryid
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
            JOIN accounts a ON a.accountid = l.accountid
-          WHERE a.accounttype = \'Revenue\'
-            AND j.sourcetype NOT IN (\'sale\', \'salereturn\', \'salerefund\')
-            AND j.entrydate >= :f AND j.entrydate <= :t
-       GROUP BY a.accountid, a.accountname, a.code
+          WHERE a.accounttype IN (\'Revenue\', \'Expense\') AND e.entrydate >= :f AND e.entrydate <= :t
+       GROUP BY e.sourcetype, e.sourceid, a.accountid, a.accountname, a.accounttype, a.code
        ORDER BY a.code ASC, a.accountid ASC',
         $range
     )->fetchAll();
-    $otherIncome = [];
-    $otherCents  = 0;
-    foreach ($incomeRows as $r) {
-        $cents = dt_cents($r['total']);
-        if ($cents === 0) {
+    foreach ($rows as $r) {
+        $source = strtolower((string)$r['sourcetype']);
+        $sid    = (int)$r['sourceid'];
+        $name   = (string)$r['accountname'];
+        $dr     = dt_cents($r['dr']);
+        $cr     = dt_cents($r['cr']);
+
+        $isAsset = str_starts_with($source, 'asset') || str_contains($source, 'depreciation') || str_starts_with($source, 'supply');
+        if ($source === 'assetpurchase') {
+            if (isset($assetIds[$sid])) {
+                $dr = 0; // shown as an asset on the balance sheet
+            }
+        } elseif ($isAsset) {
+            $cr = 0; // the write-down credit lowers the asset value on the balance sheet
+        }
+
+        $cost    = $dr - $cr;
+        $isSale  = $source === 'sale' || $source === 'fgsale';
+        $isBack  = $source === 'salereturn' || $source === 'salerefund';
+        $isCogs  = isset($cogsAccounts[(int)$r['accountid']]) && (string)$r['accounttype'] === 'Expense';
+
+        if ($isCogs && $source === 'fgsale') {
+            $cogsFg += $cost;
+        } elseif ($isCogs && ($source === 'sale' || $isBack)) {
+            $cogsGoods += $cost;
+        } elseif ($isSale) {
+            continue; // revenue and discount of a sale: section B
+        } elseif ($isBack) {
+            $returns += $cost;
+        } elseif ((string)$r['accounttype'] === 'Revenue') {
+            $label          = match (true) {
+                $source === 'livestockopening' => $name . ' (Opening Stock)',
+                str_contains($source, 'adjust') => $name . ' (Stock Increases)',
+                default => $name,
+            };
+            $income[$label] = ($income[$label] ?? 0) - $cost;
+        } elseif ($source === 'payrollbill') {
+            $payroll += $cost;
+        } elseif ($source === 'expensebill') {
+            $bills[$name] = ($bills[$name] ?? 0) + $cost;
+        } elseif ($source === 'livestockexpense') {
+            $lsExpense += $cost;
+        } elseif ($source === 'storeissue') {
+            $issues += $cost;
+        } elseif ($isAsset) {
+            $type = $writeDownTypes[$sid] ?? '';
+            if ($type === 'Depreciation') {
+                $depr += $cost;
+            } elseif ($type === 'Supply Adjustment') {
+                $supplyAdj += $cost;
+            } else {
+                $others[$name] = ($others[$name] ?? 0) + $cost;
+            }
+        } elseif (str_contains($source, 'adjust')) {
+            $kind          = $adjustmentKinds[$source] ?? $name;
+            $losses[$kind] = ($losses[$kind] ?? 0) + $cost;
+        } else {
+            $others[$name] = ($others[$name] ?? 0) + $cost;
+        }
+    }
+
+    // B. Sales: shown before discount, without VAT.
+    $sales     = ['Livestock' => 0, 'Product' => 0];
+    $fgSales   = 0;
+    $discounts = 0;
+    $warnings  = [];
+    foreach (dt_journal_sales($pdo, $fromRaw, $toRaw) as $s) {
+        $exVat      = $s['net'] - $s['vat'];
+        $shown      = $exVat + $s['discount'];
+        $discounts += $s['discount'];
+        if ($exVat !== $s['expected']) {
+            $warnings[] = ($s['type'] === 'fgsale' ? 'Finished goods sale #' : 'Sale #') . $s['id']
+                . ': its journal entry does not match the invoice lines less discount.';
+        }
+        if ($s['type'] === 'fgsale') {
+            $fgSales += $shown;
             continue;
         }
-        $otherCents   += $cents;
-        $otherIncome[] = ['name' => (string)$r['accountname'], 'amount' => round($cents / 100, 2)];
+        $byType = ['Livestock' => 0, 'Product' => 0];
+        foreach (dt_q(
+            $pdo,
+            'SELECT itemtype, SUM(linetotal) AS total FROM invoiceitems WHERE invoiceid = :id GROUP BY itemtype',
+            ['id' => $s['id']]
+        )->fetchAll() as $r) {
+            $byType[(string)$r['itemtype']] = dt_cents($r['total']);
+        }
+        $lines   = $byType['Livestock'] + $byType['Product'];
+        $product = $lines !== 0 ? (int)round($shown * $byType['Product'] / $lines) : 0;
+        $sales['Product']   += $product;
+        $sales['Livestock'] += $shown - $product;
     }
-    $finalNet = $net + $otherCents;
+
+    // C. Records in the range that have no journal entry are not in the figures; say so.
+    $unposted = [
+        'Sale'                  => ['invoices', 'invoiceid', 'invoicedate', 'sale', ''],
+        'Finished goods sale'   => ['fgsales', 'fgsaleid', 'saledate', 'fgsale', ''],
+        'Expense bill'          => ['expensebills', 'expensebillid', 'billdate', 'expensebill', ''],
+        'Payroll bill'          => ['payrollbills', 'payrollbillid', 'billdate', 'payrollbill', ''],
+        'Livestock expense'     => ['livestockexpenses', 'livestockexpenseid', 'expensedate', 'livestockexpense', ''],
+        'Store issue'           => ['livestockstoreissues', 'issueid', 'issuedate', 'storeissue', ''],
+        'Livestock adjustment'  => ['livestockadjustments', 'livestockadjustmentid', 'adjustmentdate', 'livestockadjust', ''],
+        'Raw material adjustment' => ['rawmaterialadjustments', 'rawmaterialadjustmentid', 'adjustmentdate', 'rawmaterialadjust', ''],
+    ];
+    foreach ($unposted as $label => [$table, $key, $date, $source]) {
+        $ids = dt_q(
+            $pdo,
+            "SELECT r.{$key} FROM {$table} r
+              WHERE r.{$date} >= :f AND r.{$date} <= :t
+                AND NOT EXISTS (SELECT 1 FROM journalentries e WHERE e.sourcetype = '{$source}' AND e.sourceid = r.{$key})",
+            $range
+        )->fetchAll(PDO::FETCH_COLUMN);
+        if ($ids !== []) {
+            $warnings[] = $label . ' #' . implode(', #', $ids) . ': no journal entry, so not included.';
+        }
+    }
+
+    $netSales      = $sales['Livestock'] + $sales['Product'] + $fgSales - $discounts - $returns;
+    $grossProfit   = $netSales - $cogsGoods - $cogsFg;
+    $totalExpenses = $payroll + $lsExpense + $issues + $depr + $supplyAdj
+        + array_sum($bills) + array_sum($losses) + array_sum($others);
+    $net           = $grossProfit - $totalExpenses;
+    $otherCents    = array_sum($income);
+    $finalNet      = $net + $otherCents;
+
+    $money = static fn (int $cents): float => round($cents / 100, 2);
+    $list  = static function (array $items, string $prefix = '') use ($money): array {
+        $out = [];
+        foreach ($items as $name => $cents) {
+            if ($cents !== 0) {
+                $out[] = ['name' => $prefix . $name, 'amount' => $money($cents)];
+            }
+        }
+
+        return $out;
+    };
 
     return [
         'success'           => true,
@@ -510,23 +624,31 @@ function dt_act_report(PDO $pdo): array
         'fromymd'           => $fromRaw,
         'toymd'             => $toRaw,
         'company'           => 'Bushra Farming and Livestock',
-        'livestocksales'    => round($sales['Livestock'] / 100, 2),
-        'productsales'      => round($sales['Product'] / 100, 2),
-        'salesreturns'      => round($returns / 100, 2),
-        'netsales'          => round($netSales / 100, 2),
-        'cogs'              => round($cogs / 100, 2),
-        'grossprofit'       => round($grossProfit / 100, 2),
-        'payroll'           => round($payroll / 100, 2),
-        'depreciation'      => round($writeDowns['Depreciation'] / 100, 2),
-        'supplyadjustments' => round($writeDowns['Supply Adjustment'] / 100, 2),
-        'expenses'          => $expenses,
-        'totalexpenses'     => round($totalExpenses / 100, 2),
-        'net'               => round(abs($net) / 100, 2),
+        'livestocksales'    => $money($sales['Livestock']),
+        'productsales'      => $money($sales['Product']),
+        'fgsales'           => $money($fgSales),
+        'discounts'         => $money($discounts),
+        'salesreturns'      => $money($returns),
+        'netsales'          => $money($netSales),
+        'cogs'              => $money($cogsGoods),
+        'fgcogs'            => $money($cogsFg),
+        'grossprofit'       => $money($grossProfit),
+        'payroll'           => $money($payroll),
+        'expensebills'      => $list($bills, 'Expense Bills: '),
+        'livestockexpenses' => $money($lsExpense),
+        'storeissues'       => $money($issues),
+        'adjustmentlosses'  => $list($losses, 'Adjustment Loss: '),
+        'depreciation'      => $money($depr),
+        'supplyadjustments' => $money($supplyAdj),
+        'expenses'          => $list($others),
+        'totalexpenses'     => $money($totalExpenses),
+        'net'               => $money(abs($net)),
         'netlabel'          => $net >= 0 ? 'Net Profit' : 'Net Loss',
-        'otherincome'       => $otherIncome,
-        'totalotherincome'  => round($otherCents / 100, 2),
-        'finalnet'          => round(abs($finalNet) / 100, 2),
+        'otherincome'       => $list($income),
+        'totalotherincome'  => $money($otherCents),
+        'finalnet'          => $money(abs($finalNet)),
         'finalnetlabel'     => $finalNet >= 0 ? 'Net Profit after Other Income' : 'Net Loss after Other Income',
+        'warnings'          => $warnings,
     ];
 }
 
@@ -1423,16 +1545,25 @@ $n         = dt_n();
         { t: 'sec', label: 'Revenues',           amt: '' },
         { t: 'it',  label: 'Livestock Sales',    amt: money(res.livestocksales) },
         { t: 'it',  label: 'Product Sales',      amt: money(res.productsales) },
+        { t: 'it',  label: 'Finished Goods Sales', amt: money(res.fgsales) },
+        { t: 'it',  label: 'Sales Discounts',    amt: money(-res.discounts) },
         { t: 'it',  label: 'Sales Returns',      amt: money(-res.salesreturns) },
         { t: 'tt',  label: 'Net Sales',          amt: money(res.netsales) },
         { t: 'sec', label: 'Cost of Sales',      amt: '' },
         { t: 'it',  label: 'Cost of Goods Sold', amt: money(res.cogs) },
+        { t: 'it',  label: 'Finished Goods Cost of Goods Sold', amt: money(res.fgcogs) },
         { t: 'tt',  label: 'Gross Profit',       amt: money(res.grossprofit) },
         { t: 'sec', label: 'Expenses',           amt: '' },
         { t: 'it',  label: 'Payroll Expense',    amt: money(res.payroll) },
+        { t: 'it',  label: 'Livestock Expenses', amt: money(res.livestockexpenses) },
+        { t: 'it',  label: 'Livestock Store Issues', amt: money(res.storeissues) },
         { t: 'it',  label: 'Depreciation',       amt: money(res.depreciation) },
         { t: 'it',  label: 'Supply Adjustments', amt: money(res.supplyadjustments) }
       ];
+      var extra = res.expensebills.concat(res.adjustmentlosses);
+      for (var k = 0; k < extra.length; k++) {
+        lines.push({ t: 'it', label: extra[k].name, amt: money(extra[k].amount) });
+      }
       for (var i = 0; i < res.expenses.length; i++) {
         lines.push({ t: 'it', label: res.expenses[i].name, amt: money(res.expenses[i].amount) });
       }
@@ -1543,6 +1674,10 @@ $n         = dt_n();
         if (res.success) {
           buildReport(res);
           buildExport(res);
+          toastr.clear();
+          $.each(res.warnings || [], function (_, w) {
+            toastr.warning(w, 'Check the books', { timeOut: 0, extendedTimeOut: 0, escapeHtml: true });
+          });
         } else {
           toastr.error(res.message);
         }

@@ -15,12 +15,10 @@ declare(strict_types=1);
  * The page is read-only: it performs no INSERT, UPDATE or DELETE and writes no activity row. The GET request
  * runs no database query.
  *
- * Direct-method CASH statement of a date range: only rows that moved money through the cash accounts are used
- * (invoices, purchase totals, payroll bills, asset adjustments and stock are never cash). Cash accounts = every
- * account of type 'Assets' (any status, parents and children), movements summed per row, so nothing is counted
- * twice. Account transfers net to zero and are not used; assets never move cash, so there is no Investing section.
- * Opening Cash is the running balance of ALL history before From, so Closing Cash of a range equals the Opening
- * Cash of the range that starts the next day, and equals the Cash line of the Balance Sheet for a range ending today.
+ * Direct-method CASH statement of a date range (Operating, Investing, Financing), built from journalentries /
+ * journallines like balancesheet.php, with the same cash accounts. Each entry counts once, by its net effect on cash.
+ * Investing = assets, investments, investment drawings and results. Financing = owner capital and drawings, lender
+ * loans and repayments. Closing Cash of a range ending today equals the Cash line of the Balance Sheet.
  * Amounts are added as integer cents (dt_cents).
  *
  * LOGIN REQUIRED: anonymous = login.php; needs Reports > Cash Flow permission (8-20), also for the report action.
@@ -356,56 +354,240 @@ function dt_valid_date(mixed $value): bool
     return $date !== false && $date->format('Y-m-d') === $value;
 }
 
-/**
- * Money that moved through the cash accounts in a date range, by kind, in integer cents (always positive).
- *
- * Cash accounts = every account of type 'Assets' (any status). Separate aggregated statements, each with the
- * placeholders :f and :t used once, so no join multiplies a sum. Account transfers, invoices, purchase totals,
- * payroll bills, assets and stock are never read.
- *
- * @param PDO    $pdo  Connection.
- * @param string $from First day (Y-m-d).
- * @param string $to   Last day (Y-m-d).
- *
- * @return array{customers:int,depositsin:int,depositrefunds:int,salerefunds:int,suppliers:int,payroll:int,expenses:int,capital:int,drawings:int} Cents.
- */
-function dt_cash_flows(PDO $pdo, string $from, string $to): array
-{
-    $cash  = 'IN (SELECT accountid FROM accounts WHERE accounttype = \'Assets\')';
-    $range = ['f' => $from, 't' => $to];
-    $sum   = static fn (string $sql): int => dt_cents(dt_q($pdo, $sql, $range)->fetchColumn());
+/** Asset accounts by chart-of-accounts code; sub-accounts inherit the line of their parent. */
+const DT_ASSET_LINES = [
+    '1000' => 'cash',
+    '1200' => 'receivable',
+    '1300' => 'livestockinventory',
+    '1400' => 'rawmaterials',
+    '1500' => 'workinprocess',
+    '1600' => 'finishedgoods',
+    '1700' => 'storeinventory',
+    '1800' => 'productinventory',
+];
 
-    return [
-        'customers' => $sum("SELECT COALESCE(SUM(amount), 0) FROM receipts
-                              WHERE accountid {$cash} AND receiptdate >= :f AND receiptdate <= :t"),
-        'depositsin' => $sum("SELECT COALESCE(SUM(amount), 0) FROM customerdeposits
-                               WHERE accountid {$cash} AND depositdate >= :f AND depositdate <= :t"),
-        'depositrefunds' => $sum("SELECT COALESCE(SUM(amount), 0) FROM customerdepositrefunds
-                                   WHERE accountid {$cash} AND refunddate >= :f AND refunddate <= :t"),
-        'salerefunds' => $sum("SELECT COALESCE(SUM(amount), 0) FROM salerefunds
-                                WHERE accountid {$cash} AND refunddate >= :f AND refunddate <= :t"),
-        // Paid to suppliers: the payment made with the purchase + later payments.
-        'suppliers' => $sum("SELECT COALESCE(SUM(paidamount), 0) FROM purchases
-                              WHERE paidfromaccountid {$cash} AND purchasedate >= :f AND purchasedate <= :t")
-            + $sum("SELECT COALESCE(SUM(amount), 0) FROM payments
-                     WHERE accountid {$cash} AND paymentdate >= :f AND paymentdate <= :t"),
-        'payroll' => $sum("SELECT COALESCE(SUM(amount), 0) FROM payrollpayments
-                            WHERE accountid {$cash} AND paymentdate >= :f AND paymentdate <= :t"),
-        'expenses' => $sum("SELECT COALESCE(SUM(amount), 0) FROM expenses
-                             WHERE paidfromaccountid {$cash} AND expensedate >= :f AND expensedate <= :t"),
-        'capital' => $sum("SELECT COALESCE(SUM(amount), 0) FROM equity
-                            WHERE equitytype = 'Capital' AND accountid {$cash} AND equitydate >= :f AND equitydate <= :t"),
-        'drawings' => $sum("SELECT COALESCE(SUM(amount), 0) FROM equity
-                             WHERE equitytype = 'Drawing' AND accountid {$cash} AND equitydate >= :f AND equitydate <= :t"),
-    ];
+/** Liability accounts by code (same inheritance rule). */
+const DT_LIABILITY_LINES = [
+    '2000' => 'salariespayable',
+    '2100' => 'expensepayable',
+    '2200' => 'customerdeposits',
+    '2300' => 'payable',
+];
+
+/** Equity accounts that are not invested capital. */
+const DT_EQUITY_LINES = [
+    '30100' => 'drawings',
+    '30200' => 'retained',
+];
+
+/**
+ * The line of an account according to a code map, looking at the account first and then at its parents.
+ *
+ * @param array<int,array<string,mixed>> $accounts Accounts keyed by accountid.
+ * @param array<int|string,string>       $map      Code => line.
+ * @param int                            $id       Account id.
+ *
+ * @return string|null Line key, or null when neither the account nor a parent is mapped.
+ */
+function dt_line_by_code(array $accounts, array $map, int $id): ?string
+{
+    $seen = [];
+    while (isset($accounts[$id]) && !isset($seen[$id])) {
+        $seen[$id] = true;
+        $code      = (string)$accounts[$id]['code'];
+        if (isset($map[$code])) {
+            return $map[$code];
+        }
+        $id = (int)$accounts[$id]['parentaccountid'];
+    }
+
+    return null;
 }
 
 /**
- * Cash flow statement of a date range (direct method).
+ * Account ids returned by a one-column query, as a lookup set.
  *
- * Operating = customers + deposits received - deposit refunds - sales refunds - suppliers - payroll - expenses.
- * Financing = capital - drawings. Opening Cash = net of all history before From (may be negative).
- * Closing Cash = Opening Cash + net change. Every value is integer cents until the output.
+ * @param PDO    $pdo Connection.
+ * @param string $sql SQL returning account ids (no placeholders).
+ *
+ * @return array<int,true> Set keyed by account id.
+ */
+function dt_id_set(PDO $pdo, string $sql): array
+{
+    $set = [];
+    foreach (dt_q($pdo, $sql)->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $set[(int)$id] = true;
+    }
+
+    return $set;
+}
+
+/**
+ * Balance sheet line of every account.
+ *
+ * Cash = the 1000 tree, the accounts offered for payment and the asset accounts that money tables use. An account
+ * with no rule falls into "Other Assets" / "Other Liabilities", so no balance is ever dropped.
+ *
+ * @param PDO $pdo Connection.
+ *
+ * @return array<int,array{type:string,line:string}> Keyed by accountid.
+ */
+function dt_account_lines(PDO $pdo): array
+{
+    $accounts = [];
+    foreach (dt_q($pdo, 'SELECT accountid, parentaccountid, code, accountname, accounttype, showinpayment FROM accounts')->fetchAll() as $a) {
+        $accounts[(int)$a['accountid']] = $a;
+    }
+
+    $cashUsed = dt_id_set(
+        $pdo,
+        'SELECT accountid FROM receipts
+         UNION SELECT accountid FROM payments
+         UNION SELECT accountid FROM customerdeposits
+         UNION SELECT accountid FROM equity
+         UNION SELECT accountid FROM expensepayments
+         UNION SELECT accountid FROM payrollpayments
+         UNION SELECT fromaccountid FROM accounttransfers
+         UNION SELECT toaccountid FROM accounttransfers'
+    );
+    $invested = dt_id_set(
+        $pdo,
+        'SELECT debitaccountid FROM investments UNION SELECT creditaccountid FROM investmentdrawings'
+    );
+    $borrowed = dt_id_set(
+        $pdo,
+        "SELECT creditaccountid FROM receipts WHERE receivedfrom = 'Lender' AND creditaccountid IS NOT NULL
+         UNION SELECT debitaccountid FROM payments WHERE paidto = 'Lender' AND debitaccountid IS NOT NULL"
+    );
+
+    $lines = [];
+    foreach ($accounts as $id => $a) {
+        $type = (string)$a['accounttype'];
+        $name = (string)$a['accountname'];
+        if ($type === 'Assets') {
+            $line = dt_line_by_code($accounts, DT_ASSET_LINES, $id);
+            if ($line === null) {
+                if (isset($invested[$id]) || stripos($name, 'invest') !== false) {
+                    $line = 'investments';
+                } elseif (isset($cashUsed[$id]) || (int)$a['showinpayment'] === 1) {
+                    $line = 'cash';
+                } else {
+                    $line = 'otherassets';
+                }
+            }
+        } elseif ($type === 'Liability') {
+            $line = dt_line_by_code($accounts, DT_LIABILITY_LINES, $id)
+                ?? ((isset($borrowed[$id]) || stripos($name, 'loan') !== false) ? 'loans' : 'otherliabilities');
+        } elseif ($type === 'Equity') {
+            $line = dt_line_by_code($accounts, DT_EQUITY_LINES, $id) ?? 'invested';
+        } else {
+            $line = 'retained'; // Revenue and Expense accounts close into Retained Earnings
+        }
+        $lines[$id] = ['type' => $type, 'line' => $line];
+    }
+
+    return $lines;
+}
+
+/**
+ * Statement line of one cash movement: by the journal source type first, then by what the money was exchanged for.
+ *
+ * @param string $source Journal sourcetype (lower case).
+ * @param string $party  receivedfrom / paidto of a receipt or payment ('' otherwise).
+ * @param string $other  Balance sheet line of the largest non-cash account of the entry.
+ * @param int    $cents  Net cash of the entry (+ in, - out).
+ *
+ * @return string Line key.
+ */
+function dt_cash_line(string $source, string $party, string $other, int $cents): string
+{
+    $loan = $cents >= 0 ? 'loansreceived' : 'loansrepaid';
+
+    if ($source === 'receipt' || $source === 'payment') {
+        if ($party === 'Lender' || $other === 'loans') {
+            return $loan;
+        }
+        if ($party === 'Supplier') {
+            return $cents >= 0 ? 'supplierrefunds' : 'suppliers';
+        }
+        if ($party === 'Customer') {
+            return $cents >= 0 ? 'customers' : 'salerefunds';
+        }
+    }
+    if (str_contains($source, 'investment')) {
+        if (str_contains($source, 'result')) {
+            return 'investmentresults';
+        }
+
+        return ($cents >= 0 || str_contains($source, 'drawing')) ? 'investmentdrawings' : 'investments';
+    }
+    if (str_starts_with($source, 'asset')) {
+        return 'assets';
+    }
+    if (str_contains($source, 'loan')) {
+        return $loan;
+    }
+    if (str_contains($source, 'capital')) {
+        return 'capital';
+    }
+    if (str_contains($source, 'drawing')) {
+        return 'drawings';
+    }
+
+    $bySource = [
+        'sale'                  => 'customers',
+        'fgsale'                => 'customers',
+        'salereturn'            => 'salerefunds',
+        'salerefund'            => 'salerefunds',
+        'customerdeposit'       => $cents >= 0 ? 'depositsin' : 'depositrefunds',
+        'customerdepositrefund' => 'depositrefunds',
+        'depositrefund'         => 'depositrefunds',
+        'purchase'              => 'purchases',
+        'rawmaterialpurchase'   => 'rawmaterials',
+        'wipcost'               => 'workinprocess',
+        'fgpurchase'            => 'finishedgoods',
+        'fgexpense'             => 'finishedgoods',
+        'storepurchase'         => 'store',
+        'livestockexpense'      => 'livestockexpenses',
+        'expensebill'           => 'expensebills',
+        'expensepayment'        => 'expensebills',
+        'expense'               => 'expenses',
+        'payrollbill'           => 'payroll',
+        'payrollpayment'        => 'payroll',
+    ];
+    if (isset($bySource[$source])) {
+        return $bySource[$source];
+    }
+
+    // Unknown source type (for example a manual journal entry): go by the other account.
+    return match ($other) {
+        'investments'        => $cents >= 0 ? 'investmentdrawings' : 'investments',
+        'loans'              => $loan,
+        'invested'           => 'capital',
+        'drawings'           => 'drawings',
+        'receivable'         => 'customers',
+        'customerdeposits'   => $cents >= 0 ? 'depositsin' : 'depositrefunds',
+        'payable'            => 'suppliers',
+        'salariespayable'    => 'payroll',
+        'expensepayable'     => 'expensebills',
+        'livestockinventory', 'productinventory' => 'purchases',
+        'rawmaterials'       => 'rawmaterials',
+        'workinprocess'      => 'workinprocess',
+        'finishedgoods'      => 'finishedgoods',
+        'storeinventory'     => 'store',
+        'otherassets'        => 'assets',
+        'retained'           => $cents < 0 ? 'expenses' : 'otheroperating',
+        default              => 'otheroperating',
+    };
+}
+
+/**
+ * Cash flow statement of a date range (direct method), from the journal.
+ *
+ * Cash accounts are the ones of the balance sheet (dt_account_lines). Each journal entry counts once, by its net
+ * effect on those accounts, so transfers between cash accounts and unpaid amounts drop out. The module tables are
+ * never added on top, which is why the skipbalance lines stay in (they are the cash side of their entry).
+ * Opening Cash = all entries before From, so Closing Cash for a range ending today equals the balance sheet Cash.
  *
  * @param PDO $pdo Connection.
  *
@@ -426,43 +608,111 @@ function dt_act_report(PDO $pdo): array
         throw new DtFail('The start date cannot be after the end date.');
     }
 
-    $p         = dt_cash_flows($pdo, $fromRaw, $toRaw);
-    $operating = $p['customers'] + $p['depositsin'] - $p['depositrefunds'] - $p['salerefunds']
-        - $p['suppliers'] - $p['payroll'] - $p['expenses'];
-    $financing = $p['capital'] - $p['drawings'];
-    $netChange = $operating + $financing;
+    $lines = dt_account_lines($pdo);
 
-    // Opening Cash: cash is a running balance, so it is the net of everything before From.
-    $dayBefore = (new DateTimeImmutable($fromRaw))->modify('-1 day')->format('Y-m-d');
-    $h         = dt_cash_flows($pdo, '1000-01-01', $dayBefore);
-    $opening   = ($h['customers'] + $h['depositsin'] + $h['capital'])
-        - ($h['depositrefunds'] + $h['salerefunds'] + $h['suppliers'] + $h['payroll'] + $h['expenses'] + $h['drawings']);
+    $entries = [];
+    foreach (dt_q(
+        $pdo,
+        'SELECT e.journalentryid, e.entrydate, e.sourcetype, e.sourceid, l.accountid, l.debit, l.credit
+           FROM journallines l
+           JOIN journalentries e ON e.journalentryid = l.journalentryid
+          WHERE e.entrydate <= :t',
+        ['t' => $toRaw]
+    )->fetchAll() as $r) {
+        $key = (int)$r['journalentryid'];
+        $entries[$key] ??= [
+            'date'   => (string)$r['entrydate'],
+            'source' => strtolower((string)$r['sourcetype']),
+            'sid'    => (int)$r['sourceid'],
+            'cash'   => 0,
+            'other'  => '',
+            'size'   => -1,
+        ];
+        $line  = $lines[(int)$r['accountid']]['line'] ?? '';
+        $cents = dt_cents($r['debit']) - dt_cents($r['credit']);
+        if ($line === 'cash') {
+            $entries[$key]['cash'] += $cents;
+        } elseif (abs($cents) > $entries[$key]['size']) {
+            $entries[$key]['size']  = abs($cents);
+            $entries[$key]['other'] = $line;
+        }
+    }
+
+    $parties = [
+        'receipt' => dt_q($pdo, 'SELECT receiptid, receivedfrom FROM receipts')->fetchAll(PDO::FETCH_KEY_PAIR),
+        'payment' => dt_q($pdo, 'SELECT paymentid, paidto FROM payments')->fetchAll(PDO::FETCH_KEY_PAIR),
+    ];
+
+    $v = array_fill_keys([
+        'customers', 'supplierrefunds', 'depositsin', 'depositrefunds', 'salerefunds', 'purchases', 'rawmaterials',
+        'workinprocess', 'finishedgoods', 'store', 'livestockexpenses', 'expensebills', 'expenses', 'payroll',
+        'suppliers', 'otheroperating',
+        'assets', 'investments', 'investmentdrawings', 'investmentresults',
+        'capital', 'drawings', 'loansreceived', 'loansrepaid',
+    ], 0);
+    $opening = 0;
+    foreach ($entries as $e) {
+        if ($e['cash'] === 0) {
+            continue;
+        }
+        if ($e['date'] < $fromRaw) {
+            $opening += $e['cash'];
+            continue;
+        }
+        $party = (string)($parties[$e['source']][$e['sid']] ?? '');
+        $v[dt_cash_line($e['source'], $party, $e['other'], $e['cash'])] += $e['cash'];
+    }
+
+    $investing = $v['assets'] + $v['investments'] + $v['investmentdrawings'] + $v['investmentresults'];
+    $financing = $v['capital'] + $v['drawings'] + $v['loansreceived'] + $v['loansrepaid'];
+    $netChange = array_sum($v);
+    $operating = $netChange - $investing - $financing;
     $closing   = $opening + $netChange;
 
-    $out = static fn (int $cents): float => round($cents / 100, 2);
+    // Money records in the range that have no journal entry are not in the figures; say so.
+    $unposted = [
+        'Receipt'                 => ['receipts', 'receiptid', 'receiptdate', 'receipt', '1 = 1'],
+        'Customer deposit'        => ['customerdeposits', 'depositid', 'depositdate', 'customerdeposit', '1 = 1'],
+        'Expense payment'         => ['expensepayments', 'expensepaymentid', 'paymentdate', 'expensepayment', '1 = 1'],
+        'Raw material purchase'   => ['rawmaterialpurchases', 'rawmaterialpurchaseid', 'purchasedate', 'rawmaterialpurchase', 'r.paidamount > 0'],
+        'Finished goods purchase' => ['fgpurchases', 'fgpurchaseid', 'purchasedate', 'fgpurchase', 'r.paidamount > 0'],
+        'Livestock store purchase' => ['livestockstorepurchases', 'purchaseid', 'purchasedate', 'storepurchase', 'r.paidamount > 0'],
+        'WIP cost'                => ['workinprocesscosts', 'workinprocesscostid', 'costdate', 'wipcost', 'r.paidamount > 0'],
+        'Livestock expense'       => ['livestockexpenses', 'livestockexpenseid', 'expensedate', 'livestockexpense', 'r.paidamount > 0'],
+        'Asset'                   => ['assets', 'assetid', 'assetdate', 'assetpurchase', '1 = 1'],
+    ];
+    $warnings = [];
+    foreach ($unposted as $label => [$table, $key, $date, $source, $paid]) {
+        $ids = dt_q(
+            $pdo,
+            "SELECT r.{$key} FROM {$table} r
+              WHERE r.{$date} >= :f AND r.{$date} <= :t AND {$paid}
+                AND NOT EXISTS (SELECT 1 FROM journalentries e WHERE e.sourcetype = '{$source}' AND e.sourceid = r.{$key})",
+            ['f' => $fromRaw, 't' => $toRaw]
+        )->fetchAll(PDO::FETCH_COLUMN);
+        if ($ids !== []) {
+            $warnings[] = $label . ' #' . implode(', #', $ids) . ': no journal entry, so not included.';
+        }
+    }
+
+    $v += [
+        'operating' => $operating,
+        'investing' => $investing,
+        'financing' => $financing,
+        'netchange' => $netChange,
+        'opening'   => $opening,
+        'closing'   => $closing,
+    ];
 
     return [
-        'success'        => true,
-        'from'           => date('M d, Y', strtotime($fromRaw)),
-        'to'             => date('M d, Y', strtotime($toRaw)),
-        'fromymd'        => $fromRaw,
-        'toymd'          => $toRaw,
-        'company'        => 'Bushra Farming and Livestock',
-        'customers'      => $out($p['customers']),
-        'depositsin'     => $out($p['depositsin']),
-        'depositrefunds' => $out($p['depositrefunds']),
-        'salerefunds'    => $out($p['salerefunds']),
-        'suppliers'      => $out($p['suppliers']),
-        'payroll'        => $out($p['payroll']),
-        'expenses'       => $out($p['expenses']),
-        'operating'      => $out($operating),
-        'capital'        => $out($p['capital']),
-        'drawings'       => $out($p['drawings']),
-        'financing'      => $out($financing),
-        'netchange'      => $out($netChange),
-        'opening'        => $out($opening),
-        'closing'        => $out($closing),
-    ];
+        'success'  => true,
+        'from'     => date('M d, Y', strtotime($fromRaw)),
+        'to'       => date('M d, Y', strtotime($toRaw)),
+        'fromymd'  => $fromRaw,
+        'toymd'    => $toRaw,
+        'company'  => 'Bushra Farming and Livestock',
+        'warnings' => $warnings,
+    ] + array_map(static fn (int $cents): float => round($cents / 100, 2), $v);
 }
 
 /**
@@ -1352,24 +1602,45 @@ $n         = dt_n();
 
     // Ordered lines shared by the screen statement and the export (sec = section, it = item, tt = total)
     function reportLines(res) {
-      return [
-        { t: 'sec', label: 'Operating Activities',                 amt: '' },
-        { t: 'it',  label: 'Cash Received from Customers',         amt: money(res.customers) },
-        { t: 'it',  label: 'Customer Deposits Received',           amt: money(res.depositsin) },
-        { t: 'it',  label: 'Customer Deposits Refunded',           amt: money(-res.depositrefunds) },
-        { t: 'it',  label: 'Sales Refunds Paid',                   amt: money(-res.salerefunds) },
-        { t: 'it',  label: 'Paid to Suppliers',                    amt: money(-res.suppliers) },
-        { t: 'it',  label: 'Payroll Paid',                         amt: money(-res.payroll) },
-        { t: 'it',  label: 'Expenses Paid',                        amt: money(-res.expenses) },
-        { t: 'tt',  label: 'Net Cash from Operating Activities',   amt: money(res.operating) },
-        { t: 'sec', label: 'Financing Activities',                 amt: '' },
-        { t: 'it',  label: 'Capital Contributed',                  amt: money(res.capital) },
-        { t: 'it',  label: 'Owner Drawings',                       amt: money(-res.drawings) },
-        { t: 'tt',  label: 'Net Cash from Financing Activities',   amt: money(res.financing) },
-        { t: 'tt',  label: 'Net Increase (Decrease) in Cash',      amt: money(res.netchange) },
-        { t: 'it',  label: 'Opening Cash',                         amt: money(res.opening) },
-        { t: 'tt',  label: 'Closing Cash',                         amt: money(res.closing) }
+      // [line type, label, value key, optional = shown only when not 0]
+      var rows = [
+        ['sec', 'Operating Activities'],
+        ['it', 'Cash Received from Customers', 'customers'],
+        ['it', 'Received from Suppliers', 'supplierrefunds', true],
+        ['it', 'Customer Deposits Received', 'depositsin'],
+        ['it', 'Customer Deposits Refunded', 'depositrefunds'],
+        ['it', 'Sales Refunds Paid', 'salerefunds'],
+        ['it', 'Livestock and Product Purchases', 'purchases'],
+        ['it', 'Raw Material Purchases', 'rawmaterials'],
+        ['it', 'Work in Process Costs', 'workinprocess'],
+        ['it', 'Finished Goods Purchases and Expenses', 'finishedgoods'],
+        ['it', 'Livestock Store Purchases', 'store'],
+        ['it', 'Livestock Expenses', 'livestockexpenses'],
+        ['it', 'Expense Bills Paid', 'expensebills'],
+        ['it', 'Other Expenses Paid', 'expenses'],
+        ['it', 'Payroll Paid', 'payroll'],
+        ['it', 'Later Payments to Suppliers', 'suppliers'],
+        ['it', 'Other Operating Cash', 'otheroperating', true],
+        ['tt', 'Net Cash from Operating Activities', 'operating'],
+        ['sec', 'Investing Activities'],
+        ['it', 'Asset Purchases and Sales', 'assets'],
+        ['it', 'Investments Made', 'investments'],
+        ['it', 'Investment Drawings Received', 'investmentdrawings'],
+        ['it', 'Investment Gains and Losses in Cash', 'investmentresults'],
+        ['tt', 'Net Cash from Investing Activities', 'investing'],
+        ['sec', 'Financing Activities'],
+        ['it', 'Capital Contributed', 'capital'],
+        ['it', 'Owner Drawings', 'drawings'],
+        ['it', 'Lender Loans Received', 'loansreceived'],
+        ['it', 'Lender Loan Repayments', 'loansrepaid'],
+        ['tt', 'Net Cash from Financing Activities', 'financing'],
+        ['tt', 'Net Increase (Decrease) in Cash', 'netchange'],
+        ['it', 'Opening Cash', 'opening'],
+        ['tt', 'Closing Cash', 'closing']
       ];
+      // Values arrive signed: money in is positive, money out is negative
+      return rows.filter(function (r) { return !r[3] || Number(res[r[2]]) !== 0; })
+        .map(function (r) { return { t: r[0], label: r[1], amt: r[2] ? money(res[r[2]]) : '' }; });
     }
 
     /* ---------- Statement (printable block) ---------- */
@@ -1468,6 +1739,10 @@ $n         = dt_n();
         if (res.success) {
           buildReport(res);
           buildExport(res);
+          toastr.clear();
+          $.each(res.warnings || [], function (_, w) {
+            toastr.warning(w, 'Check the books', { timeOut: 0, extendedTimeOut: 0, escapeHtml: true });
+          });
         } else {
           toastr.error(res.message);
         }

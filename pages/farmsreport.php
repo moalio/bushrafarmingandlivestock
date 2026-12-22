@@ -116,13 +116,34 @@ $reports = [
     'rmbuy'   => ['Raw material purchases', true, ...$purchase('rawmaterialpurchases', 'rawmaterialpurchaseid')],
     'rmadj'   => ['Raw material adjustments', true, ...$adjust('rawmaterialadjustments', 'rawmaterials', 'rawmaterialid', 'rawmaterialname')],
     'wip'     => ['Work in process batches (by start date)', true,
-        [['Start', 't'], ['Batch no', 't'], ['Batch name', 't'], ['Materials', 'm'], ['Other costs', 'm'], ['Total cost', 'm'], ['Transferred', 'm'], ['Left in WIP', 'm'], ['Status', 't']],
-        "SELECT b.startdate, CONCAT('WIP-', b.workinprocessbatchid), b.batchname, s.materialscost, s.othercosts, s.totalcost,
+        [['Start', 't'], ['Batch no', 't'], ['Batch name', 't'], ['Materials', 'm'], ['Farm activities', 'm'], ['Running costs', 'm'], ['Total cost', 'm'], ['Transferred', 'm'], ['Left in WIP', 'm'], ['Status', 't']],
+        "SELECT b.startdate, CONCAT('WIP-', b.workinprocessbatchid), b.batchname, s.materialscost, s.activitiescost, s.runningcosts, s.totalcost,
                 COALESCE(x.cost, 0), s.totalcost - COALESCE(x.cost, 0), b.status
            FROM workinprocessbatches b
            JOIN workinprocesssummary s ON s.workinprocessbatchid = b.workinprocessbatchid
       LEFT JOIN (SELECT workinprocessbatchid, SUM(totalcost) AS cost FROM wiptransfers GROUP BY workinprocessbatchid) x ON x.workinprocessbatchid = b.workinprocessbatchid
           WHERE b.startdate BETWEEN :f AND :t ORDER BY b.startdate"],
+    'wipmat'  => ['WIP raw materials used', true,
+        [['Date', 't'], ['Batch', 't'], ['Batch name', 't'], ['Raw material', 't'], ['Quantity', 'q'], ['Unit', 't'], ['Unit cost', 'm'], ['Total cost', 'm']],
+        "SELECT m.usagedate, CONCAT('WIP-', m.workinprocessbatchid), b.batchname, r.rawmaterialname, m.quantity, r.unit, m.costeach, m.totalcost
+           FROM workinprocessmaterials m
+      LEFT JOIN workinprocessbatches b ON b.workinprocessbatchid = m.workinprocessbatchid
+      LEFT JOIN rawmaterials r ON r.rawmaterialid = m.rawmaterialid
+          WHERE m.usagedate BETWEEN :f AND :t ORDER BY m.usagedate, m.workinprocessmaterialid"],
+    'wipact'  => ['WIP farm activities', true,
+        [['Date', 't'], ['Batch', 't'], ['Batch name', 't'], ['Activity', 't'], ['Payee', 't'], ['Description', 't'], ['Amount', 'm'], ['Paid', 'm'], ['Balance', 'm']],
+        "SELECT c.costdate, CONCAT('WIP-', c.workinprocessbatchid), b.batchname, c.activitytype, c.payee, c.description,
+                c.amount, c.paidamount, GREATEST(c.amount - c.paidamount, 0)
+           FROM workinprocesscosts c
+      LEFT JOIN workinprocessbatches b ON b.workinprocessbatchid = c.workinprocessbatchid
+          WHERE c.activitytype IS NOT NULL AND c.costdate BETWEEN :f AND :t ORDER BY c.costdate, c.workinprocesscostid"],
+    'wipcost' => ['WIP running costs', true,
+        [['Date', 't'], ['Batch', 't'], ['Batch name', 't'], ['Payee', 't'], ['Description', 't'], ['Amount', 'm'], ['Paid', 'm'], ['Balance', 'm']],
+        "SELECT c.costdate, CONCAT('WIP-', c.workinprocessbatchid), b.batchname, c.payee, c.description,
+                c.amount, c.paidamount, GREATEST(c.amount - c.paidamount, 0)
+           FROM workinprocesscosts c
+      LEFT JOIN workinprocessbatches b ON b.workinprocessbatchid = c.workinprocessbatchid
+          WHERE c.activitytype IS NULL AND c.costdate BETWEEN :f AND :t ORDER BY c.costdate, c.workinprocesscostid"],
     'trf'     => ['Transfers to finished goods', true,
         [['Date', 't'], ['Batch', 't'], ['Finished good', 't'], ['Quantity', 'q'], ['Unit', 't'], ['Total cost', 'm']],
         "SELECT w.transferdate, CONCAT('WIP-', w.workinprocessbatchid), g.finishedgoodname, w.quantity, g.unit, w.totalcost
@@ -145,6 +166,24 @@ $reports = [
            FROM fgquotations q LEFT JOIN customers c ON c.customerid = q.customerid
           WHERE q.quotationdate BETWEEN :f AND :t ORDER BY q.quotationdate'],
     'fgadj'   => ['Finished goods adjustments', true, ...$adjust('fgadjustments', 'finishedgoods', 'finishedgoodid', 'finishedgoodname')],
+    'fgexp'   => ['Finished goods expenses', true,
+        [['Date', 't'], ['No', 't'], ['Payee', 't'], ['Description', 't'], ['Expense account', 't'], ['Amount', 'm'], ['Paid', 'm'], ['Balance', 'm'], ['Status', 't']],
+        "SELECT e.expensedate, e.fgexpenseid, e.payee, e.description, a.accountname, e.amount, e.paidamount, GREATEST(e.amount - e.paidamount, 0),
+                CASE WHEN e.paidamount >= e.amount THEN 'Paid' WHEN e.paidamount > 0 THEN 'Partial' ELSE 'Unpaid' END
+           FROM fgexpenses e LEFT JOIN accounts a ON a.accountid = e.expenseaccountid
+          WHERE e.expensedate BETWEEN :f AND :t ORDER BY e.expensedate, e.fgexpenseid"],
+    'moves'   => ['Item moves', true,
+        [['Date', 't'], ['No', 't'], ['Direction', 't'], ['Type', 't'], ['Farm item', 't'], ['Product', 't'], ['Quantity', 'q'], ['Unit', 't'], ['To products', 'm'], ['From products', 'm']],
+        "SELECT v.moveddate, v.itemmoveid,
+                IF(v.direction = 'ToProduct', 'Farm to Products', 'Products to Farm'),
+                IF(v.itemtype = 'RawMaterial', 'Raw material', 'Finished good'),
+                COALESCE(r.rawmaterialname, g.finishedgoodname), p.productname, v.quantity, COALESCE(r.unit, g.unit),
+                IF(v.direction = 'ToProduct', v.totalcost, 0), IF(v.direction = 'FromProduct', v.totalcost, 0)
+           FROM itemmoves v
+      LEFT JOIN rawmaterials r ON v.itemtype = 'RawMaterial' AND r.rawmaterialid = v.itemid
+      LEFT JOIN finishedgoods g ON v.itemtype = 'FinishedGood' AND g.finishedgoodid = v.itemid
+      LEFT JOIN products p ON p.productid = v.productid
+          WHERE v.moveddate BETWEEN :f AND :t ORDER BY v.moveddate, v.itemmoveid"],
 ];
 
 $section = is_string($_GET['section'] ?? null) && isset($reports[$_GET['section']]) ? $_GET['section'] : '';
@@ -186,6 +225,12 @@ $summary = [
     'Finished goods purchases' => $data['fgbuy'][1][4],
     'Raw material stock'     => $data['rmstock'][1][4],
     'Finished goods stock'   => $data['fgstock'][1][4],
+    'WIP materials used'     => $data['wipmat'][1][7],
+    'WIP farm activities'    => $data['wipact'][1][6],
+    'WIP running costs'      => $data['wipcost'][1][5],
+    'Finished goods expenses' => $data['fgexp'][1][5],
+    'Moved to products'      => $data['moves'][1][8],
+    'Moved from products'    => $data['moves'][1][9],
 ];
 
 /* ---------- Menu: [label, icon, menu id, page, submenus] ---------- */
@@ -270,7 +315,7 @@ tfoot td{font-weight:600;background:var(--bg)}
 @media(min-width:769px){body.enlarged .side-menu{width:70px}body.enlarged .side-menu span,body.enlarged .nav-btn .ico:last-child,body.enlarged .sub,body.enlarged .brand-text{display:none}body.enlarged .side-menu a,body.enlarged .nav-btn{justify-content:center;padding:15px 0}}
 @media(max-width:768px){body{--side:0px}.topbar-left{width:70px}.brand-text,.user-name{display:none}.side-menu{transform:translateX(-100%)}body.sidebar-open .side-menu{transform:none;box-shadow:4px 0 24px rgba(0,0,0,.18)}}
 @page{size:A4 landscape;margin:8mm}
-@media print{.topbar,.side-menu,.footer,.no-print{display:none!important}body{background:#fff;font-size:10px}.content-page{margin:0;min-height:0}.content{padding:0}.panel{padding:0;box-shadow:none}.print-head{display:block}.table-responsive{overflow:visible}tr{break-inside:avoid}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+@media print{.topbar,.side-menu,.footer,.no-print{display:none!important}body{background:#fff;font-size:10px}.content-page{margin:0;min-height:0}.content{padding:0}.panel{padding:0;box-shadow:none}.print-head{display:block}.sum{grid-template-columns:repeat(5,1fr);gap:6px}.sum div{padding:6px;border:1px solid var(--line)}.sum b{font-size:14px}.table-responsive{overflow:visible}tr{break-inside:avoid}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
 </style>
 </head>
 <body>
@@ -424,7 +469,11 @@ tfoot td{font-weight:600;background:var(--bg)}
         return '"' + v.replace(/"/g, '""') + '"';
     }
     document.getElementById('csvBtn').addEventListener('click', function () {
-        var lines = [];
+        var lines = [csvCell('Summary')];
+        document.querySelectorAll('.sum div').forEach(function (card) {
+            lines.push(csvCell(card.firstChild.textContent) + ',' + csvCell(card.querySelector('b').textContent));
+        });
+        lines.push('');
         document.querySelectorAll('table[data-title]').forEach(function (table) {
             lines.push(csvCell(table.dataset.title));
             Array.prototype.forEach.call(table.rows, function (row) {
