@@ -18,10 +18,15 @@ declare(strict_types=1);
  * or event-handler attributes).
  *
  * Data source (real schema of bushrafarmingandlivestock.sql):
- *   sales        = invoices      (invoicedate, totalamount, paidamount)
- *   expenses     = expenses      (expensedate, amount)
- *   receivables  = invoices      (totalamount - paidamount)
- *   payables     = purchases     (totalamount - paidamount)
+ *   sales        = invoices + fgsales (total - discount + VAT)
+ *   receivables  = sales - paid - deposits used - returns + refunds
+ *                  - customer receipts not linked to an invoice
+ *   payables     = purchases, fgpurchases, rawmaterialpurchases,
+ *                  livestockstorepurchases (total - paid) + unpaid
+ *                  expense bills, payroll bills, WIP costs, livestock
+ *                  expenses and finished goods expenses
+ *                  - supplier payments not linked to a purchase
+ *   expenses     = expenses + expense bills (by expense / bill date)
  *   activity     = activitylogs  (+ users.name)
  * ---------------------------------------------------------------
  */
@@ -33,11 +38,69 @@ const DT_TREND_MONTHS   = 6;
 const DT_LOGO_FILE      = 'bushrofarmingandlivestocklogo.png'; // preferred logo file name
 const DT_LOGO_DIRS      = ['uploads', 'assets', 'images'];     // folders next to pages/ searched for the logo (in this order)
 
-/* Table and column names (fixed values, never user input). */
-const BF_SCHEMA = [
-    'sales'     => ['table' => 'invoices', 'date' => 'invoicedate', 'total' => 'totalamount', 'paid' => 'paidamount'],
-    'purchases' => ['table' => 'purchases', 'date' => 'purchasedate', 'total' => 'totalamount', 'paid' => 'paidamount'],
-    'expenses'  => ['table' => 'expenses', 'date' => 'expensedate', 'total' => 'amount'],
+/* Queries (fixed SQL, never user input). */
+
+/* Dated amounts per kind: each SELECT returns (d, amount). */
+const BF_DATED = [
+    'sales' => 'SELECT invoicedate AS d, totalamount - discountamount + vatamount AS amount FROM invoices
+                UNION ALL
+                SELECT saledate, totalamount - discountamount + vatamount FROM fgsales',
+    'expenses' => 'SELECT expensedate AS d, amount FROM expenses
+                   UNION ALL
+                   SELECT b.billdate, i.amount
+                     FROM expensebillitems i
+                     JOIN expensebills b ON b.expensebillid = i.expensebillid',
+];
+
+/*
+ * Open documents per kind: each SELECT returns (party, total, paid).
+ * party = customer / supplier id; 0 = bills that have no supplier.
+ * GREATEST(paidamount, linked money) never counts the same payment twice.
+ */
+const BF_DOCUMENTS = [
+    'sales' => 'SELECT i.customerid AS party,
+                       i.totalamount - i.discountamount + i.vatamount - COALESCE(rt.amount, 0) AS total,
+                       GREATEST(i.paidamount, COALESCE(rc.amount, 0)) + COALESCE(du.amount, 0) - COALESCE(rf.amount, 0) AS paid
+                  FROM invoices i
+                  LEFT JOIN (SELECT invoiceid, SUM(amount) AS amount FROM receipts
+                              WHERE invoiceid IS NOT NULL GROUP BY invoiceid) rc ON rc.invoiceid = i.invoiceid
+                  LEFT JOIN (SELECT invoiceid, SUM(amount) AS amount FROM customerdepositusages
+                              GROUP BY invoiceid) du ON du.invoiceid = i.invoiceid
+                  LEFT JOIN (SELECT invoiceid, SUM(totalamount) AS amount FROM salereturns
+                              GROUP BY invoiceid) rt ON rt.invoiceid = i.invoiceid
+                  LEFT JOIN (SELECT invoiceid, SUM(amount) AS amount FROM salerefunds
+                              GROUP BY invoiceid) rf ON rf.invoiceid = i.invoiceid
+                UNION ALL
+                SELECT customerid, totalamount - discountamount + vatamount, paidamount FROM fgsales',
+    'purchases' => 'SELECT p.supplierid AS party, p.totalamount AS total,
+                           GREATEST(p.paidamount, COALESCE(pm.amount, 0)) AS paid
+                      FROM purchases p
+                      LEFT JOIN (SELECT purchaseid, SUM(amount) AS amount FROM payments
+                                  WHERE purchaseid IS NOT NULL GROUP BY purchaseid) pm ON pm.purchaseid = p.purchaseid
+                    UNION ALL
+                    SELECT supplierid, totalamount, paidamount FROM fgpurchases
+                    UNION ALL
+                    SELECT supplierid, totalamount, paidamount FROM rawmaterialpurchases
+                    UNION ALL
+                    SELECT supplierid, totalamount, paidamount FROM livestockstorepurchases
+                    UNION ALL
+                    SELECT 0, SUM(amount), SUM(amountpaid) FROM expensebillitems GROUP BY expensebillid
+                    UNION ALL
+                    SELECT 0, SUM(amount), SUM(amountpaid) FROM payrollbillitems GROUP BY payrollbillid
+                    UNION ALL
+                    SELECT 0, amount, paidamount FROM workinprocesscosts
+                    UNION ALL
+                    SELECT 0, amount, paidamount FROM livestockexpenses
+                    UNION ALL
+                    SELECT 0, amount, paidamount FROM fgexpenses',
+];
+
+/* Money received / paid without a document: each SELECT returns (party, amount). */
+const BF_CREDITS = [
+    'sales' => "SELECT customerid AS party, SUM(amount) AS amount FROM receipts
+                 WHERE receivedfrom = 'Customer' AND invoiceid IS NULL GROUP BY customerid",
+    'purchases' => "SELECT supplierid AS party, SUM(amount) AS amount FROM payments
+                     WHERE paidto = 'Supplier' AND purchaseid IS NULL GROUP BY supplierid",
 ];
 
 /* ================================================================
@@ -169,10 +232,10 @@ function dt_time_ago(string $datetime): string
 }
 
 /**
- * Total of sales (invoices) or expenses from a date (included) to a date (excluded).
+ * Total of sales or expenses from a date (included) to a date (excluded).
  *
  * @param PDO    $pdo  Connection.
- * @param string $kind sales | expenses (key of BF_SCHEMA).
+ * @param string $kind sales | expenses (key of BF_DATED).
  * @param string $from First day (Y-m-d).
  * @param string $to   Day after the last day (Y-m-d).
  *
@@ -180,34 +243,43 @@ function dt_time_ago(string $datetime): string
  */
 function dt_total_between(PDO $pdo, string $kind, string $from, string $to): float
 {
-    $s = BF_SCHEMA[$kind];
+    $source = BF_DATED[$kind];
 
     return (float)dt_q(
         $pdo,
-        "SELECT COALESCE(SUM({$s['total']}), 0) FROM {$s['table']} WHERE {$s['date']} >= :f AND {$s['date']} < :t",
+        "SELECT COALESCE(SUM(x.amount), 0) FROM ({$source}) x WHERE x.d >= :f AND x.d < :t",
         ['f' => $from, 't' => $to]
     )->fetchColumn();
 }
 
 /**
- * Open balance of sales (receivables) or purchases (payables).
+ * Open balance of sales (receivables) or purchases and bills (payables).
+ * Unlinked money is netted per customer / supplier, so one party's advance
+ * never reduces another party's balance.
  * The tables have no due date column, so "overdue" cannot be computed;
- * the total invoiced / purchased is returned instead (used by the bars).
+ * the total invoiced / billed is returned too (used by the bars).
  *
  * @param PDO    $pdo  Connection.
- * @param string $kind sales | purchases (key of BF_SCHEMA).
+ * @param string $kind sales | purchases (key of BF_DOCUMENTS and BF_CREDITS).
  *
- * @return array{amount:float,count:int,invoiced:float} Open amount, open documents, total invoiced / purchased.
+ * @return array{amount:float,count:int,invoiced:float} Open amount, open documents, total invoiced / billed.
  */
 function dt_open_balance(PDO $pdo, string $kind): array
 {
-    $s   = BF_SCHEMA[$kind];
-    $row = dt_q(
+    $documents = BF_DOCUMENTS[$kind];
+    $credits   = BF_CREDITS[$kind];
+    $row       = dt_q(
         $pdo,
-        "SELECT COALESCE(SUM(CASE WHEN {$s['total']} - {$s['paid']} > 0.004 THEN {$s['total']} - {$s['paid']} ELSE 0 END), 0) AS amount,
-                COALESCE(SUM(CASE WHEN {$s['total']} - {$s['paid']} > 0.004 THEN 1 ELSE 0 END), 0) AS cnt,
-                COALESCE(SUM({$s['total']}), 0) AS invoiced
-           FROM {$s['table']}"
+        "SELECT COALESCE(SUM(GREATEST(p.due - COALESCE(c.amount, 0), 0)), 0) AS amount,
+                COALESCE(SUM(CASE WHEN p.due - COALESCE(c.amount, 0) > 0.004 THEN p.cnt ELSE 0 END), 0) AS cnt,
+                COALESCE(SUM(p.billed), 0) AS invoiced
+           FROM (SELECT d.party AS party,
+                        SUM(CASE WHEN d.total - d.paid > 0.004 THEN d.total - d.paid ELSE 0 END) AS due,
+                        SUM(CASE WHEN d.total - d.paid > 0.004 THEN 1 ELSE 0 END) AS cnt,
+                        SUM(d.total) AS billed
+                   FROM ({$documents}) d
+                  GROUP BY d.party) p
+           LEFT JOIN ({$credits}) c ON c.party = p.party"
     )->fetch();
 
     return ['amount' => (float)$row['amount'], 'count' => (int)$row['cnt'], 'invoiced' => (float)$row['invoiced']];
@@ -506,7 +578,7 @@ $prevMonth  = date('Y-m-01', strtotime('first day of last month'));
 $expNow  = dt_safe(static fn () => dt_total_between(dt_pdo(), 'expenses', $monthStart, $nextMonth));
 $expPrev = dt_safe(static fn () => dt_total_between(dt_pdo(), 'expenses', $prevMonth, $monthStart));
 
-// Open receivables (sales) and open payables (purchases).
+// Open receivables (sales) and open payables (purchases and bills).
 $receivables = dt_safe(static fn () => dt_open_balance(dt_pdo(), 'sales'));
 $payables    = dt_safe(static fn () => dt_open_balance(dt_pdo(), 'purchases'));
 

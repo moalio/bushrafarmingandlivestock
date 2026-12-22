@@ -3121,6 +3121,43 @@ $n         = dt_n();
 
     // Receipt PDF: same header as the invoices (logo, name, phone, email, address), same layout and brand colours.
     function receiptDoc(r) {
+      var doc = receiptDocBase(r), RED = '#9d1d22', rows = [];
+      doc.content[2].table.body.length = 3; // keep Name, Phone, Payment Method
+
+      function row(label, value, color, line) {
+        var l = { text: label, bold: true, fontSize: 12, color: color };
+        var v = { text: '$' + fmt(value), bold: true, fontSize: 12, color: color, alignment: 'right' };
+        if (line) { v.border = [false, true, false, false]; }
+        rows.push([l, v]);
+      }
+
+      var hasBalance = r.balance != null;
+      if (hasBalance) {
+        row(r.from === 'Lender' ? 'Amount Given' : 'Amount Due', Number(r.balance) + Number(r.amount), '#111111');
+      }
+      row('Amount Received', r.amount, RED);
+      if (hasBalance) { row('Outstanding Balance', r.balance, '#111111', true); }
+
+      doc.content.splice(3, 0, {
+        columns: [
+          { width: '*', text: '' },
+          {
+            width: 'auto',
+            table: { widths: [160, 100], body: rows },
+            layout: {
+              defaultBorder: false,
+              hLineWidth: function () { return 2.5; },
+              vLineWidth: function () { return 0; },
+              hLineColor: function () { return '#111111'; }
+            }
+          }
+        ],
+        margin: [0, 18, 0, 0]
+      });
+      return doc;
+    }
+
+    function receiptDocBase(r) {
       var RED = '#9d1d22', GREEN = '#0f7a37', GREY = '#6b727b', LINE = '#e9ecef';
       var brand = [{ text: r.company, bold: true, fontSize: 13, color: RED }];
       if (r.cophone)   { brand.push({ text: 'Phone: ' + r.cophone, fontSize: 9, color: GREY }); }
