@@ -3392,6 +3392,20 @@ $n         = dt_n();
       api({ action: 'voucher', kind: kind, id: id }).done(function (res) {
         if (!res.success) { toastr.error(res.message); return; }
         sendData = res.voucher;
+        (function (v) {
+          if (!v.cologo) { return; }
+          var img = new Image();
+          img.onload = function () {
+            var s = 300 / Math.max(img.width, img.height);
+            if (s >= 1) { return; }
+            var c = document.createElement('canvas');
+            c.width = Math.max(1, Math.round(img.width * s));
+            c.height = Math.max(1, Math.round(img.height * s));
+            c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+            v.cologo = c.toDataURL('image/png');
+          };
+          img.src = v.cologo;
+        }(sendData));
         var name = sendData.kind === 'deposit' ? 'Deposit Receipt' : 'Refund Voucher';
         $('#sendModalTitle').text('Send ' + name);
         $('#sEmail').val('').removeClass('is-invalid');
@@ -3445,8 +3459,10 @@ $n         = dt_n();
 
     $('#btnSendPrint').on('click', function () {
       if (!sendData) { return; }
+      var w = window.open('', '_blank');
+      if (!w) { toastr.warning('Allow pop-ups to open the PDF, then print it from there.'); return; }
       pdfMake.createPdf(voucherDoc(sendData)).getBlob(function (blob) {
-        var w = window.open(URL.createObjectURL(blob), '_blank');
+        w.location.href = URL.createObjectURL(blob);
         if (!w) { toastr.warning('Allow pop-ups to open the PDF, then print it from there.'); }
       });
     });
