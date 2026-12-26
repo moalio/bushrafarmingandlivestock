@@ -783,6 +783,29 @@ function farm_balance(PDO $pdo, int $id): int
  */
 function farm_accounts(PDO $pdo): array
 {
+    // Lookup by accountrole + accounttype. A sub-account without a role uses its parent's role.
+    $rows = $pdo->query("SELECT a.accountid, a.accountname, a.accounttype, COALESCE(a.accountrole, p.accountrole) AS role
+        FROM accounts a LEFT JOIN accounts p ON p.accountid = a.parentaccountid
+        WHERE a.status = 'ON' AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
+    $map = [
+        'Assets'    => ['cash' => 'paidfrom', 'rawmaterialinventory' => 'inventory', 'wip' => 'wip', 'fginventory' => 'fg', 'productinventory' => 'product'],
+        'Liability' => ['payable' => 'payable'],
+        'Expense'   => ['expense' => 'loss', 'loss' => 'loss', 'cogs' => 'cogs'],
+        'Revenue'   => ['gain' => 'gain', 'sales_revenue' => 'revenue'],
+    ];
+    $out = ['inventory' => [], 'paidfrom' => [], 'payable' => [], 'loss' => [], 'gain' => [], 'wip' => [], 'fg' => [], 'product' => [], 'revenue' => [], 'cogs' => []];
+    foreach ($rows as $r) {
+        $key = $map[$r['accounttype']][(string)$r['role']] ?? null;
+        if ($key !== null) {
+            $out[$key][(int)$r['accountid']] = (string)$r['accountname'];
+        }
+    }
+
+    return $out;
+}
+
+function farm_accounts_old(PDO $pdo): array
+{
     $rows = $pdo->query("SELECT a.accountid, a.accountname, a.accounttype, a.accountrole, a.dropdownroles FROM accounts a
         WHERE a.status = 'ON' AND a.accounttype IN ('Assets', 'Liability', 'Expense', 'Revenue')
           AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_ASSOC);
@@ -1903,7 +1926,7 @@ function farm_wip_account(array $accounts, int $wanted): int
     }
     $first = array_key_first($accounts['wip']);
     if ($first === null) {
-        throw new FarmFail('No Work in Process account found. Its dropdownroles must contain wip in Chart of Accounts.', '');
+        throw new FarmFail('No Work in Process account found. Its accountrole must be wip in Chart of Accounts.', '');
     }
 
     return (int)$first;
@@ -2371,7 +2394,7 @@ function farm_wip_transfer_save(PDO $pdo): array
     $wip      = farm_wip_account($accounts, (int)($_POST['wipaccountid'] ?? 0));
     $fgAcc    = array_key_first($accounts['fg']);
     if ($fgAcc === null) {
-        throw new FarmFail('No Finished Goods Inventory account found. Its dropdownroles must contain fginventory in Chart of Accounts.', '');
+        throw new FarmFail('No Finished Goods Inventory account found. Its accountrole must be fginventory in Chart of Accounts.', '');
     }
     $fgAcc = (int)$fgAcc;
 
@@ -2509,7 +2532,7 @@ function farm_wip_transfer_save_old(PDO $pdo): array
     $wip      = farm_wip_account($accounts, (int)($_POST['wipaccountid'] ?? 0));
     $fgAcc    = array_key_first($accounts['fg']);
     if ($fgAcc === null) {
-        throw new FarmFail('No Finished Goods Inventory account found. Its dropdownroles must contain fginventory in Chart of Accounts.', '');
+        throw new FarmFail('No Finished Goods Inventory account found. Its accountrole must be fginventory in Chart of Accounts.', '');
     }
     $fgAcc = (int)$fgAcc;
 
@@ -3058,7 +3081,7 @@ function farm_fgp_delete(PDO $pdo): array
 function farm_receivable_accounts(PDO $pdo): array
 {
     return $pdo->query("SELECT a.accountid, a.accountname FROM accounts a
-        WHERE a.status = 'ON' AND a.accounttype = 'Assets' AND a.accountname LIKE '%receivable%'
+        WHERE a.status = 'ON' AND a.accounttype = 'Assets' AND COALESCE(a.accountrole, (SELECT p.accountrole FROM accounts p WHERE p.accountid = a.parentaccountid)) = 'receivable'
           AND NOT EXISTS (SELECT 1 FROM accounts c WHERE c.parentaccountid = a.accountid) ORDER BY a.code")->fetchAll(PDO::FETCH_KEY_PAIR);
 }
 
@@ -3159,10 +3182,10 @@ function farm_fgs_input(PDO $pdo): array
     if ($unpaidCents > 0 && !isset(farm_receivable_accounts($pdo)[$recvableAcc])) {
         throw new FarmFail('Select the receivable account for the unpaid part.', 'fgs-receivable');
     }
-    if (!isset($accounts['gain'][$revAcc])) {
+    if (!isset($accounts['revenue'][$revAcc])) {
         throw new FarmFail('Select the sales revenue account.', 'fgs-revenue');
     }
-    if (!isset($accounts['loss'][$cogsAcc])) {
+    if (!isset($accounts['cogs'][$cogsAcc])) {
         throw new FarmFail('Select the cost of goods sold account.', 'fgs-cogs');
     }
 
@@ -3222,7 +3245,7 @@ function farm_fgs_write(PDO $pdo, array $d, int $editId): int
             $costCents += $groupCents;
         }
         if ($d['fgAcc'] === null) {
-            throw new FarmFail('No Finished Goods Inventory account found. Its dropdownroles must contain fginventory in Chart of Accounts.', '');
+            throw new FarmFail('No Finished Goods Inventory account found. Its accountrole must be fginventory in Chart of Accounts.', '');
         }
 
         $header = [
@@ -4188,9 +4211,9 @@ function farm_move_lookups(PDO $pdo): array
         'fg' => $stock('SELECT finishedgoodid AS id, finishedgoodname AS name, unit, availablequantity AS qty, stockcost AS cost FROM finishedgoodstock ORDER BY finishedgoodname'),
         'products' => $products,
         'acc' => [
-            'rm'      => $pair(array_diff_key($acc['inventory'], $acc['product']) ?: $acc['inventory']),
+            'rm'      => $pair($acc['inventory']),
             'fg'      => $pair($acc['fg']),
-            'product' => $pair($acc['product'] ?: $acc['inventory']),
+            'product' => $pair($acc['product']),
         ],
     ]];
 }
@@ -4233,7 +4256,7 @@ function farm_move_save(PDO $pdo): array
     if (!isset(($kind === 'RawMaterial' ? $accounts['inventory'] : $accounts['fg'])[$farmAcc])) {
         throw new FarmFail('Select the farm inventory account.', 'mv-farmacc');
     }
-    if (!isset($accounts['inventory'][$prodAcc])) {
+    if (!isset($accounts['product'][$prodAcc])) {
         throw new FarmFail('Select the product inventory account.', 'mv-prodacc');
     }
 
@@ -5968,12 +5991,12 @@ $fgsReceivable = farm_receivable_accounts(dt_pdo());
           </div>
           <div class="form-group col-md-4">
             <label for="fgs-revenue">Sales Revenue Account <span class="req">*</span> <span class="badge rmp-cr">Credit</span></label>
-            <select class="form-control" id="fgs-revenue" required><?= dt_rmp_opts($farmAccounts['gain'], 'Select account') ?></select>
+            <select class="form-control" id="fgs-revenue" required><?= dt_rmp_opts($farmAccounts['revenue'], 'Select account') ?></select>
             <div class="invalid-feedback">Sales Revenue Account is required.</div>
           </div>
           <div class="form-group col-md-4">
             <label for="fgs-cogs">Cost of Goods Sold Account <span class="req">*</span> <span class="badge rmp-dr">Debit</span></label>
-            <select class="form-control" id="fgs-cogs" required><?= dt_rmp_opts($farmAccounts['loss'], 'Select account') ?></select>
+            <select class="form-control" id="fgs-cogs" required><?= dt_rmp_opts($farmAccounts['cogs'], 'Select account') ?></select>
             <div class="invalid-feedback">Cost of Goods Sold Account is required.</div>
           </div>
         </div>
