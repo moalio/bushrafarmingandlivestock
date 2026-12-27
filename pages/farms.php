@@ -687,6 +687,9 @@ function farm_reply(array $data, int $code = 200): never
 /** Run $fn inside one transaction (rolled back on any error). */
 function farm_run(PDO $pdo, callable $fn): mixed
 {
+    if ($pdo->inTransaction()) {
+        return $fn();
+    }
     $pdo->beginTransaction();
     try {
         $result = $fn();
@@ -1990,6 +1993,13 @@ function farm_wip_detail(PDO $pdo): array
 
     $pos = farm_wip_position($pdo, $id);
 
+    $exM = array_column($list('SELECT workinprocessmaterialid, rawmaterialid, inventoryaccountid, note FROM workinprocessmaterials WHERE workinprocessbatchid = :b'), null, 'workinprocessmaterialid');
+    foreach ($materials as &$r) { $r += $exM[$r['id']]; }
+    unset($r);
+    $exT = array_column($list('SELECT wiptransferid, finishedgoodid, note FROM wiptransfers WHERE workinprocessbatchid = :b'), null, 'wiptransferid');
+    foreach ($transfers as &$r) { $r += $exT[$r['id']]; }
+    unset($r);
+
     // Replay the journal in posting order: a transfer takes its share of what existed before it; later costs stay in full
     $cat = [];
     foreach ($costs as $r)     { $cat['wipcost'][$r['id']]     = [$r['type'] !== '' ? 'a' : 'c', farm_cents($r['amount'])]; }
@@ -2302,6 +2312,7 @@ function farm_wip_activity_save(PDO $pdo): array
             $lines[] = [$payable, 0, $unpaidCents];
         }
         farm_wip_journal($pdo, 'wipcost', $cid, $date, "WIP-$batchId $type #$cid $payee - $desc", $totalCents, $lines);
+        farm_wip_check_remaining($pdo, $batchId);
 
         if ($paidCents > 0) {
             $pdo->prepare('SELECT accountid FROM accounts WHERE accountid = :a FOR UPDATE')->execute(['a' => $paidFrom]);
@@ -2342,6 +2353,75 @@ function farm_wip_cost_delete(PDO $pdo): array
     });
 
     return ['success' => true, 'message' => 'Running cost line removed.'];
+}
+
+/** Edit a material, running cost or transfer line: remove it, save it again, keep its number. */
+function farm_wip_replace(PDO $pdo): array
+{
+    [$table, $pk, $source, $save] = match ((string)($_POST['type'] ?? '')) {
+        'wipmatsave'      => ['workinprocessmaterials', 'workinprocessmaterialid', 'wipmaterial', 'farm_wip_material_save'],
+        'wipcostsave'     => ['workinprocesscosts', 'workinprocesscostid', 'wipcost', 'farm_wip_cost_save'],
+        'wiptransfersave' => ['wiptransfers', 'wiptransferid', 'wiptransfer', 'farm_wip_transfer_save'],
+        default           => throw new FarmFail('Unknown record type.', ''),
+    };
+    $id      = max(0, (int)($_POST['id'] ?? 0));
+    $batchId = max(0, (int)($_POST['batchid'] ?? 0));
+
+    farm_run($pdo, static function () use ($pdo, $table, $pk, $source, $save, $id, $batchId): void {
+        farm_wip_lock($pdo, $batchId);
+        $st = $pdo->prepare("SELECT * FROM $table WHERE $pk = :i AND workinprocessbatchid = :b FOR UPDATE");
+        $st->execute(['i' => $id, 'b' => $batchId]);
+        $old = $st->fetch(PDO::FETCH_ASSOC);
+        if ($old === false || ($source === 'wipcost' && $old['activitytype'] !== null)) {
+            throw new FarmFail('Line not found. Refresh the page.', '');
+        }
+        if ($source === 'wiptransfer') {
+            $st = $pdo->prepare('SELECT MAX(wiptransferid) FROM wiptransfers WHERE workinprocessbatchid = :b');
+            $st->execute(['b' => $batchId]);
+            if ((int)$st->fetchColumn() !== $id) {
+                throw new FarmFail('Only the latest transfer can be edited.', '');
+            }
+        }
+        $st = $pdo->prepare('SELECT journalentryid FROM journalentries WHERE sourcetype = :s AND sourceid = :i');
+        $st->execute(['s' => $source, 'i' => $id]);
+        $entry = (int)$st->fetchColumn();
+
+        farm_journal_delete($pdo, $id, $source);
+        $pdo->prepare("DELETE FROM $table WHERE $pk = :i")->execute(['i' => $id]);
+        $new = (int)$save($pdo)['id'];
+        $pdo->prepare("UPDATE $table SET $pk = :o WHERE $pk = :n")->execute(['o' => $id, 'n' => $new]);
+
+        // Materials and costs keep their place in the journal order (journal lines follow by cascade)
+        $keep = $entry > 0 && $source !== 'wiptransfer' ? "journalentryid = $entry, " : '';
+        $pdo->prepare("UPDATE journalentries SET {$keep}sourceid = :o, description = REPLACE(description, :f, :t)
+            WHERE sourcetype = :s AND sourceid = :n")->execute(['o' => $id, 'f' => "#$new ", 't' => "#$id ", 's' => $source, 'n' => $new]);
+
+        farm_wip_check_remaining($pdo, $batchId);
+        if ($source === 'wipmaterial') {
+            farm_check_stock($pdo, [(int)$old['rawmaterialid']]);
+        } elseif ($source === 'wiptransfer') {
+            farm_fg_check_stock($pdo, [(int)$old['finishedgoodid']]);
+        }
+        farm_log($pdo, 'Update', "Work in Process line edited: WIP-$batchId $source #$id");
+    });
+
+    return ['success' => true, 'message' => 'Line #' . $id . ' updated.', 'id' => $id];
+}
+
+/** Reopen a closed batch. */
+function farm_wip_reopen(PDO $pdo): array
+{
+    $id = max(0, (int)($_POST['id'] ?? 0));
+    farm_run($pdo, static function () use ($pdo, $id): void {
+        $b = farm_wip_lock($pdo, $id, false);
+        if ($b['status'] !== 'Closed') {
+            throw new FarmFail('This batch is not closed.', '');
+        }
+        $pdo->prepare("UPDATE workinprocessbatches SET status = 'Open', closeddate = NULL WHERE workinprocessbatchid = :i")->execute(['i' => $id]);
+        farm_log($pdo, 'Update', 'Work in Process batch reopened: WIP-' . $id . ' ' . $b['batchname']);
+    });
+
+    return ['success' => true, 'message' => 'Batch WIP-' . $id . ' reopened.'];
 }
 
 /** Quick add of a finished good (name + unit) for the transfer form. */
@@ -4541,6 +4621,8 @@ function farm_handle_post(): never
             'wiptransfersave'  => farm_wip_transfer_save($pdo),
             'wiptransferdelete' => farm_wip_transfer_delete($pdo),
             'wipclose'         => farm_wip_close($pdo),
+            'wipreplace'       => farm_wip_replace($pdo),
+            'wipreopen'        => farm_wip_reopen($pdo),
             'fgpurchasesave'   => farm_fgp_save($pdo),
             'fgpurchaseupdate' => farm_fgp_update($pdo),
             'fgpurchaseslist'  => farm_fgp_list($pdo),
@@ -5765,6 +5847,7 @@ foreach ($wbGoods as $g) {
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-primary btn-sm mr-auto wb-open-only" id="wbClose"><i class="fas fa-lock mr-1" aria-hidden="true"></i> Close Batch</button>
+        <button type="button" class="btn btn-success btn-sm mr-auto" id="wbReopen" hidden><i class="fas fa-lock-open mr-1" aria-hidden="true"></i> Reopen Batch</button>
         <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">Close</button>
       </div>
     </div>
@@ -7963,6 +8046,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
         $('#wbSumRem').text(fmMoney(t.remaining));
         $('#wbSumQty').text(t.qty + ' / ' + (b.expected || '-') + (b.unit ? ' ' + b.unit : ''));
         $('#modal-wb .wb-open-only').prop('hidden', !open);
+        $('#wbReopen').prop('hidden', open);
         $('#wm-date, #wc-date, #wa-date, #wt-date').attr('min', b.startdate);
 
         var $m = $('#wbMatBody').empty();
@@ -8017,6 +8101,15 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
                 $('<td>').append($('<span class="badge">').addClass(r.final ? 'st-active' : 'st-soon').text(r.final ? 'Final' : 'Partial')),
                 $('<td class="text-center">').append(open ? trashBtn('wb-del-trf', r.id, 'Delete transfer') : '')));
         });
+        var lastTrf = Math.max.apply(null, [0].concat($.map(d.transfers, function (r) { return r.id; })));
+        $.each([['#wbMatBody', 'mat'], ['#wbCostBody', 'cost'], ['#wbTrfBody', 'trf']], function (i, x) {
+            $(x[0]).find('.wb-del-' + x[1]).each(function () {
+                var id = Number($(this).attr('data-id'));
+                if (x[1] === 'trf' && id !== lastTrf) { return; }
+                $(this).before($('<button type="button" class="btn btn-primary act-btn wb-edit mr-1" title="Edit" aria-label="Edit">')
+                    .attr({ 'data-id': id, 'data-kind': x[1] }).append('<i class="fas fa-edit" aria-hidden="true"></i>'));
+            });
+        });
         wtEstimate();
     }
 
@@ -8040,6 +8133,8 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
     function resetPanels() {
         $('#wbMatPanel, #wbCostPanel, #wbActPanel, #wbTrfPanel, #wtNewPanel').prop('hidden', true);
         $('#modal-wb .is-invalid').removeClass('is-invalid');
+        WB.edit = 0;
+        WB.old = null;
     }
     function openPanel(sel, init) {
         resetPanels();
@@ -8056,6 +8151,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
     });
 
     function save($btn, data, panel) {
+        if (WB.edit) { data.type = data.action; data.action = 'wipreplace'; data.id = WB.edit; }
         $btn.prop('disabled', true);
         farmPost(data).done(function (res) {
             if (!res.success) {
@@ -8110,6 +8206,10 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
             if (!res.success) { $box.prop('hidden', false).text(res.message); return; }
             var d = res.data;
             WB.stock = { qty: num(d.qty), cost: num(d.cost), avg: num(d.avg), unit: d.unit };
+            if (WB.old && String(WB.old.rawmaterialid) === String(m)) {
+                WB.stock.qty += num(WB.old.quantity);
+                WB.stock.cost += num(WB.old.totalcost);
+            }
             $('#wm-unit').text(d.unit || 'unit');
             $box.prop('hidden', false).empty().append(
                 $('<span class="rmp-balline">').text('Available quantity: ').append($('<strong>').text(d.qtytext + ' ' + d.unit)),
@@ -8229,6 +8329,7 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
     function wtEstimate() {
         var d = WB.data, $e = $('#wtEst');
         if (!d) { return; }
+        if (WB.edit) { $e.text('Cost is recalculated when you save.'); return; }
         var rem = num(d.totals.remaining), q = num($('#wt-quantity').val()), fin = $('#wt-final').prop('checked');
         var exp = num(d.batch.expected), done = num(d.totals.qty), cost = null, msg = '';
         if (!(q > 0)) { $e.text('Enter the quantity to see the cost.'); return; }
@@ -8318,6 +8419,51 @@ return '$' + n.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFract
             action: 'wiptransfersave', batchid: WB.id, finishedgoodid: $('#wt-good').val(), quantity: $('#wt-quantity').val(),
             transferdate: $('#wt-date').val(), isfinal: $('#wt-final').prop('checked') ? 1 : 0, note: $.trim($('#wt-note').val())
         }, '#wbTrfPanel');
+    });
+
+    /* ---------- Edit lines and reopen ---------- */
+    $('#modal-wb').on('click', '.wb-edit', function () {
+        var k = $(this).attr('data-kind'), id = Number($(this).attr('data-id'));
+        var rows = { mat: WB.data.materials, cost: WB.data.costs, trf: WB.data.transfers }[k];
+        var r = $.grep(rows, function (x) { return x.id === id; })[0];
+        if (!r) { return; }
+        $({ mat: '#wbMatAdd', cost: '#wbCostAdd', trf: '#wbTrfAdd' }[k]).trigger('click');
+        WB.edit = id;
+        if (k === 'mat') {
+            WB.old = r;
+            $('#wm-material').val(String(r.rawmaterialid)).trigger('change');
+            $('#wm-quantity').val(String(r.quantity).replace(/,/g, ''));
+            $('#wm-date').val(r.date);
+            $('#wm-inventory').val(String(r.inventoryaccountid));
+            $('#wm-note').val(r.note || '');
+        } else if (k === 'cost') {
+            $('#wc-payee').val(r.payee);
+            $('#wc-description').val(r.description);
+            $('#wc-date').val(r.date);
+            $('#wc-amount').val(r.amount);
+            waSet($('#wc-paidfrom'), r.paidfrom);
+            waSet($('#wc-payable'), r.payable);
+            $('#wc-note').val(r.note);
+            $('#wc-paid').val(r.paid).trigger('input');
+        } else {
+            $('#wt-good').val(String(r.finishedgoodid)).trigger('change');
+            $('#wt-quantity').val(String(r.quantity).replace(/,/g, ''));
+            $('#wt-date').val(r.date);
+            $('#wt-note').val(r.note || '');
+            $('#wt-final').prop('checked', r.final);
+            wtEstimate();
+        }
+    });
+    $('#wbReopen').on('click', function () {
+        if (!window.confirm('Reopen this batch?')) { return; }
+        var $btn = $(this).prop('disabled', true);
+        farmPost({ action: 'wipreopen', id: WB.id }).done(function (res) {
+            if (!res.success) { toastr.error(res.message); return; }
+            toastr.success(res.message);
+            WB.dirty = true;
+            resetPanels();
+            load();
+        }).always(function () { $btn.prop('disabled', false); });
     });
 
     /* ---------- Remove lines and close the batch ---------- */
